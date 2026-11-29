@@ -128,6 +128,53 @@ def _company_field(connection: Any) -> str | None:
     return None
 
 
+#: The ``res.partner`` field that holds the Chamber-of-Commerce (KvK) number.
+PARTNER_REGISTRY_FIELD = "company_registry"
+
+
+def partner_registry_field(connection: Any) -> str | None:
+    """Return the partner company-registry field present in this Odoo, if any.
+
+    Odoo 16-19 store the Chamber-of-Commerce number in
+    ``res.partner.company_registry``. Odoo 20 removed that field (identifiers
+    moved into the ``additional_identifiers`` JSON), so staging the column there
+    makes the whole partner load fail on an unknown field.
+
+    Args:
+        connection: A live Odoo connection.
+
+    Returns:
+        str | None: ``"company_registry"`` when the target has it, else None.
+    """
+    fields = connection.get_model("res.partner").fields_get(
+        [PARTNER_REGISTRY_FIELD], ["type"]
+    )
+    return PARTNER_REGISTRY_FIELD if PARTNER_REGISTRY_FIELD in fields else None
+
+
+#: The ``res.partner.bank`` account-number field (renamed in Odoo 20).
+PARTNER_BANK_NUMBER_FIELD = "acc_number"
+
+
+def partner_bank_number_field(connection: Any) -> str:
+    """Return the bank account-number field present on ``res.partner.bank``.
+
+    Odoo 16-19 call it ``acc_number``; Odoo 20 renamed it ``account_number``.
+
+    Args:
+        connection: A live Odoo connection.
+
+    Returns:
+        str: ``"account_number"`` when only that exists, else ``"acc_number"``.
+    """
+    fields = connection.get_model("res.partner.bank").fields_get(
+        [PARTNER_BANK_NUMBER_FIELD, "account_number"], ["type"]
+    )
+    if PARTNER_BANK_NUMBER_FIELD not in fields and "account_number" in fields:
+        return "account_number"
+    return PARTNER_BANK_NUMBER_FIELD
+
+
 def _company_context(company_id: int | None) -> dict[str, Any]:
     """Build the RPC context that pins reads to the target company.
 

@@ -235,6 +235,19 @@ def test_name_changed_on_post_is_flagged(tmp_path: Path) -> None:
     assert _read_fail(res)["t.d1"][0] == NAME_CHANGED
 
 
+def test_slash_placeholder_numbered_on_post_is_not_a_name_change(
+    tmp_path: Path,
+) -> None:
+    """Odoo 16/17 name an unnumbered draft "/"; numbering it on post is normal."""
+    db = _DB()
+    mid = db.add_move("t.d1", state="draft", name="/")
+    db.rename_on_post.add(mid)
+    f = _src(tmp_path, "id;x\nt.d1;1\n")
+    res = run_post_moves("c", f, connect=lambda _c: _Conn(db))
+    assert res.status is RunStatus.OK, res.errors
+    assert res.stats.created == 1
+
+
 def test_sequence_date_mismatch_is_classified(tmp_path: Path) -> None:
     """Odoo's date/sequence error maps to a named reason, not a generic one."""
     db = _DB()

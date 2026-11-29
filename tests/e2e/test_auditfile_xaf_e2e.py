@@ -23,7 +23,11 @@ from click.testing import CliRunner
 
 from fluvo import __main__
 from fluvo.auditfile import read_auditfile
-from fluvo.auditfile.match import resolve_account_matches
+from fluvo.auditfile.match import (
+    partner_bank_number_field,
+    partner_registry_field,
+    resolve_account_matches,
+)
 from fluvo.auditfile.stage import stage
 from fluvo.lib import conf_lib
 from tests.auditfile.xaf_fixtures import generate_xaf
@@ -88,6 +92,15 @@ def _write_conn(conn_config: dict[str, Any], path: Path) -> str:
     return str(path)
 
 
+def _target_fields(conn: str) -> dict[str, Any]:
+    """Probe the version-dependent partner field names, as the CLI does."""
+    rpc = conf_lib.get_connection_from_config(conn)
+    return {
+        "partner_registry_field": partner_registry_field(rpc),
+        "partner_bank_number_field": partner_bank_number_field(rpc),
+    }
+
+
 def _imported_count(rpc: Any, model: str) -> int:
     """Count records of ``model`` created under the test prefix."""
     rows = A.search_read(
@@ -124,6 +137,7 @@ def test_xaf_stage_load_idempotent_and_balanced(
         prefix=PREFIX,
         connection_file=conn,
         allow_warnings=True,
+        **_target_fields(conn),
         company="base.main_company",
     )
     assert staged.flows_path is not None
@@ -270,6 +284,7 @@ def test_xaf_matches_existing_chart_and_imports_banks(
         connection_file=conn,
         account_matches=matches,
         allow_warnings=True,
+        **_target_fields(conn),
         company="base.main_company",
     )
     assert set(staged.matched_accounts) == set(codes)
@@ -344,6 +359,7 @@ def test_xaf_cutover_open_items_as_invoices(
         prefix=PREFIX_CUT,
         connection_file=conn,
         allow_warnings=True,
+        **_target_fields(conn),
         company="base.main_company",
     )
     assert staged.flows_path is not None

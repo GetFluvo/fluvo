@@ -39,8 +39,8 @@ import polars as pl
 
 from ..lib.core import InputError
 from .canonical import CanonicalLedger
-from .match import MatchResult
-from .preflight import PreflightReport, run_preflight
+from .match import PARTNER_BANK_NUMBER_FIELD, PARTNER_REGISTRY_FIELD, MatchResult
+from .preflight import WARNING, Finding, PreflightReport, run_preflight
 from .transform import (
     _DEFAULT_PAYMENT_DAYS as DEFAULT_PAYMENT_DAYS,
 )
@@ -289,6 +289,8 @@ def stage(
     open_sale_journal: str | None = None,
     open_purchase_journal: str | None = None,
     post: bool = False,
+    partner_registry_field: str | None = PARTNER_REGISTRY_FIELD,
+    partner_bank_number_field: str = PARTNER_BANK_NUMBER_FIELD,
 ) -> StageResult:
     """Transform a ledger and write a loadable stage directory.
 
@@ -321,6 +323,13 @@ def stage(
             dedicated purchase journal is staged when omitted.
         post: When True, the generated ``flows.yml`` also posts the loaded
             ``account.move`` entries (a one-way step); the default stays draft.
+        partner_registry_field: The target's ``res.partner`` field for the
+            Chamber-of-Commerce number, or None when the target has none (Odoo
+            20): the column is then left out of ``partners.csv`` and preflight
+            names the partners whose number was not staged.
+        partner_bank_number_field: The target's ``res.partner.bank``
+            account-number field (``acc_number`` on Odoo 16-19,
+            ``account_number`` on Odoo 20); the staged column is named after it.
 
     Returns:
         StageResult: What was written and the preflight report.
@@ -348,6 +357,29 @@ def stage(
         default_payable=rpc_matches.default_payable,
     )
     report = run_preflight(ledger, result)
+    partners = result.partners
+    if partner_registry_field is None and PARTNER_REGISTRY_FIELD in partners.columns:
+        dropped = partners.filter(
+            pl.col(PARTNER_REGISTRY_FIELD).fill_null("").str.strip_chars() != ""
+        )
+        partners = partners.drop(PARTNER_REGISTRY_FIELD)
+        if dropped.height:
+            keys = sorted(str(k) for k in dropped.get_column("id").to_list())
+            report.findings.append(
+                Finding(
+                    code="partner_registry_not_staged",
+                    severity=WARNING,
+                    message=(
+                        f"{len(keys)} partner(s) carry a Chamber-of-Commerce number "
+                        f"that was not staged: the target Odoo has no "
+                        f"res.partner.{PARTNER_REGISTRY_FIELD} field (Odoo 20 keeps "
+                        f"identifiers in additional_identifiers). Set them after "
+                        f"the load."
+                    ),
+                    count=len(keys),
+                    sample=tuple(keys[:10]),
+                )
+            )
 
     directory = Path(out_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -358,10 +390,16 @@ def stage(
         _write_csv(frame, path)
         files[name] = str(path.resolve())
 
-    _emit("partners.csv", result.partners)
+    _emit("partners.csv", partners)
     _emit("partner_receivable.csv", result.partner_receivable)
     _emit("partner_payable.csv", result.partner_payable)
-    _emit("partner_banks.csv", result.partner_banks)
+    banks = result.partner_banks
+    if (
+        partner_bank_number_field != PARTNER_BANK_NUMBER_FIELD
+        and PARTNER_BANK_NUMBER_FIELD in banks.columns
+    ):
+        banks = banks.rename({PARTNER_BANK_NUMBER_FIELD: partner_bank_number_field})
+    _emit("partner_banks.csv", banks)
     _emit("accounts.csv", result.accounts)
     _emit("journals.csv", result.journals)
     _emit("moves.csv", result.moves)

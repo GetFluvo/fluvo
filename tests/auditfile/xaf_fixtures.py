@@ -158,10 +158,10 @@ def _write_partners(handle: TextIO, version: str, kvk: str) -> int:
         int: The number of partners written.
     """
     records = [
-        ("C001", "C", "Jansen Handel BV", kvk, "NL001111111B01"),
-        ("C002", "C", "Jansen Handel B.V.", kvk, "NL001111111B01"),
-        ("S001", "S", "Leverancier Pietersen", "87654321", "NL002222222B01"),
-        ("B001", "B", "De Vries Diensten", "11223344", "NL003333333B01"),
+        ("C001", "C", "Jansen Handel BV", kvk, "NL111111109B01"),
+        ("C002", "C", "Jansen Handel B.V.", kvk, "NL111111109B01"),
+        ("S001", "S", "Leverancier Pietersen", "87654321", "NL222222207B01"),
+        ("B001", "B", "De Vries Diensten", "11223344", "NL333333305B01"),
     ]
     handle.write("<customersSuppliers>")
     for cust_id, tp, name, commerce, vat in records:

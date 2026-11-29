@@ -1111,6 +1111,37 @@ def _auditfile_account_matches(
     return resolve_account_matches(connection, company=company)
 
 
+def _auditfile_target_fields(connection_file: str | None) -> dict[str, Any]:
+    """Probe the target for version-dependent partner field names, best effort.
+
+    Odoo 20 dropped ``res.partner.company_registry`` and renamed
+    ``res.partner.bank.acc_number`` to ``account_number``; staging the 16-19
+    names there fails the load on an unknown field.
+
+    Args:
+        connection_file: The Odoo connection file, if one was given.
+
+    Returns:
+        dict[str, Any]: Keyword arguments for ``stage``. Empty (the 16-19
+        defaults apply) when no connection is given or the target cannot be
+        reached, so staging stays usable offline.
+    """
+    if not connection_file:
+        return {}
+    from .auditfile.match import partner_bank_number_field, partner_registry_field
+    from .lib.conf_lib import get_connection_from_config
+
+    try:
+        connection = get_connection_from_config(config_file=connection_file)
+        return {
+            "partner_registry_field": partner_registry_field(connection),
+            "partner_bank_number_field": partner_bank_number_field(connection),
+        }
+    except Exception as exc:
+        log.debug(f"Could not probe the target's partner fields ({exc}).")
+        return {}
+
+
 @auditfile_group.command(name="stage")
 @click.argument("file", type=click.Path(exists=True, dir_okay=False))
 @click.option(
@@ -1283,6 +1314,7 @@ def auditfile_stage_cmd(
             open_sale_journal=open_sale_journal,
             open_purchase_journal=open_purchase_journal,
             post=post,
+            **_auditfile_target_fields(connection_file),
         )
     except FluvoError as exc:
         _show_error_panel("Audit file", str(exc))
