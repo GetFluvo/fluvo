@@ -549,6 +549,21 @@ def run_post_moves(  # noqa: C901
     return RunResult(status, stats, artifacts=artifacts, errors=run_errors)
 
 
+def _is_numbered(name: Any) -> bool:
+    """Whether a draft move already carries a real number.
+
+    Odoo 18+ leaves an unnumbered draft's ``name`` blank; 16 and 17 show the
+    ``"/"`` placeholder instead. Neither is a number the post could "change".
+
+    Args:
+        name: The move's ``name`` as read before posting.
+
+    Returns:
+        bool: True when the name is a real, preset number.
+    """
+    return bool(name) and str(name).strip() not in ("", "/")
+
+
 def _classify_after_post(
     ext_id: str,
     before: dict[str, dict[str, Any]],
@@ -577,10 +592,11 @@ def _classify_after_post(
         failures[ext_id] = (reason, message)
         return
     name_before = before[ext_id].get("name")
-    if name_before and now.get("name") != name_before:
+    if _is_numbered(name_before) and now.get("name") != name_before:
         # A name consistent with the date survives posting (verified #359), so a
-        # change here is unexpected. A blank draft name (Odoo numbers it on post)
-        # is the normal case and is not flagged.
+        # change here is unexpected. An unnumbered draft (blank on 18+, the "/"
+        # placeholder on 16/17) is numbered by Odoo on post: the normal case,
+        # not flagged.
         failures[ext_id] = (
             NAME_CHANGED,
             f"name changed on post: '{name_before}' -> '{now.get('name')}'",

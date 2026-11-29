@@ -414,3 +414,40 @@ def test_generated_post_flow_parses_and_validates(tmp_path: Path) -> None:
     ff = parse_flow_file(str(out / "flows.yml"), known_options=known)
     runs = [s.run for f in ff.flows for s in f.steps]
     assert "import" in runs and "post" in runs
+
+
+def test_stage_drops_registry_column_when_target_lacks_it(tmp_path: Path) -> None:
+    """A target without res.partner.company_registry (Odoo 20) gets no column."""
+    ledger = _ledger(tmp_path, version="3.2")
+    out = tmp_path / "stage"
+    result = stage(ledger, str(out), allow_warnings=True, partner_registry_field=None)
+    header = (out / "partners.csv").read_text(encoding="utf-8").splitlines()[0]
+    assert "company_registry" not in header
+    codes = {f.code for f in result.report.findings}
+    assert "partner_registry_not_staged" in codes
+    assert result.flows_path is not None
+
+
+def test_stage_keeps_registry_column_by_default(tmp_path: Path) -> None:
+    """The default (Odoo 16-19) still stages the Chamber-of-Commerce number."""
+    ledger = _ledger(tmp_path, version="3.2")
+    out = tmp_path / "stage"
+    result = stage(ledger, str(out), allow_warnings=True)
+    header = (out / "partners.csv").read_text(encoding="utf-8").splitlines()[0]
+    assert "company_registry" in header
+    assert "partner_registry_not_staged" not in {f.code for f in result.report.findings}
+
+
+def test_stage_names_bank_number_column_after_the_target(tmp_path: Path) -> None:
+    """Odoo 20 renamed res.partner.bank.acc_number to account_number."""
+    ledger = _ledger(tmp_path, version="3.2")
+    out = tmp_path / "stage"
+    stage(
+        ledger,
+        str(out),
+        allow_warnings=True,
+        partner_bank_number_field="account_number",
+    )
+    header = (out / "partner_banks.csv").read_text(encoding="utf-8").splitlines()[0]
+    assert "account_number" in header
+    assert "acc_number" not in header

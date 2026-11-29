@@ -55,6 +55,9 @@ guess a fix:
 * **partnerless_open_item** (warning) — in cutover, an open amount on a control
   account carries no partner, so it cannot be a postable invoice; its balance is
   carried on the control account instead. Review it.
+* **partner_registry_not_staged** (warning, added by the stage step) — the
+  target Odoo has no ``res.partner.company_registry`` (Odoo 20), so the
+  Chamber-of-Commerce numbers were left out of ``partners.csv``.
 * **ambiguous_partner_control** (warning) — a partner's open items span more
   than one control account; the staged property picks one.
 * **open_item_tie_out** (warning) — in cutover, a control account's opening
