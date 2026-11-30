@@ -32,14 +32,22 @@ caller is told it blocked so the CLI can exit non-zero.
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import polars as pl
 
 from ..lib.core import InputError
 from .canonical import CanonicalLedger
-from .match import PARTNER_BANK_NUMBER_FIELD, PARTNER_REGISTRY_FIELD, MatchResult
+from .match import (
+    PARTNER_BANK_NUMBER_FIELD,
+    PARTNER_IDENTIFIERS_FIELD,
+    PARTNER_REGISTRY_FIELD,
+    MatchResult,
+)
 from .preflight import WARNING, Finding, PreflightReport, run_preflight
 from .transform import (
     _DEFAULT_PAYMENT_DAYS as DEFAULT_PAYMENT_DAYS,
@@ -270,6 +278,120 @@ def _write_csv(frame: pl.DataFrame, path: Path) -> None:
     frame.write_csv(path, separator=_CSV_SEP)
 
 
+#: Odoo 20's key for the Dutch Chamber-of-Commerce number, and its format.
+KVK_IDENTIFIER_KEY = "NL_KVK"
+_KVK_DIGITS = 8
+
+
+def _kvk_identifiers(
+    value: str | None, existing: Mapping[str, Any] | None = None
+) -> str:
+    """Return the ``additional_identifiers`` JSON for a KvK number, or ``""``.
+
+    Odoo 20 refuses the whole partner on a malformed identifier, so anything
+    that is not 8 digits once separators are stripped is left out. Writing the
+    field replaces the whole JSON, so the identifiers the partner already has
+    in Odoo are carried along.
+
+    Args:
+        value: The Chamber-of-Commerce number as the audit file gives it.
+        existing: The identifiers the partner already carries in the target.
+
+    Returns:
+        str: The JSON to stage (``{"NL_KVK": "<8 digits>"}`` merged into
+        ``existing``), or ``""`` when there is nothing to write.
+    """
+    identifiers = dict(existing or {})
+    digits = re.sub(r"\D", "", value or "")
+    if len(digits) == _KVK_DIGITS:
+        identifiers[KVK_IDENTIFIER_KEY] = digits
+    return json.dumps(identifiers, sort_keys=True) if identifiers else ""
+
+
+def _has_kvk(value: str) -> bool:
+    """Tell whether a staged identifiers JSON carries a KvK number.
+
+    Args:
+        value: A cell of the staged ``additional_identifiers`` column.
+
+    Returns:
+        bool: True when it holds an ``NL_KVK`` key.
+    """
+    return bool(value) and KVK_IDENTIFIER_KEY in json.loads(value)
+
+
+def _stage_partner_registry(
+    partners: pl.DataFrame,
+    target: str | None,
+    existing: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[pl.DataFrame, Finding | None]:
+    """Shape the Chamber-of-Commerce column for the target's partner model.
+
+    Args:
+        partners: The transformed partners, with a ``company_registry`` column.
+        target: The target field: ``company_registry`` (Odoo 16-19),
+            ``additional_identifiers`` (Odoo 20) or None (neither).
+        existing: On Odoo 20, the identifiers already on the target's partners,
+            keyed by external id; the KvK number is merged into them.
+
+    Returns:
+        tuple[pl.DataFrame, Finding | None]: The partners to stage, and a
+        warning naming the partners whose number could not be staged.
+    """
+    if (
+        target == PARTNER_REGISTRY_FIELD
+        or PARTNER_REGISTRY_FIELD not in partners.columns
+    ):
+        return partners, None
+    has_number = pl.col(PARTNER_REGISTRY_FIELD).fill_null("").str.strip_chars() != ""
+    if target == PARTNER_IDENTIFIERS_FIELD:
+        known = existing or {}
+        partners = partners.with_columns(
+            pl.struct("id", PARTNER_REGISTRY_FIELD)
+            .map_elements(
+                lambda row: _kvk_identifiers(
+                    row[PARTNER_REGISTRY_FIELD], known.get(str(row["id"]))
+                ),
+                return_dtype=pl.String,
+            )
+            .alias(PARTNER_IDENTIFIERS_FIELD)
+        )
+        staged_kvk = pl.col(PARTNER_IDENTIFIERS_FIELD).map_elements(
+            _has_kvk, return_dtype=pl.Boolean
+        )
+        skipped = partners.filter(has_number & ~staged_kvk)
+        why = (
+            f"is not a valid KvK number ({_KVK_DIGITS} digits), which Odoo 20 "
+            f"requires for {PARTNER_IDENTIFIERS_FIELD}.{KVK_IDENTIFIER_KEY}"
+        )
+        columns = [
+            PARTNER_IDENTIFIERS_FIELD if c == PARTNER_REGISTRY_FIELD else c
+            for c in partners.columns
+            if c != PARTNER_IDENTIFIERS_FIELD
+        ]
+        partners = partners.select(columns)
+    else:
+        skipped = partners.filter(has_number)
+        why = (
+            f"has no target field: this Odoo has neither "
+            f"res.partner.{PARTNER_REGISTRY_FIELD} nor {PARTNER_IDENTIFIERS_FIELD}"
+        )
+        partners = partners.drop(PARTNER_REGISTRY_FIELD)
+    if not skipped.height:
+        return partners, None
+    keys = sorted(str(k) for k in skipped.get_column("id").to_list())
+    return partners, Finding(
+        code="partner_registry_not_staged",
+        severity=WARNING,
+        message=(
+            f"{len(keys)} partner(s) carry a Chamber-of-Commerce number that was "
+            f"not staged: it {why}. Set them after the load."
+        ),
+        count=len(keys),
+        sample=tuple(keys[:10]),
+    )
+
+
 def stage(
     ledger: CanonicalLedger,
     out_dir: str,
@@ -291,6 +413,7 @@ def stage(
     post: bool = False,
     partner_registry_field: str | None = PARTNER_REGISTRY_FIELD,
     partner_bank_number_field: str = PARTNER_BANK_NUMBER_FIELD,
+    partner_identifiers: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> StageResult:
     """Transform a ledger and write a loadable stage directory.
 
@@ -324,12 +447,16 @@ def stage(
         post: When True, the generated ``flows.yml`` also posts the loaded
             ``account.move`` entries (a one-way step); the default stays draft.
         partner_registry_field: The target's ``res.partner`` field for the
-            Chamber-of-Commerce number, or None when the target has none (Odoo
-            20): the column is then left out of ``partners.csv`` and preflight
-            names the partners whose number was not staged.
+            Chamber-of-Commerce number. ``additional_identifiers`` (Odoo 20)
+            stages it as ``{"NL_KVK": ...}``; None (no such field) leaves the
+            column out of ``partners.csv``. Either way preflight names the
+            partners whose number was not staged.
         partner_bank_number_field: The target's ``res.partner.bank``
             account-number field (``acc_number`` on Odoo 16-19,
             ``account_number`` on Odoo 20); the staged column is named after it.
+        partner_identifiers: On Odoo 20, the identifiers the target's partners
+            already carry, keyed by external id. Odoo replaces the whole JSON
+            on write, so the KvK number is merged into these.
 
     Returns:
         StageResult: What was written and the preflight report.
@@ -357,29 +484,11 @@ def stage(
         default_payable=rpc_matches.default_payable,
     )
     report = run_preflight(ledger, result)
-    partners = result.partners
-    if partner_registry_field is None and PARTNER_REGISTRY_FIELD in partners.columns:
-        dropped = partners.filter(
-            pl.col(PARTNER_REGISTRY_FIELD).fill_null("").str.strip_chars() != ""
-        )
-        partners = partners.drop(PARTNER_REGISTRY_FIELD)
-        if dropped.height:
-            keys = sorted(str(k) for k in dropped.get_column("id").to_list())
-            report.findings.append(
-                Finding(
-                    code="partner_registry_not_staged",
-                    severity=WARNING,
-                    message=(
-                        f"{len(keys)} partner(s) carry a Chamber-of-Commerce number "
-                        f"that was not staged: the target Odoo has no "
-                        f"res.partner.{PARTNER_REGISTRY_FIELD} field (Odoo 20 keeps "
-                        f"identifiers in additional_identifiers). Set them after "
-                        f"the load."
-                    ),
-                    count=len(keys),
-                    sample=tuple(keys[:10]),
-                )
-            )
+    partners, registry_finding = _stage_partner_registry(
+        result.partners, partner_registry_field, partner_identifiers
+    )
+    if registry_finding is not None:
+        report.findings.append(registry_finding)
 
     directory = Path(out_dir)
     directory.mkdir(parents=True, exist_ok=True)

@@ -1111,7 +1111,9 @@ def _auditfile_account_matches(
     return resolve_account_matches(connection, company=company)
 
 
-def _auditfile_target_fields(connection_file: str | None) -> dict[str, Any]:
+def _auditfile_target_fields(
+    connection_file: str | None, prefix: str = ""
+) -> dict[str, Any]:
     """Probe the target for version-dependent partner field names, best effort.
 
     Odoo 20 dropped ``res.partner.company_registry`` and renamed
@@ -1120,6 +1122,8 @@ def _auditfile_target_fields(connection_file: str | None) -> dict[str, Any]:
 
     Args:
         connection_file: The Odoo connection file, if one was given.
+        prefix: The external-id prefix the partners are staged under; on Odoo
+            20 their existing identifiers are read so a re-import keeps them.
 
     Returns:
         dict[str, Any]: Keyword arguments for ``stage``. Empty (the 16-19
@@ -1128,15 +1132,25 @@ def _auditfile_target_fields(connection_file: str | None) -> dict[str, Any]:
     """
     if not connection_file:
         return {}
-    from .auditfile.match import partner_bank_number_field, partner_registry_field
+    from .auditfile.match import (
+        PARTNER_IDENTIFIERS_FIELD,
+        existing_partner_identifiers,
+        partner_bank_number_field,
+        partner_registry_field,
+    )
     from .lib.conf_lib import get_connection_from_config
 
     try:
         connection = get_connection_from_config(config_file=connection_file)
-        return {
+        fields: dict[str, Any] = {
             "partner_registry_field": partner_registry_field(connection),
             "partner_bank_number_field": partner_bank_number_field(connection),
         }
+        if fields["partner_registry_field"] == PARTNER_IDENTIFIERS_FIELD and prefix:
+            fields["partner_identifiers"] = existing_partner_identifiers(
+                connection, prefix
+            )
+        return fields
     except Exception as exc:
         log.debug(f"Could not probe the target's partner fields ({exc}).")
         return {}
@@ -1314,7 +1328,7 @@ def auditfile_stage_cmd(
             open_sale_journal=open_sale_journal,
             open_purchase_journal=open_purchase_journal,
             post=post,
-            **_auditfile_target_fields(connection_file),
+            **_auditfile_target_fields(connection_file, prefix),
         )
     except FluvoError as exc:
         _show_error_panel("Audit file", str(exc))

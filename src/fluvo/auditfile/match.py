@@ -130,26 +130,71 @@ def _company_field(connection: Any) -> str | None:
 
 #: The ``res.partner`` field that holds the Chamber-of-Commerce (KvK) number.
 PARTNER_REGISTRY_FIELD = "company_registry"
+#: Odoo 20's JSON of partner identifiers, which replaced ``company_registry``.
+PARTNER_IDENTIFIERS_FIELD = "additional_identifiers"
 
 
 def partner_registry_field(connection: Any) -> str | None:
-    """Return the partner company-registry field present in this Odoo, if any.
+    """Return the partner field that takes the Chamber-of-Commerce number.
 
-    Odoo 16-19 store the Chamber-of-Commerce number in
-    ``res.partner.company_registry``. Odoo 20 removed that field (identifiers
-    moved into the ``additional_identifiers`` JSON), so staging the column there
-    makes the whole partner load fail on an unknown field.
+    Odoo 16-19 store it in ``res.partner.company_registry``. Odoo 20 removed
+    that field and keeps identifiers in the ``additional_identifiers`` JSON
+    (the Dutch KvK number under the key ``NL_KVK``), so staging the old column
+    there makes the whole partner load fail on an unknown field.
 
     Args:
         connection: A live Odoo connection.
 
     Returns:
-        str | None: ``"company_registry"`` when the target has it, else None.
+        str | None: ``"company_registry"`` when the target has it, else
+        ``"additional_identifiers"`` when it has that, else None.
     """
     fields = connection.get_model("res.partner").fields_get(
-        [PARTNER_REGISTRY_FIELD], ["type"]
+        [PARTNER_REGISTRY_FIELD, PARTNER_IDENTIFIERS_FIELD], ["type"]
     )
-    return PARTNER_REGISTRY_FIELD if PARTNER_REGISTRY_FIELD in fields else None
+    for name in (PARTNER_REGISTRY_FIELD, PARTNER_IDENTIFIERS_FIELD):
+        if name in fields:
+            return name
+    return None
+
+
+def existing_partner_identifiers(
+    connection: Any, prefix: str
+) -> dict[str, dict[str, Any]]:
+    """Read the identifiers already on the partners imported under ``prefix``.
+
+    Writing ``additional_identifiers`` replaces the whole JSON, so a re-import
+    that staged only the KvK number would wipe every other identifier set in
+    Odoo since the first load. Staging merges the number into what is there.
+
+    Args:
+        connection: A live Odoo connection (Odoo 20+).
+        prefix: The external-id module the partners were imported under.
+
+    Returns:
+        dict[str, dict[str, Any]]: ``{"<prefix>.<name>": identifiers}`` for the
+        partners that carry any.
+    """
+    rows = connection.get_model("ir.model.data").search_read(
+        [["module", "=", prefix], ["model", "=", "res.partner"]],
+        ["name", "res_id"],
+    )
+    xmlid_by_id = {int(r["res_id"]): f"{prefix}.{r['name']}" for r in rows}
+    if not xmlid_by_id:
+        return {}
+    partners = connection.get_model("res.partner").search_read(
+        [
+            ["id", "in", sorted(xmlid_by_id)],
+            [PARTNER_IDENTIFIERS_FIELD, "!=", False],
+            ["active", "in", [True, False]],
+        ],
+        [PARTNER_IDENTIFIERS_FIELD],
+    )
+    return {
+        xmlid_by_id[int(p["id"])]: dict(p[PARTNER_IDENTIFIERS_FIELD])
+        for p in partners
+        if p.get(PARTNER_IDENTIFIERS_FIELD)
+    }
 
 
 #: The ``res.partner.bank`` account-number field (renamed in Odoo 20).

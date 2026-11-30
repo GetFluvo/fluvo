@@ -23,11 +23,7 @@ from click.testing import CliRunner
 
 from fluvo import __main__
 from fluvo.auditfile import read_auditfile
-from fluvo.auditfile.match import (
-    partner_bank_number_field,
-    partner_registry_field,
-    resolve_account_matches,
-)
+from fluvo.auditfile.match import resolve_account_matches
 from fluvo.auditfile.stage import stage
 from fluvo.lib import conf_lib
 from tests.auditfile.xaf_fixtures import generate_xaf
@@ -92,13 +88,11 @@ def _write_conn(conn_config: dict[str, Any], path: Path) -> str:
     return str(path)
 
 
-def _target_fields(conn: str) -> dict[str, Any]:
-    """Probe the version-dependent partner field names, as the CLI does."""
-    rpc = conf_lib.get_connection_from_config(conn)
-    return {
-        "partner_registry_field": partner_registry_field(rpc),
-        "partner_bank_number_field": partner_bank_number_field(rpc),
-    }
+def _target_fields(conn: str, prefix: str) -> dict[str, Any]:
+    """Probe the version-dependent partner fields, exactly as the CLI does."""
+    fields = __main__._auditfile_target_fields(conn, prefix)
+    assert fields, "the target's partner fields could not be probed"
+    return fields
 
 
 def _imported_count(rpc: Any, model: str) -> int:
@@ -118,6 +112,54 @@ def _run_flow(flows_path: str) -> None:
     assert result.exit_code == 0, result.output
 
 
+#: A well-formed Dutch government identification number (20 digits).
+_OIN = "00000001234567890000"
+
+
+def _partner_registry_rows(rpc: Any, registry_field: str) -> list[dict[str, Any]]:
+    """Read the registry field of every partner imported under the prefix."""
+    ids = [
+        int(row["res_id"])
+        for row in A.search_read(
+            rpc,
+            "ir.model.data",
+            [["module", "=", PREFIX], ["model", "=", "res.partner"]],
+            ["res_id"],
+        )
+    ]
+    rows: list[dict[str, Any]] = A.search_read(
+        rpc, "res.partner", [["id", "in", ids]], [registry_field]
+    )
+    return rows
+
+
+def _kvk_numbers(rpc: Any, registry_field: str) -> set[str]:
+    """The Chamber-of-Commerce numbers on the imported partners."""
+    rows = _partner_registry_rows(rpc, registry_field)
+    if registry_field == "additional_identifiers":
+        return {(r[registry_field] or {}).get("NL_KVK") for r in rows} - {None}
+    return {r[registry_field] for r in rows if r[registry_field]}
+
+
+def _add_other_identifier(rpc: Any, registry_field: str, kvk: str) -> int | None:
+    """On Odoo 20, give one imported partner a second identifier by hand.
+
+    Returns that partner's id, or None where identifiers are not a JSON field.
+    """
+    if registry_field != "additional_identifiers":
+        return None
+    row = next(
+        r
+        for r in _partner_registry_rows(rpc, registry_field)
+        if (r[registry_field] or {}).get("NL_KVK") == kvk
+    )
+    partner_id = int(row["id"])
+    rpc.get_model("res.partner").write(
+        [partner_id], {registry_field: {**row[registry_field], "NL_OIN": _OIN}}
+    )
+    return partner_id
+
+
 def test_xaf_stage_load_idempotent_and_balanced(
     conn_config: dict[str, Any], rpc: Any, tmp_path: Path
 ) -> None:
@@ -125,7 +167,7 @@ def test_xaf_stage_load_idempotent_and_balanced(
     _ensure_account_installed(rpc)
 
     xaf = tmp_path / "company.xaf"
-    generate_xaf(xaf, version="4.0", n_journals=2, tx_per_journal=3)
+    fixture = generate_xaf(xaf, version="4.0", n_journals=2, tx_per_journal=3)
     ledger = read_auditfile(str(xaf))
     conn = _write_conn(conn_config, tmp_path / "conn.conf")
 
@@ -137,7 +179,7 @@ def test_xaf_stage_load_idempotent_and_balanced(
         prefix=PREFIX,
         connection_file=conn,
         allow_warnings=True,
-        **_target_fields(conn),
+        **_target_fields(conn, PREFIX),
         company="base.main_company",
     )
     assert staged.flows_path is not None
@@ -149,10 +191,32 @@ def test_xaf_stage_load_idempotent_and_balanced(
         assert n > 0, f"nothing imported for {model}"
     assert first["account.move"] == 1 + 6  # opening move + six transactions
 
-    # Second load: upsert on external id must not duplicate anything.
+    # The Chamber-of-Commerce number landed where this Odoo keeps it.
+    registry_field = _target_fields(conn, PREFIX)["partner_registry_field"]
+    assert fixture.duplicate_kvk in _kvk_numbers(rpc, registry_field)
+    other_id = _add_other_identifier(rpc, registry_field, fixture.duplicate_kvk)
+
+    # Re-stage (as a re-import does) and load again: upsert on external id
+    # must not duplicate anything.
+    staged = stage(
+        ledger,
+        str(out),
+        mode="full_history",
+        prefix=PREFIX,
+        connection_file=conn,
+        allow_warnings=True,
+        **_target_fields(conn, PREFIX),
+        company="base.main_company",
+    )
+    assert staged.flows_path is not None
     _run_flow(staged.flows_path)
     second = {model: _imported_count(rpc, model) for model in _MODELS}
     assert second == first, f"re-run changed counts: {first} -> {second}"
+    assert fixture.duplicate_kvk in _kvk_numbers(rpc, registry_field)
+    if other_id is not None:
+        # A re-import must not wipe identifiers set in Odoo since the first load.
+        kept = rpc.get_model("res.partner").read([other_id], [registry_field])[0]
+        assert kept[registry_field].get("NL_OIN") == _OIN, kept
 
     # The moves landed draft and balanced (ADR 0001).
     move_ids = [
@@ -284,7 +348,7 @@ def test_xaf_matches_existing_chart_and_imports_banks(
         connection_file=conn,
         account_matches=matches,
         allow_warnings=True,
-        **_target_fields(conn),
+        **_target_fields(conn, PREFIX_MATCH),
         company="base.main_company",
     )
     assert set(staged.matched_accounts) == set(codes)
@@ -359,7 +423,7 @@ def test_xaf_cutover_open_items_as_invoices(
         prefix=PREFIX_CUT,
         connection_file=conn,
         allow_warnings=True,
-        **_target_fields(conn),
+        **_target_fields(conn, PREFIX_CUT),
         company="base.main_company",
     )
     assert staged.flows_path is not None
