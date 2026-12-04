@@ -5,12 +5,18 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import polars as pl
 import pytest
 from click.testing import CliRunner
 
 from fluvo import __main__
 from fluvo.auditfile import read_auditfile
-from fluvo.auditfile.stage import load_account_overrides, stage
+from fluvo.auditfile.stage import (
+    _kvk_identifiers,
+    _stage_partner_registry,
+    load_account_overrides,
+    stage,
+)
 from fluvo.lib.core import InputError
 
 from .xaf_fixtures import generate_xaf
@@ -426,6 +432,75 @@ def test_stage_drops_registry_column_when_target_lacks_it(tmp_path: Path) -> Non
     codes = {f.code for f in result.report.findings}
     assert "partner_registry_not_staged" in codes
     assert result.flows_path is not None
+
+
+def test_stage_writes_kvk_as_identifiers_json_on_odoo_20(tmp_path: Path) -> None:
+    """Odoo 20 gets the KvK number as additional_identifiers {"NL_KVK": ...}."""
+    ledger = _ledger(tmp_path, version="3.2")
+    out = tmp_path / "stage"
+    result = stage(
+        ledger,
+        str(out),
+        allow_warnings=True,
+        partner_registry_field="additional_identifiers",
+    )
+    partners = pl.read_csv(out / "partners.csv", separator=";", infer_schema=False)
+    assert "company_registry" not in partners.columns
+    values = [v for v in partners.get_column("additional_identifiers") if v]
+    assert values
+    assert all(set(json.loads(v)) == {"NL_KVK"} for v in values)
+    assert all(len(json.loads(v)["NL_KVK"]) == 8 for v in values)
+    assert "partner_registry_not_staged" not in {f.code for f in result.report.findings}
+
+
+def test_kvk_identifiers_normalises_and_rejects() -> None:
+    """Separators are stripped; anything but 8 digits is left out."""
+    assert json.loads(_kvk_identifiers("8123 4567")) == {"NL_KVK": "81234567"}
+    assert _kvk_identifiers("1234567") == ""
+    assert _kvk_identifiers("KVK-ONBEKEND") == ""
+    assert _kvk_identifiers(None) == ""
+
+
+def test_invalid_kvk_is_reported_not_staged_on_odoo_20() -> None:
+    """A malformed number would fail the partner on Odoo 20: warn instead."""
+    partners = pl.DataFrame(
+        {
+            "id": ["xaf.p1", "xaf.p2", "xaf.p3"],
+            "company_registry": ["81234567", "12345", None],
+        }
+    )
+    staged, finding = _stage_partner_registry(partners, "additional_identifiers")
+    assert staged.columns == ["id", "additional_identifiers"]
+    assert staged.get_column("additional_identifiers").to_list()[1:] == ["", ""]
+    assert finding is not None
+    assert finding.code == "partner_registry_not_staged"
+    assert finding.sample == ("xaf.p2",)
+
+
+def test_kvk_is_merged_into_existing_identifiers() -> None:
+    """Odoo replaces the JSON on write: identifiers already there are kept."""
+    partners = pl.DataFrame(
+        {
+            "id": ["xaf.p1", "xaf.p2", "xaf.p3"],
+            "company_registry": ["81234567", "bad", None],
+        }
+    )
+    existing = {
+        "xaf.p1": {"NL_OIN": "00000001234567890000", "NL_KVK": "11111111"},
+        "xaf.p2": {"NL_KVK": "22222222"},
+    }
+    staged, finding = _stage_partner_registry(
+        partners, "additional_identifiers", existing
+    )
+    cells = staged.get_column("additional_identifiers").to_list()
+    assert json.loads(cells[0]) == {
+        "NL_OIN": "00000001234567890000",
+        "NL_KVK": "81234567",
+    }
+    # An unusable number in the file leaves the target's own untouched.
+    assert json.loads(cells[1]) == {"NL_KVK": "22222222"}
+    assert cells[2] == ""
+    assert finding is None
 
 
 def test_stage_keeps_registry_column_by_default(tmp_path: Path) -> None:

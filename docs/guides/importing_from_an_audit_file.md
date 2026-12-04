@@ -147,6 +147,16 @@ every source id and the surviving partner it maps to, and transaction lines
 resolve through it. Pass `--no-dedup` to keep every source record as its own
 partner.
 
+The KvK number is written to `company_registry` on Odoo 16–19. Odoo 20 keeps
+partner identifiers in the `additional_identifiers` JSON instead, so there it is
+staged as `{"NL_KVK": "<8 digits>"}` — the value Odoo uses for Peppol/NLCIUS
+(scheme `0106`). Odoo 20 accepts only 8-digit KvK numbers: any other value is
+left out and named in the `partner_registry_not_staged` preflight warning.
+Odoo replaces that JSON as a whole on write, so `stage` (given a connection)
+reads the identifiers the partners already carry and merges the KvK number into
+them. Re-stage before a re-import: loading an old stage directory again would
+undo identifier changes made in Odoo since it was staged.
+
 The partner **country** is staged (resolved to its Odoo external id, e.g.
 `base.nl`), and a partner **bank account** becomes a `res.partner.bank` row
 (`partner_banks.csv`), loaded as its own step after the partners. The bank step
