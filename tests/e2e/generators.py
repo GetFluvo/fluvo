@@ -176,3 +176,111 @@ def mixed_type_column(n: int, prefix: str, column: str = "ref") -> list[dict[str
     for i, row in enumerate(rows):
         row[column] = str(i) if i % 2 == 0 else f"REF-{i:04d}"
     return rows
+
+
+def currency_rates(
+    prefix: str, currency_xmlid: str, series: list[tuple[str, float]]
+) -> list[dict[str, str]]:
+    """Generate ``res.currency.rate`` rows for one currency.
+
+    The ``rate`` field (the "Technical Rate") is the only version-stable,
+    writable rate column on Odoo 16-20 — ``company_rate`` / ``inverse_company_rate``
+    are compute/inverse convenience fields (and Odoo 20 drops them when ``rate`` is
+    also given), so a loader writes ``rate``. ``company_id`` is left empty so the
+    rate is global: ``res.currency._get_rates`` reads ``company_id in (False, …)``,
+    so a global rate applies to every company and keeps the fixture
+    company-agnostic. Odoo 20 enforces ``CHECK (rate > 0)``, so every rate is
+    strictly positive.
+
+    Args:
+        prefix: Namespaces the external ids.
+        currency_xmlid: The currency's external id (e.g. ``base.EUR``).
+        series: ``(date, rate)`` pairs, one row each.
+
+    Returns:
+        list[dict[str, str]]: One row per ``(date, rate)``, with a deterministic
+        external id.
+    """
+    return [
+        {
+            "id": f"{prefix}_rate_{date}",
+            "currency_id/id": currency_xmlid,
+            "name": date,
+            "rate": repr(rate),
+        }
+        for date, rate in series
+    ]
+
+
+def multicurrency_move_lines(
+    prefix: str,
+    *,
+    date: str,
+    journal_id: int,
+    foreign_account_id: int,
+    company_account_id: int,
+    currency_xmlid: str,
+    company_currency_xmlid: str,
+    amount_currency: float,
+    company_amount: float,
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """A one-move, two-line balanced entry carrying a foreign-currency line.
+
+    The foreign line states ``amount_currency`` in ``currency_xmlid`` and its
+    company-currency ``debit`` (``company_amount``); the balancing line is a plain
+    company-currency credit. Odoo computes the foreign line's ``currency_rate``
+    from the move ``date`` against the loaded rate table — that is what the caller
+    asserts. ``currency_id`` is required on every move line, so the balancing line
+    carries ``company_currency_xmlid`` explicitly (an empty one2many column would
+    be refused as a missing required value), with ``amount_currency`` equal to its
+    balance — a company-currency line keeps ``amount_currency == balance``, and an
+    empty ``amount_currency`` column would otherwise be read as 0 and zero the
+    line through the amount-currency inverse.
+
+    Args:
+        prefix: Namespaces the external ids.
+        date: The move's accounting date (drives the conversion rate).
+        journal_id: The journal's database id.
+        foreign_account_id: Database id of the account for the foreign line.
+        company_account_id: Database id of the account for the balancing line.
+        currency_xmlid: External id of the foreign currency.
+        company_currency_xmlid: External id of the company currency.
+        amount_currency: The foreign-currency amount on the foreign line.
+        company_amount: The company-currency amount (both legs).
+
+    Returns:
+        tuple[list[dict[str, str]], list[dict[str, str]]]: ``(move_rows,
+        line_rows)`` ready for :func:`write_csv`.
+    """
+    mid = f"{prefix}_mcmove"
+    move = [
+        {
+            "id": mid,
+            "ref": f"{prefix} multicurrency",
+            "date": date,
+            "journal_id/.id": str(journal_id),
+        }
+    ]
+    lines = [
+        {
+            "id": f"{mid}_l1",
+            "move_id/id": mid,
+            "name": "foreign debit",
+            "account_id/.id": str(foreign_account_id),
+            "debit": repr(company_amount),
+            "credit": "0",
+            "currency_id/id": currency_xmlid,
+            "amount_currency": repr(amount_currency),
+        },
+        {
+            "id": f"{mid}_l2",
+            "move_id/id": mid,
+            "name": "company credit",
+            "account_id/.id": str(company_account_id),
+            "debit": "0",
+            "credit": repr(company_amount),
+            "currency_id/id": company_currency_xmlid,
+            "amount_currency": repr(-company_amount),
+        },
+    ]
+    return move, lines

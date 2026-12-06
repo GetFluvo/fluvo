@@ -256,6 +256,40 @@ a named reason and aborts the flow, so a partial post is a reported state you
 resolve and re-run, not a silent half-finished cutover. The semantics are in
 [ADR 0001](../adr/0001-account-move-load-and-post.md).
 
+### Multi-currency history needs the rate table first
+
+A historical entry in a foreign currency converts to the company currency at the
+exchange rate **of the entry's own date**. Odoo takes that rate from
+`res.currency.rate`, picking the most recent rate dated on or before the move
+(`res.currency._get_rates`: `name <= date`). So before loading any
+multi-currency history, **the rate table must already hold a rate for each
+currency on (or before) each entry's date** — otherwise Odoo falls back to the
+nearest available rate (or 1.0) and the company-currency amounts come out wrong.
+
+Load the rates as their own step, ahead of the moves — the same idempotent
+loader, keyed by a deterministic external id so a re-run updates rather than
+duplicates:
+
+```text
+id,currency_id/id,name,rate
+rates_EUR_2024-01-01,base.EUR,2024-01-01,1.0894
+rates_EUR_2024-02-01,base.EUR,2024-02-01,1.0831
+```
+
+- Load the **`rate`** column (the "Technical Rate"). It is the one writable,
+  version-stable rate field across Odoo 16–20; `company_rate` /
+  `inverse_company_rate` are convenience fields computed from it (and Odoo 20
+  discards them when `rate` is also given). Odoo 20 enforces `rate > 0`.
+- Leave **`company_id` empty** for a rate that applies to every company; set it
+  only when a company keeps its own rate series. Conversion reads global and
+  company-specific rates together, preferring the company's own.
+- The currency must be **active** (`res.currency.active = True`) before it can be
+  used on an entry.
+
+The audit-file stage does not emit this step itself — currencies and rates come
+from your own source (the XAF carries transaction amounts, not a rate table), so
+load them alongside the staged CSVs.
+
 ## What lands, and what is deferred
 
 Without `--post` everything lands as **draft** — the moves, and the cutover
