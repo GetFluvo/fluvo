@@ -122,7 +122,8 @@ def _effective_config(
         if not registry_path:
             raise click.UsageError(
                 "--connection was given but no registry was found; pass --registry, "
-                "set $FLUVO_REGISTRY, or add ./fluvo-connections.toml."
+                "set $FLUVO_REGISTRY, add ./fluvo-connections.toml, or define "
+                "[tool.fluvo.connections] in ./pyproject.toml."
             )
         try:
             config = registry_lib.resolve_connection(connection, registry_path)
@@ -1724,7 +1725,8 @@ def vat_validate_cmd(
 @click.option(
     "--connection",
     default=None,
-    help="Name of a connection defined in the registry (fluvo-connections.toml). "
+    help="Name of a connection defined in the registry (fluvo-connections.toml, "
+    "or [tool.fluvo.connections] in pyproject.toml). "
     "Mutually exclusive with --connection-file.",
 )
 @click.option(

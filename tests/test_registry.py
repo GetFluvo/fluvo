@@ -69,6 +69,75 @@ class TestDiscoverRegistry:
         assert registry.discover_registry(None) is None
 
 
+_PYPROJECT = """
+[project]
+name = "client"
+
+[tool.fluvo]
+schema = 1
+
+[tool.fluvo.connections.test]
+file = "conf/test.conf"
+"""
+
+
+class TestPyprojectRegistry:
+    """The registry may live under [tool.fluvo] in ./pyproject.toml."""
+
+    def test_pyproject_is_discovered(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """./pyproject.toml is used when it defines [tool.fluvo.connections]."""
+        monkeypatch.delenv("FLUVO_REGISTRY", raising=False)
+        path = _write(tmp_path, _PYPROJECT, "pyproject.toml")
+        monkeypatch.chdir(tmp_path)
+        assert registry.discover_registry(None) == path
+        assert registry.resolve_connection("test", path) == "conf/test.conf"
+
+    def test_pyproject_without_fluvo_table_is_ignored(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A pyproject.toml with no connections is not a registry."""
+        monkeypatch.delenv("FLUVO_REGISTRY", raising=False)
+        _write(tmp_path, '[project]\nname = "client"\n', "pyproject.toml")
+        monkeypatch.chdir(tmp_path)
+        assert registry.discover_registry(None) is None
+
+    def test_both_files_defining_connections_is_an_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two registries in one directory: refuse rather than pick one."""
+        monkeypatch.delenv("FLUVO_REGISTRY", raising=False)
+        _write(tmp_path, _FILE_ENTRY)
+        _write(tmp_path, _PYPROJECT, "pyproject.toml")
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(InputError, match="both"):
+            registry.discover_registry(None)
+
+    def test_standalone_wins_beside_a_plain_pyproject(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A pyproject.toml without connections does not get in the way."""
+        monkeypatch.delenv("FLUVO_REGISTRY", raising=False)
+        path = _write(tmp_path, _FILE_ENTRY)
+        _write(tmp_path, '[project]\nname = "client"\n', "pyproject.toml")
+        monkeypatch.chdir(tmp_path)
+        assert registry.discover_registry(None) == path
+
+    def test_pyproject_schema_is_checked(self, tmp_path: Path) -> None:
+        """The schema version is required under [tool.fluvo] too."""
+        text = _PYPROJECT.replace("schema = 1", "schema = 2")
+        path = _write(tmp_path, text, "pyproject.toml")
+        with pytest.raises(InputError, match="schema"):
+            registry.resolve_connection("test", path)
+
+    def test_explicit_pyproject_without_table(self, tmp_path: Path) -> None:
+        """--registry pointing at a pyproject.toml with no [tool.fluvo] fails."""
+        path = _write(tmp_path, '[project]\nname = "client"\n', "pyproject.toml")
+        with pytest.raises(InputError):
+            registry.resolve_connection("test", path)
+
+
 class TestResolveConnection:
     """Resolving a key into a file path or an inline config dict."""
 

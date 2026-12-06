@@ -13,6 +13,18 @@ explicit ``--registry`` path, then ``$FLUVO_REGISTRY``, then
 parent-directory search, so a stray file can never silently point a run at the
 wrong database.
 
+A project that already has a ``pyproject.toml`` can keep the registry there
+instead, under ``[tool.fluvo]`` (same schema, one file less to maintain)::
+
+    [tool.fluvo]
+    schema = 1
+
+    [tool.fluvo.connections.test]
+    file = "conf/test.conf"
+
+It is found only in the current directory, after ``./fluvo-connections.toml``.
+Defining connections in both is an error rather than a silent precedence.
+
 Example::
 
     schema = 1
@@ -43,6 +55,7 @@ else:  # Python 3.10 has no stdlib tomllib; the tomli backport is pinned for it.
 
 REGISTRY_SCHEMA = 1
 DEFAULT_REGISTRY_FILENAME = "fluvo-connections.toml"
+PYPROJECT_FILENAME = "pyproject.toml"
 
 # Keys an inline entry may carry. A secret is referenced by *_env (the name of an
 # environment variable), never inlined.
@@ -81,6 +94,37 @@ def _load_toml(path: str) -> dict[str, Any]:
         ) from exc
 
 
+def _is_pyproject(path: str) -> bool:
+    """Tell whether a registry path is a ``pyproject.toml``.
+
+    Args:
+        path: The registry file path.
+
+    Returns:
+        bool: True when the registry lives under ``[tool.fluvo]`` in that file.
+    """
+    return Path(path).name == PYPROJECT_FILENAME
+
+
+def _registry_document(path: str) -> dict[str, Any]:
+    """Load the registry tables from a standalone file or a ``pyproject.toml``.
+
+    Args:
+        path: The registry file path.
+
+    Returns:
+        dict[str, Any]: The document holding ``schema`` and ``connections``: the
+        whole file, or its ``[tool.fluvo]`` table for a ``pyproject.toml``
+        (empty when that table is absent).
+    """
+    doc = _load_toml(path)
+    if not _is_pyproject(path):
+        return doc
+    tool = doc.get("tool")
+    section = tool.get("fluvo") if isinstance(tool, dict) else None
+    return section if isinstance(section, dict) else {}
+
+
 def discover_registry(explicit: str | None) -> str | None:
     """Find the registry file to use, by shallow, explicit precedence.
 
@@ -89,7 +133,12 @@ def discover_registry(explicit: str | None) -> str | None:
 
     Returns:
         str | None: ``explicit`` if given, else ``$FLUVO_REGISTRY`` if set, else
-        ``./fluvo-connections.toml`` if it exists, else ``None``.
+        ``./fluvo-connections.toml`` if it exists, else ``./pyproject.toml`` if
+        it defines ``[tool.fluvo.connections]``, else ``None``.
+
+    Raises:
+        InputError: If the current directory defines connections both in
+            ``fluvo-connections.toml`` and in ``pyproject.toml``.
     """
     if explicit:
         return explicit
@@ -97,7 +146,19 @@ def discover_registry(explicit: str | None) -> str | None:
     if env:
         return env
     default = Path.cwd() / DEFAULT_REGISTRY_FILENAME
-    return str(default) if default.is_file() else None
+    pyproject = Path.cwd() / PYPROJECT_FILENAME
+    in_pyproject = pyproject.is_file() and "connections" in _registry_document(
+        str(pyproject)
+    )
+    if default.is_file() and in_pyproject:
+        raise InputError(
+            f"connections are defined in both '{DEFAULT_REGISTRY_FILENAME}' and "
+            f"'{PYPROJECT_FILENAME}' ([tool.fluvo.connections]). Keep one, or "
+            "choose explicitly with --registry."
+        )
+    if default.is_file():
+        return str(default)
+    return str(pyproject) if in_pyproject else None
 
 
 def _resolve_inline(key: str, entry: dict[str, Any]) -> dict[str, Any]:
@@ -174,7 +235,7 @@ def resolve_connection(key: str, registry_path: str) -> str | dict[str, Any]:
         InputError: On a bad schema, an unknown key, or an entry that mixes
             ``file`` with inline fields.
     """
-    doc = _load_toml(registry_path)
+    doc = _registry_document(registry_path)
     schema = doc.get("schema")
     if schema != REGISTRY_SCHEMA:
         raise InputError(
@@ -185,7 +246,8 @@ def resolve_connection(key: str, registry_path: str) -> str | dict[str, Any]:
     if not isinstance(connections, dict):
         raise InputError(
             f"connection registry '{registry_path}': a `[connections.<key>]` "
-            "table is required."
+            "table is required (`[tool.fluvo.connections.<key>]` in a "
+            "pyproject.toml)."
         )
     entry = connections.get(key)
     if not isinstance(entry, dict):
