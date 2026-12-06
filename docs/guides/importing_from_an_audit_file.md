@@ -256,19 +256,36 @@ a named reason and aborts the flow, so a partial post is a reported state you
 resolve and re-run, not a silent half-finished cutover. The semantics are in
 [ADR 0001](../adr/0001-account-move-load-and-post.md).
 
-### Multi-currency history needs the rate table first
+### Multi-currency and the rate table
 
-A historical entry in a foreign currency converts to the company currency at the
-exchange rate **of the entry's own date**. Odoo takes that rate from
-`res.currency.rate`, picking the most recent rate dated on or before the move
-(`res.currency._get_rates`: `name <= date`). So before loading any
-multi-currency history, **the rate table must already hold a rate for each
-currency on (or before) each entry's date** — otherwise Odoo falls back to the
-nearest available rate (or 1.0) and the company-currency amounts come out wrong.
+Odoo stores exchange rates in `res.currency.rate` and reads the rate **of an
+entry's own date** — the most recent rate dated on or before the move
+(`res.currency._get_rates`: `name <= date`). How much that matters on load
+depends on what a line carries:
 
-Load the rates as their own step, ahead of the moves — the same idempotent
-loader, keyed by a deterministic external id so a re-run updates rather than
-duplicates:
+- **A line that carries its own booked company amount** (a `debit`/`credit`) is
+  loaded **as booked** — Odoo keeps that amount and the foreign `amount_currency`
+  as given, even when their implied rate differs from the table, and the move
+  still balances (verified on Odoo 16–20). The rate table does not change what
+  lands; it matters for what comes **after** the load — currency revaluation,
+  the exchange differences a later reconcile may compute, and multi-currency
+  reports.
+- **A line that carries only a foreign `amount_currency`** (no company amount)
+  has its company balance **derived by Odoo at the move date's rate**
+  (`balance = amount_currency / rate`, verified on Odoo 16–20). Here the rate for
+  that date **must already be in the table** — an entry dated after a rate
+  converts at it, one dated before falls back to the nearest earlier rate (or
+  1.0). So for this kind of history, load the rates **before** the moves.
+
+**What the audit-file stage emits:** the staged move lines carry `debit`/`credit`
+only — no `currency_id` or `amount_currency` (`transform._MOVE_COLUMNS`). An
+audit-file import is therefore the **booked** case above: amounts land in the
+company currency as the file booked them, and the load itself does no conversion.
+Load currencies and rates yourself if you need revaluation or reporting on top.
+
+When you do load rates — for the derived case, or to prepare revaluation —
+load them as their own step, with the same idempotent loader (keyed by a
+deterministic external id so a re-run updates rather than duplicates):
 
 ```text
 id,currency_id/id,name,rate
@@ -285,10 +302,6 @@ rates_EUR_2024-02-01,base.EUR,2024-02-01,1.0831
   company-specific rates together, preferring the company's own.
 - The currency must be **active** (`res.currency.active = True`) before it can be
   used on an entry.
-
-The audit-file stage does not emit this step itself — currencies and rates come
-from your own source (the XAF carries transaction amounts, not a rate table), so
-load them alongside the staged CSVs.
 
 ## What lands, and what is deferred
 
