@@ -3561,3 +3561,101 @@ def test_run_flow_step_mapping_validation_failure_skips_import(
     assert not outcome.ok
     assert "not in the file" in (outcome.error or "")
     mock_main.assert_not_called()
+
+
+_REGISTRY_TOML = (
+    "schema = 1\n\n"
+    "[connections.prod]\n"
+    'hostname = "erp.example.com"\n'
+    'database = "prod"\n'
+    'login = "mig@example.com"\n'
+    'password_env = "FLUVO_REG_TEST_PW"\n'
+)
+
+
+@patch("fluvo.__main__.run_write")
+def test_write_connection_resolves_via_registry(
+    mock_run: MagicMock, runner: CliRunner
+) -> None:
+    """`write --connection` resolves a registry entry into the run config (#363)."""
+    with runner.isolated_filesystem():
+        with open("reg.toml", "w") as f:
+            f.write(_REGISTRY_TOML)
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "write",
+                "--connection",
+                "prod",
+                "--registry",
+                "reg.toml",
+                "--file",
+                "src.csv",
+                "--model",
+                "res.partner",
+            ],
+            env={"FLUVO_REG_TEST_PW": "s3cret"},
+        )
+        assert result.exit_code == 0, result.output
+        config = mock_run.call_args.kwargs["config"]
+        assert config["database"] == "prod"
+        assert config["password"] == "s3cret"  # noqa: S105 - resolved from env
+
+
+@patch("fluvo.__main__.run_export")
+def test_export_connection_resolves_via_pyproject(
+    mock_run: MagicMock, runner: CliRunner
+) -> None:
+    """`export --connection` finds the registry in ./pyproject.toml (#363)."""
+    with runner.isolated_filesystem():
+        with open("pyproject.toml", "w") as f:
+            f.write(
+                "[tool.fluvo]\nschema = 1\n\n"
+                + _REGISTRY_TOML.split("\n\n", 1)[1].replace(
+                    "[connections.prod]", "[tool.fluvo.connections.prod]"
+                )
+            )
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "export",
+                "--connection",
+                "prod",
+                "--protocol",
+                "jsonrpcs",
+                "--output",
+                "out.csv",
+                "--model",
+                "res.partner",
+                "--fields",
+                "id,name",
+            ],
+            env={"FLUVO_REG_TEST_PW": "s3cret", "FLUVO_REGISTRY": ""},
+        )
+        assert result.exit_code == 0, result.output
+        config = mock_run.call_args.kwargs["config"]
+        assert config["hostname"] == "erp.example.com"
+        assert config["protocol"] == "jsonrpcs"
+
+
+@pytest.mark.parametrize("command", ["write", "export"])
+def test_write_and_export_need_exactly_one_connection_source(
+    command: str, runner: CliRunner
+) -> None:
+    """Neither, or both, of --connection / --connection-file is a usage error."""
+    with runner.isolated_filesystem():
+        with open("c.conf", "w") as f:
+            f.write("[Connection]\n")
+        rest = (
+            ["--file", "src.csv", "--model", "res.partner"]
+            if command == "write"
+            else ["--output", "o.csv", "--model", "res.partner", "--fields", "id"]
+        )
+        neither = runner.invoke(__main__.cli, [command, *rest])
+        both = runner.invoke(
+            __main__.cli,
+            [command, "--connection", "prod", "--connection-file", "c.conf", *rest],
+        )
+    for result in (neither, both):
+        assert result.exit_code != 0
+        assert "exactly one of --connection" in result.output

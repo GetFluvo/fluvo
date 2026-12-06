@@ -66,7 +66,7 @@ def _read_data_file(
 
 
 def run_write(
-    config: str,
+    config: str | dict[str, Any],
     filename: str,
     model: str,
     fail: bool,
@@ -79,7 +79,8 @@ def run_write(
     the core multi-threaded write operations to the `write_threaded` module.
 
     Args:
-        config: Path to the connection configuration file.
+        config: Path to the connection configuration file, or a resolved
+            connection dict (a registry entry).
         filename: Path to the source CSV file containing records to update.
         model: The Odoo model to write data to.
         fail: If True, runs in fail mode, retrying records from the

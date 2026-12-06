@@ -257,6 +257,18 @@ class TestRPCThreadWrite:
 class TestWriteData:
     """Tests for the main write_data orchestrator function."""
 
+    @patch("fluvo.write_threaded.conf_lib")
+    def test_write_data_connects_from_a_resolved_dict(
+        self, mock_conf: MagicMock
+    ) -> None:
+        """A registry entry arrives as a dict and connects through the dict helper."""
+        mock_conf.get_connection_from_dict.side_effect = RuntimeError("stop here")
+        config = {"hostname": "erp.example.com", "database": "prod"}
+
+        assert write_data(config, "res.partner", [], [["1"]], "fails.csv") is False
+        mock_conf.get_connection_from_dict.assert_called_once_with(config)
+        mock_conf.get_connection_from_config.assert_not_called()
+
     @patch("fluvo.write_threaded.RPCThreadWrite")
     @patch("fluvo.write_threaded.Progress")
     @patch("builtins.open", new_callable=mock_open)

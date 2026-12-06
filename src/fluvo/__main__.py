@@ -4,6 +4,7 @@ import ast
 import json
 import os
 import shlex
+from collections.abc import Callable
 from importlib.metadata import version as get_version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -79,6 +80,31 @@ def _parse_resolve_relation_specs(specs: tuple[str, ...]) -> list[dict[str, Any]
             spec["to"] = parts[4]
         parsed.append(spec)
     return parsed
+
+
+def _registry_options(command: Callable[..., Any]) -> Callable[..., Any]:
+    """Add ``--connection`` and ``--registry`` to a command (#363).
+
+    Args:
+        command: The click command callback to decorate.
+
+    Returns:
+        Callable[..., Any]: The callback with both options attached.
+    """
+    command = click.option(
+        "--registry",
+        default=None,
+        type=click.Path(exists=True, dir_okay=False),
+        help="Path to the connection registry (TOML). Defaults to $FLUVO_REGISTRY, "
+        "./fluvo-connections.toml, or [tool.fluvo.connections] in ./pyproject.toml.",
+    )(command)
+    return click.option(
+        "--connection",
+        default=None,
+        help="Name of a connection defined in the registry (fluvo-connections.toml, "
+        "or [tool.fluvo.connections] in pyproject.toml). "
+        "Mutually exclusive with --connection-file.",
+    )(command)
 
 
 def _effective_config(
@@ -1722,20 +1748,7 @@ def vat_validate_cmd(
     type=click.Path(exists=True, dir_okay=False),
     help="Path to the Odoo connection file. Mutually exclusive with --connection.",
 )
-@click.option(
-    "--connection",
-    default=None,
-    help="Name of a connection defined in the registry (fluvo-connections.toml, "
-    "or [tool.fluvo.connections] in pyproject.toml). "
-    "Mutually exclusive with --connection-file.",
-)
-@click.option(
-    "--registry",
-    default=None,
-    type=click.Path(exists=True, dir_okay=False),
-    help="Path to the connection registry (TOML). Defaults to $FLUVO_REGISTRY "
-    "or ./fluvo-connections.toml.",
-)
+@_registry_options
 @click.option(
     "--protocol",
     type=click.Choice(
@@ -2469,10 +2482,12 @@ def import_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
 @cli.command(name="write")
 @click.option(
     "--connection-file",
-    required=True,
+    required=False,
+    default=None,
     type=click.Path(exists=True, dir_okay=False),
-    help="Path to the Odoo connection file.",
+    help="Path to the Odoo connection file. Mutually exclusive with --connection.",
 )
+@_registry_options
 @click.option("--file", "filename", required=True, help="File with records to update.")
 @click.option("--model", required=True, help="Odoo model to write to.")
 @click.option(
@@ -2498,9 +2513,14 @@ def import_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
     help="Odoo context as a dictionary string.",
 )
 @click.option("--encoding", default="utf-8", help="Encoding of the data file.")
-def write_cmd(connection_file: str, **kwargs: Any) -> None:
+def write_cmd(connection_file: str | None = None, **kwargs: Any) -> None:
     """Runs the batch update (write) process."""
-    kwargs["config"] = connection_file
+    kwargs["config"] = _effective_config(
+        kwargs.pop("connection", None),
+        connection_file,
+        kwargs.pop("registry", None),
+        None,
+    )
     kwargs["context"] = _literal_option(kwargs.get("context"), "--context", dict) or {}
 
     # Add extra mail tracking suppression flags if tracking_disable is set
@@ -3007,10 +3027,12 @@ def compare_cmd(**kwargs: Any) -> None:
 @cli.command(name="export")
 @click.option(
     "--connection-file",
-    required=True,
+    required=False,
+    default=None,
     type=click.Path(exists=True, dir_okay=False),
-    help="Path to the Odoo connection file.",
+    help="Path to the Odoo connection file. Mutually exclusive with --connection.",
 )
+@_registry_options
 @click.option(
     "--protocol",
     type=click.Choice(
@@ -3123,15 +3145,19 @@ def compare_cmd(**kwargs: Any) -> None:
     show_default=True,
     help="The datetime field --since filters on (e.g. 'create_date').",
 )
-def export_cmd(connection_file: str, **kwargs: Any) -> None:  # noqa: C901
+def export_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # noqa: C901
     """Runs the data export process."""
-    # Handle protocol option - create config dict if protocol specified
+    # Resolve the connection: a registry key (--connection) or a file
+    # (--connection-file), with --protocol composed in (#363).
     protocol = kwargs.pop("protocol", None)
+    kwargs["config"] = _effective_config(
+        kwargs.pop("connection", None),
+        connection_file,
+        kwargs.pop("registry", None),
+        protocol,
+    )
     if protocol:
-        kwargs["config"] = {"_config_file": connection_file, "protocol": protocol}
         log.info(f"Using {protocol} protocol for RPC communication")
-    else:
-        kwargs["config"] = connection_file
 
     # Handle --all-companies flag
     all_companies = kwargs.pop("all_companies", False)
