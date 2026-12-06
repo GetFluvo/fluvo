@@ -64,11 +64,60 @@ def test_main_shows_version(runner: CliRunner) -> None:
 
 
 def test_import_fails_without_required_options(runner: CliRunner) -> None:
-    """The import command should fail if required options are missing."""
+    """The import command fails if the required source file is missing."""
     result = runner.invoke(__main__.cli, ["import"])
     assert result.exit_code != 0
     assert "Missing option" in result.output
-    assert "--connection-file" in result.output
+    assert "--file" in result.output
+
+
+def test_import_requires_exactly_one_connection_source(runner: CliRunner) -> None:
+    """Neither --connection nor --connection-file is a usage error (#363)."""
+    result = runner.invoke(
+        __main__.cli, ["import", "--file", "x.csv", "--model", "res.partner"]
+    )
+    assert result.exit_code != 0
+    assert "exactly one of --connection" in result.output
+
+
+@patch("fluvo.__main__.run_import")
+def test_import_connection_resolves_via_registry(
+    mock_run: MagicMock, runner: CliRunner
+) -> None:
+    """--connection resolves an inline registry entry into the run config (#363)."""
+    with runner.isolated_filesystem():
+        with open("src.csv", "w") as f:
+            f.write("id\n1\n")
+        with open("reg.toml", "w") as f:
+            f.write(
+                "schema = 1\n\n"
+                "[connections.prod]\n"
+                'hostname = "erp.example.com"\n'
+                'database = "prod"\n'
+                'login = "mig@example.com"\n'
+                'password_env = "FLUVO_REG_TEST_PW"\n'
+            )
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "import",
+                "--connection",
+                "prod",
+                "--registry",
+                "reg.toml",
+                "--file",
+                "src.csv",
+                "--model",
+                "res.partner",
+            ],
+            env={"FLUVO_REG_TEST_PW": "s3cret"},
+        )
+        assert result.exit_code == 0, result.output
+        config = mock_run.call_args.kwargs["config"]
+        assert isinstance(config, dict)
+        assert config["hostname"] == "erp.example.com"
+        assert config["password"] == "s3cret"  # noqa: S105 - resolved from env
+        assert config["_env_name"] == "prod"
 
 
 @patch("fluvo.__main__.run_import")
@@ -1649,7 +1698,11 @@ def test_dry_run_validation_success_with_protocol(
     mock_validate: MagicMock,
     mock_display: MagicMock,
 ) -> None:
-    """It validates via a protocol connection and parses the ignore list."""
+    """It validates via an inline/dict connection and parses the ignore list.
+
+    Protocol composition now happens in ``_effective_config``, so the dry-run
+    helper receives an already-resolved dict config (#363).
+    """
     from fluvo.__main__ import _run_dry_run_validation
 
     mock_conn = MagicMock()
@@ -1660,10 +1713,9 @@ def test_dry_run_validation_success_with_protocol(
     mock_validate.return_value = MagicMock()
 
     _run_dry_run_validation(
-        "conn.conf",
+        {"_config_file": "conn.conf", "protocol": "jsonrpc"},
         filename="data.csv",
         model="res.partner",
-        protocol="jsonrpc",
         ignore="a, b ,",
     )
 
@@ -3509,3 +3561,101 @@ def test_run_flow_step_mapping_validation_failure_skips_import(
     assert not outcome.ok
     assert "not in the file" in (outcome.error or "")
     mock_main.assert_not_called()
+
+
+_REGISTRY_TOML = (
+    "schema = 1\n\n"
+    "[connections.prod]\n"
+    'hostname = "erp.example.com"\n'
+    'database = "prod"\n'
+    'login = "mig@example.com"\n'
+    'password_env = "FLUVO_REG_TEST_PW"\n'
+)
+
+
+@patch("fluvo.__main__.run_write")
+def test_write_connection_resolves_via_registry(
+    mock_run: MagicMock, runner: CliRunner
+) -> None:
+    """`write --connection` resolves a registry entry into the run config (#363)."""
+    with runner.isolated_filesystem():
+        with open("reg.toml", "w") as f:
+            f.write(_REGISTRY_TOML)
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "write",
+                "--connection",
+                "prod",
+                "--registry",
+                "reg.toml",
+                "--file",
+                "src.csv",
+                "--model",
+                "res.partner",
+            ],
+            env={"FLUVO_REG_TEST_PW": "s3cret"},
+        )
+        assert result.exit_code == 0, result.output
+        config = mock_run.call_args.kwargs["config"]
+        assert config["database"] == "prod"
+        assert config["password"] == "s3cret"  # noqa: S105 - resolved from env
+
+
+@patch("fluvo.__main__.run_export")
+def test_export_connection_resolves_via_pyproject(
+    mock_run: MagicMock, runner: CliRunner
+) -> None:
+    """`export --connection` finds the registry in ./pyproject.toml (#363)."""
+    with runner.isolated_filesystem():
+        with open("pyproject.toml", "w") as f:
+            f.write(
+                "[tool.fluvo]\nschema = 1\n\n"
+                + _REGISTRY_TOML.split("\n\n", 1)[1].replace(
+                    "[connections.prod]", "[tool.fluvo.connections.prod]"
+                )
+            )
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "export",
+                "--connection",
+                "prod",
+                "--protocol",
+                "jsonrpcs",
+                "--output",
+                "out.csv",
+                "--model",
+                "res.partner",
+                "--fields",
+                "id,name",
+            ],
+            env={"FLUVO_REG_TEST_PW": "s3cret", "FLUVO_REGISTRY": ""},
+        )
+        assert result.exit_code == 0, result.output
+        config = mock_run.call_args.kwargs["config"]
+        assert config["hostname"] == "erp.example.com"
+        assert config["protocol"] == "jsonrpcs"
+
+
+@pytest.mark.parametrize("command", ["write", "export"])
+def test_write_and_export_need_exactly_one_connection_source(
+    command: str, runner: CliRunner
+) -> None:
+    """Neither, or both, of --connection / --connection-file is a usage error."""
+    with runner.isolated_filesystem():
+        with open("c.conf", "w") as f:
+            f.write("[Connection]\n")
+        rest = (
+            ["--file", "src.csv", "--model", "res.partner"]
+            if command == "write"
+            else ["--output", "o.csv", "--model", "res.partner", "--fields", "id"]
+        )
+        neither = runner.invoke(__main__.cli, [command, *rest])
+        both = runner.invoke(
+            __main__.cli,
+            [command, "--connection", "prod", "--connection-file", "c.conf", *rest],
+        )
+    for result in (neither, both):
+        assert result.exit_code != 0
+        assert "exactly one of --connection" in result.output

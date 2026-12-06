@@ -175,7 +175,7 @@ class RPCThreadWrite(RpcThread):
 
 
 def write_data(
-    config_file: str,
+    config_file: str | dict[str, Any],
     model: str,
     header: list[str],
     data: list[list[Any]],
@@ -190,7 +190,8 @@ def write_data(
     """Orchestrates the entire threaded write process.
 
     Args:
-        config_file: Path to the connection configuration file.
+        config_file: Path to the connection configuration file, or a
+            resolved connection dict (a registry entry).
         model: The Odoo model to write data to.
         header: A list of strings for the header row.
         data: A list of lists representing the data rows.
@@ -207,7 +208,11 @@ def write_data(
         False otherwise.
     """
     try:
-        connection = conf_lib.get_connection_from_config(config_file)
+        connection = (
+            conf_lib.get_connection_from_dict(config_file)
+            if isinstance(config_file, dict)
+            else conf_lib.get_connection_from_config(config_file)
+        )
         model_obj = connection.get_model(model)
     except Exception as e:
         log.error(f"Failed to connect to Odoo: {e}")
