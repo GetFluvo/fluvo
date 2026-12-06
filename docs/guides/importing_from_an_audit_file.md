@@ -256,6 +256,41 @@ a named reason and aborts the flow, so a partial post is a reported state you
 resolve and re-run, not a silent half-finished cutover. The semantics are in
 [ADR 0001](../adr/0001-account-move-load-and-post.md).
 
+### Multi-currency and the rate table
+
+Odoo stores exchange rates in `res.currency.rate` and reads the rate **of an
+entry's own date** — the most recent rate dated on or before the move
+(`res.currency._get_rates`: `name <= date`). How much that matters on load
+depends on what a line carries:
+
+- **A line that carries its own booked company amount** (a `debit`/`credit`) is
+  loaded **as booked** — Odoo keeps that amount and the foreign `amount_currency`
+  as given, even when their implied rate differs from the table, and the move
+  still balances (verified on Odoo 16–20). The rate table does not change what
+  lands; it matters for what comes **after** the load — currency revaluation,
+  the exchange differences a later reconcile may compute, and multi-currency
+  reports.
+- **A line that carries only a foreign `amount_currency`** (no company amount)
+  has its company balance **derived by Odoo at the move date's rate**
+  (`balance = amount_currency / rate`, verified on Odoo 16–20). Here the rate for
+  that date **must already be in the table** — an entry dated after a rate
+  converts at it, one dated before falls back to the nearest earlier rate (or
+  1.0). So for this kind of history, load the rates **before** the moves.
+
+**What the audit-file stage emits:** the staged move lines carry `debit`/`credit`
+only — no `currency_id` or `amount_currency` (`transform._MOVE_COLUMNS`). An
+audit-file import is therefore the **booked** case above: amounts land in the
+company currency as the file booked them, and the load itself does no conversion.
+Load currencies and rates yourself if you need revaluation or reporting on top.
+
+When you do load rates — for the derived case, or to prepare revaluation — load
+them as their own step, before the entries that use them, with the same idempotent
+loader. The mechanics (which column to load, global vs. company rates, activating
+the currency) are the same for every monetary import, so they live in one place:
+see [Currencies and rates come first](#currencies-and-rates-come-first).
+That rule applies to sale and purchase orders too — they are not audit-file
+imports, but they store a dated `currency_rate` the same way.
+
 ## What lands, and what is deferred
 
 Without `--post` everything lands as **draft** — the moves, and the cutover

@@ -176,3 +176,37 @@ def mixed_type_column(n: int, prefix: str, column: str = "ref") -> list[dict[str
     for i, row in enumerate(rows):
         row[column] = str(i) if i % 2 == 0 else f"REF-{i:04d}"
     return rows
+
+
+def currency_rates(
+    prefix: str, currency_xmlid: str, series: list[tuple[str, float]]
+) -> list[dict[str, str]]:
+    """Generate ``res.currency.rate`` rows for one currency.
+
+    The ``rate`` field (the "Technical Rate") is the only version-stable,
+    writable rate column on Odoo 16-20 — ``company_rate`` / ``inverse_company_rate``
+    are compute/inverse convenience fields (and Odoo 20 drops them when ``rate`` is
+    also given), so a loader writes ``rate``. ``company_id`` is left empty so the
+    rate is global: ``res.currency._get_rates`` reads ``company_id in (False, …)``,
+    so a global rate applies to every company and keeps the fixture
+    company-agnostic. Odoo 20 enforces ``CHECK (rate > 0)``, so every rate is
+    strictly positive.
+
+    Args:
+        prefix: Namespaces the external ids.
+        currency_xmlid: The currency's external id (e.g. ``base.EUR``).
+        series: ``(date, rate)`` pairs, one row each.
+
+    Returns:
+        list[dict[str, str]]: One row per ``(date, rate)``, with a deterministic
+        external id.
+    """
+    return [
+        {
+            "id": f"{prefix}_rate_{date}",
+            "currency_id/id": currency_xmlid,
+            "name": date,
+            "rate": repr(rate),
+        }
+        for date, rate in series
+    ]
