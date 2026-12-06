@@ -30,6 +30,8 @@ from .lib.actions.vies_manager import (
 from .lib.flow_runner import StepOutcome, StepResult
 
 if TYPE_CHECKING:
+    from .auditfile.match import MatchResult
+    from .lib.core import RunResult
     from .lib.flow import Flow, FlowFile
     from .lib.mapping import MappingSpec
 from .lib.validation import display_validation_results, validate_csv_data
@@ -628,24 +630,44 @@ def _invoke_step_command(command: str, with_: dict[str, Any]) -> StepOutcome:
 
     fail_file: str | None = None
     fail_rows = 0
-    # The import source is the `filename` option (the --file flag's param name),
-    # which is the key a real flow step uses; reading "file" here missed it, so a
-    # partial import was never surfaced in a real flow (#402, which made #390
-    # inert outside the unit tests).
-    if command == "import" and with_.get("model") and with_.get("filename"):
-        try:
-            path = expected_fail_file(
-                with_.get("connection_file", ""), with_["model"], with_["filename"]
-            )
-            if os.path.exists(path):
-                with open(path, encoding="utf-8") as handle:
-                    rows = sum(1 for _ in handle) - 1
-                if rows > 0:
-                    fail_file, fail_rows = path, rows
-        except Exception as exc:  # pragma: no cover - reporting is best-effort
-            log.debug(f"Could not inspect fail file for step '{command}': {exc}")
+    # A partial step (command exited zero but left failed rows) must not read as
+    # `ok` in a flow (#390): find the step's fail file and count its rows, so a
+    # partial import OR post drives on_error and the run exit code. The import
+    # source is the `filename` option; the post source is the `file` option.
+    try:
+        path = _step_fail_file(command, with_)
+        if path and os.path.exists(path):
+            with open(path, encoding="utf-8") as handle:
+                rows = sum(1 for _ in handle) - 1
+            if rows > 0:
+                fail_file, fail_rows = path, rows
+    except Exception as exc:  # pragma: no cover - reporting is best-effort
+        log.debug(f"Could not inspect fail file for step '{command}': {exc}")
 
     return StepOutcome(ok=ok, fail_file=fail_file, fail_rows=fail_rows, error=error)
+
+
+def _step_fail_file(command: str, with_: dict[str, Any]) -> str | None:
+    """Return the fail-file path a step would write, or None if not applicable.
+
+    Args:
+        command: The step command (``import`` / ``post`` / ...).
+        with_: The step's resolved options.
+
+    Returns:
+        str | None: The expected fail-file path, or None when the command has no
+        fail file or the options needed to locate it are missing.
+    """
+    # `filename` is the --file flag's param name (reading "file" missed it, #402).
+    if command == "import" and with_.get("model") and with_.get("filename"):
+        return expected_fail_file(
+            with_.get("connection_file", ""), with_["model"], with_["filename"]
+        )
+    if command == "post" and with_.get("file"):
+        from .lib.actions.move_poster import post_fail_file_for
+
+        return post_fail_file_for(with_["file"])
+    return None
 
 
 def _render_flow_summary(results: list[StepResult], aborted: bool) -> None:
@@ -769,13 +791,15 @@ def run_project_flow(
     Raises:
         SystemExit: with code 1 if the file is invalid or any step failed.
     """
-    from .lib.flow import FlowError, parse_flow_file, select_flows
+    from .lib.flow import VALID_COMMANDS, FlowError, parse_flow_file, select_flows
     from .lib.flow_runner import any_failed, run_flows
     from .lib.internal.ui import _show_error_panel
 
-    commands = ("import", "export", "write", "migrate")
+    # Source the set from flow.VALID_COMMANDS so a new command (e.g. `post`,
+    # #358) cannot be added there yet forgotten here, leaving its `with:`
+    # parameters unvalidated.
     known_options = {
-        name: set(_command_option_specs(cli.commands[name])) for name in commands
+        name: set(_command_option_specs(cli.commands[name])) for name in VALID_COMMANDS
     }
     try:
         parsed = parse_flow_file(
@@ -1073,6 +1097,318 @@ def invoice_v9_cmd(connection_file: str, **kwargs: Any) -> None:
     """Runs the legacy Odoo v9 invoice processing workflow."""
     kwargs["config"] = connection_file
     run_invoice_v9_workflow(**kwargs)
+
+
+# --- Audit-file source connectors (XAF first; FEC, SAF-T, DATEV later) ---
+@cli.group(name="auditfile")
+def auditfile_group() -> None:
+    """Import a company's finances from a tax-authority audit file."""
+    pass
+
+
+@auditfile_group.command(name="inspect")
+@click.argument("file", type=click.Path(exists=True, dir_okay=False))
+@click.option(
+    "--format",
+    "fmt",
+    default=None,
+    help="Force the audit-file format (e.g. 'xaf') instead of auto-detecting.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit the overview as JSON instead of the rendered summary.",
+)
+def auditfile_inspect_cmd(file: str, fmt: str | None, as_json: bool) -> None:
+    """Report an audit file's format, period, entity counts and balance.
+
+    No Odoo connection is needed and nothing is written: this is a read-only
+    overview of the source file.
+    """
+    from .auditfile.inspect import run_inspect
+    from .lib.core import FluvoError
+    from .lib.internal.ui import _show_error_panel
+
+    try:
+        run_inspect(file, fmt=fmt, as_json=as_json)
+    except FluvoError as exc:
+        _show_error_panel("Audit file", str(exc))
+        raise SystemExit(exc.exit_code) from exc
+
+
+def _auditfile_account_matches(
+    match_accounts: bool, connection_file: str | None, company: str | None
+) -> "MatchResult | None":
+    """Resolve existing-chart account matches over RPC, when requested.
+
+    Args:
+        match_accounts: Whether ``--match-accounts`` was passed.
+        connection_file: The Odoo connection file (required when matching).
+        company: The target company to scope the chart read to (a code is only
+            unique within a company).
+
+    Returns:
+        MatchResult | None: The resolved matches and present-but-unmatchable
+        codes, or None when matching was not requested.
+
+    Raises:
+        InputError: If ``--match-accounts`` is given without a connection file.
+    """
+    if not match_accounts:
+        return None
+    from .auditfile.match import resolve_account_matches
+    from .lib.conf_lib import get_connection_from_config
+    from .lib.core import InputError
+
+    if not connection_file:
+        raise InputError("--match-accounts requires --connection-file.")
+    connection = get_connection_from_config(config_file=connection_file)
+    return resolve_account_matches(connection, company=company)
+
+
+def _auditfile_target_fields(
+    connection_file: str | None, prefix: str = ""
+) -> dict[str, Any]:
+    """Probe the target for version-dependent partner field names, best effort.
+
+    Odoo 20 dropped ``res.partner.company_registry`` and renamed
+    ``res.partner.bank.acc_number`` to ``account_number``; staging the 16-19
+    names there fails the load on an unknown field.
+
+    Args:
+        connection_file: The Odoo connection file, if one was given.
+        prefix: The external-id prefix the partners are staged under; on Odoo
+            20 their existing identifiers are read so a re-import keeps them.
+
+    Returns:
+        dict[str, Any]: Keyword arguments for ``stage``. Empty (the 16-19
+        defaults apply) when no connection is given or the target cannot be
+        reached, so staging stays usable offline.
+    """
+    if not connection_file:
+        return {}
+    from .auditfile.match import (
+        PARTNER_IDENTIFIERS_FIELD,
+        existing_partner_identifiers,
+        partner_bank_number_field,
+        partner_registry_field,
+    )
+    from .lib.conf_lib import get_connection_from_config
+
+    try:
+        connection = get_connection_from_config(config_file=connection_file)
+        fields: dict[str, Any] = {
+            "partner_registry_field": partner_registry_field(connection),
+            "partner_bank_number_field": partner_bank_number_field(connection),
+        }
+        if fields["partner_registry_field"] == PARTNER_IDENTIFIERS_FIELD and prefix:
+            fields["partner_identifiers"] = existing_partner_identifiers(
+                connection, prefix
+            )
+        return fields
+    except Exception as exc:
+        log.debug(f"Could not probe the target's partner fields ({exc}).")
+        return {}
+
+
+@auditfile_group.command(name="stage")
+@click.argument("file", type=click.Path(exists=True, dir_okay=False))
+@click.option(
+    "--out",
+    "out_dir",
+    required=True,
+    type=click.Path(file_okay=False),
+    help="Directory to write the stage (CSVs, maps, preflight.json, flows.yml).",
+)
+@click.option(
+    "--mode",
+    type=click.Choice(["full_history", "cutover"], case_sensitive=False),
+    default="full_history",
+    help="full_history: every transaction as a draft move. "
+    "cutover: opening balance only, AR/AP broken out per open item.",
+)
+@click.option(
+    "--connection-file",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help="Odoo connection file to embed in the generated flows.yml.",
+)
+@click.option(
+    "--account-map",
+    "account_map",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False),
+    help="An edited account_map.csv whose account_type values override the "
+    "mapper chain.",
+)
+@click.option(
+    "--prefix", default="xaf", help="External-id prefix for the staged records."
+)
+@click.option(
+    "--company",
+    default=None,
+    help="Company id or external id (e.g. 'base.main_company') to load into; "
+    "required when the target Odoo has more than one company.",
+)
+@click.option(
+    "--no-dedup",
+    "no_dedup",
+    is_flag=True,
+    default=False,
+    help="Do not merge customer/supplier records sharing a KvK/VAT number.",
+)
+@click.option(
+    "--result-account",
+    default=None,
+    help="In cutover, a source account code to close the profit-and-loss "
+    "accounts into (for a clean balance sheet); omit to carry each P&L balance.",
+)
+@click.option(
+    "--clearing-account",
+    default=None,
+    help="In cutover, the account code for the open-item clearing account "
+    "(a synthetic one is created when omitted).",
+)
+@click.option(
+    "--default-payment-days",
+    type=int,
+    default=30,
+    show_default=True,
+    help="Days after the invoice date used to derive an open-item due date "
+    "(XAF carries none).",
+)
+@click.option(
+    "--open-sale-journal",
+    default=None,
+    help="In cutover, a source journal code to post sale open-item invoices to "
+    "(a dedicated sale journal is created when omitted).",
+)
+@click.option(
+    "--open-purchase-journal",
+    default=None,
+    help="In cutover, a source journal code for the open-item bills "
+    "(a dedicated purchase journal is created when omitted).",
+)
+@click.option(
+    "--allow-control-total-mismatch",
+    is_flag=True,
+    default=False,
+    help="Stage even when the file's declared control totals do not match the "
+    "parse (otherwise an error). Use only after confirming the file is complete.",
+)
+@click.option(
+    "--match-accounts",
+    "match_accounts",
+    is_flag=True,
+    default=False,
+    help="Read the target chart over --connection-file and reference accounts "
+    "whose code already exists instead of creating them (for a pre-charted "
+    "company, e.g. l10n_nl). Matched accounts are never modified.",
+)
+@click.option(
+    "--allow-warnings",
+    is_flag=True,
+    default=False,
+    help="Stage even when preflight has warnings (errors always block).",
+)
+@click.option(
+    "--format",
+    "fmt",
+    default=None,
+    help="Force the audit-file format (e.g. 'xaf') instead of auto-detecting.",
+)
+@click.option(
+    "--post",
+    is_flag=True,
+    default=False,
+    help="Also emit a post step in the generated flows.yml, so loading the "
+    "stage posts the journal entries too. Posting is one-way; the default "
+    "stays draft (load only).",
+)
+def auditfile_stage_cmd(
+    file: str,
+    out_dir: str,
+    mode: str,
+    connection_file: str | None,
+    account_map: str | None,
+    prefix: str,
+    company: str | None,
+    no_dedup: bool,
+    result_account: str | None,
+    clearing_account: str | None,
+    default_payment_days: int,
+    open_sale_journal: str | None,
+    open_purchase_journal: str | None,
+    allow_control_total_mismatch: bool,
+    match_accounts: bool,
+    allow_warnings: bool,
+    fmt: str | None,
+    post: bool,
+) -> None:
+    """Compile an audit file into a loadable stage directory.
+
+    Reads FILE, writes Odoo-shaped CSVs plus a generated flows.yml to --out, and
+    runs preflight. Load the result with ``fluvo --flow-file <out>/flows.yml``.
+    Nothing is *written* to Odoo; ``--match-accounts`` only *reads* the target
+    chart to reference accounts that already exist, and ``--post`` only changes
+    what the *generated* flow will do (the load stays draft unless asked).
+    """
+    from rich.console import Console
+
+    from .auditfile import read_auditfile
+    from .auditfile.stage import load_account_overrides, stage
+    from .lib.core import FluvoError
+    from .lib.internal.ui import _show_error_panel
+
+    console = Console()
+    try:
+        ledger = read_auditfile(file, fmt=fmt)
+        overrides = load_account_overrides(account_map) if account_map else None
+        matches = _auditfile_account_matches(match_accounts, connection_file, company)
+        result = stage(
+            ledger,
+            out_dir,
+            mode=mode.lower(),
+            prefix=prefix,
+            connection_file=connection_file,
+            account_overrides=overrides,
+            account_matches=matches,
+            allow_warnings=allow_warnings,
+            allow_control_total_mismatch=allow_control_total_mismatch,
+            company=company,
+            dedup=not no_dedup,
+            result_account=result_account,
+            clearing_account=clearing_account,
+            default_payment_days=default_payment_days,
+            open_sale_journal=open_sale_journal,
+            open_purchase_journal=open_purchase_journal,
+            post=post,
+            **_auditfile_target_fields(connection_file, prefix),
+        )
+    except FluvoError as exc:
+        _show_error_panel("Audit file", str(exc))
+        raise SystemExit(exc.exit_code) from exc
+    if result.matched_accounts:
+        console.print(
+            f"[cyan]Matched[/cyan] {len(result.matched_accounts)} account(s) "
+            "onto the existing chart (referenced, not created)."
+        )
+
+    for line in result.report.summary_lines():
+        console.print(line)
+    if result.blocked:
+        console.print(
+            f"[yellow]Blocked:[/yellow] wrote data + preflight.json to "
+            f"{result.out_dir}, but no flows.yml. Fix the findings (or pass "
+            f"--allow-warnings) and re-run."
+        )
+        raise SystemExit(1)
+    console.print(
+        f"[green]Staged[/green] {result.out_dir}\n"
+        f"Load with: fluvo --flow-file {result.flows_path}"
+    )
 
 
 # --- VAT Validation Command Group ---
@@ -2174,6 +2510,94 @@ def write_cmd(connection_file: str, **kwargs: Any) -> None:
         kwargs["context"] = context
 
     run_write(**kwargs)
+
+
+# --- Post Command ---
+@cli.command(name="post")
+@click.option(
+    "--connection-file",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False),
+    help="Path to the Odoo connection file.",
+)
+@click.option(
+    "--file",
+    "file",
+    required=True,
+    help="The source CSV the account.move records were imported from; its ids "
+    "select which moves to post.",
+)
+@click.option(
+    "--size", "batch_size", default=100, type=int, help="Moves posted per RPC call."
+)
+@click.option("-s", "--sep", "separator", default=";", help="CSV separator character.")
+@click.option("--encoding", default="utf-8", help="Encoding of the data file.")
+@click.option(
+    "--dry-run",
+    "dry_run",
+    is_flag=True,
+    default=False,
+    help="Report what would post and what is blocked, without writing.",
+)
+@click.option(
+    "--quiet", is_flag=True, default=False, help="Suppress phase/progress lines."
+)
+def post_cmd(
+    connection_file: str,
+    file: str,
+    batch_size: int,
+    separator: str,
+    encoding: str,
+    dry_run: bool,
+    quiet: bool,
+) -> None:
+    """Post imported draft journal entries (the explicit, one-way step).
+
+    Exit code follows ``fluvo import``: a run that could not start or posted
+    nothing (``FAILED``), or was cancelled, exits non-zero; a partial run (some
+    posted, some refused) exits 0 but writes a ``_post_fail.csv`` and prints a
+    PARTIAL summary. In a flow a partial run is never ``ok`` — its fail file
+    drives ``on_error`` and the run's exit code (#390), so an unposted move is
+    never hidden.
+    """
+    from .lib.actions.move_poster import run_post_moves
+    from .lib.core import RunStatus
+    from .lib.internal.reporter import ConsoleReporter
+
+    result = run_post_moves(
+        connection_file,
+        file,
+        batch_size=batch_size,
+        separator=separator,
+        encoding=encoding,
+        dry_run=dry_run,
+        reporter=ConsoleReporter(quiet=quiet),
+    )
+    _render_post_result(result)
+    if result.status in (RunStatus.FAILED, RunStatus.CANCELLED):
+        raise SystemExit(1)
+
+
+def _render_post_result(result: "RunResult") -> None:
+    """Print a one-line reconciliation summary of a post run.
+
+    Args:
+        result: The :class:`RunResult` from :func:`run_post_moves`.
+    """
+    from rich.console import Console
+
+    st = result.stats
+    console = Console(stderr=True)
+    reasons = ", ".join(f"{k}={v}" for k, v in sorted(st.reasons.items()))
+    console.print(
+        f"[bold]post[/bold] {result.status.value}: "
+        f"{st.created} posted, {st.failed} failed, {st.unaccounted} unaccounted "
+        f"of {st.total}" + (f" ({reasons})" if reasons else "")
+    )
+    for err in result.errors:
+        console.print(f"[yellow]{err.kind}[/yellow]: {err.message}")
+    if fail := result.artifacts.get("fail_file"):
+        console.print(f"[dim]fail file: {fail}[/dim]")
 
 
 # --- Export Command ---

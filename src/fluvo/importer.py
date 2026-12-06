@@ -1084,9 +1084,13 @@ def run_import(  # noqa: C901
     # --adaptive-throttle) tune a non-constraint on server-bound heavy models, so
     # the real figure is where the time actually goes.
     rows_per_s = (total_processed / elapsed) if elapsed > 0 else 0.0
+    # In o2m mode `total_records` counts parent records; the continuation line
+    # rows are reported alongside so the figure stays a records story.
+    line_rows = stats.get("line_rows", 0)
+    line_suffix = f" ({line_rows} line row(s))" if line_rows else ""
     log.info(
-        f"{total_processed} records processed for '{model}' in {elapsed:.2f}s "
-        f"({rows_per_s:.1f} rows/s)."
+        f"{total_processed} records{line_suffix} processed for '{model}' in "
+        f"{elapsed:.2f}s ({rows_per_s:.1f} rows/s)."
     )
 
     # Make the per-record binary-search fallback visible: a few unresolvable
@@ -1101,6 +1105,19 @@ def run_import(  # noqa: C901
 
     _render_translation_summary(translation_summaries)
     _render_company_summary(company_summaries)
+
+    # Rows the immutable guard (#358) refused before the load: a re-run onto a
+    # posted/cancelled move. They are counted as failures and written to the
+    # fail file; surface them so a re-run's "failures" are not read as data bugs.
+    _guarded = stats.get("immutable_guarded")
+    immutable_guarded: dict[str, int] = _guarded if isinstance(_guarded, dict) else {}
+    if immutable_guarded:
+        total_guarded = sum(immutable_guarded.values())
+        log.warning(
+            f"{total_guarded} row(s) targeted an already posted/cancelled move "
+            f"and were refused before any write (counted as failed; see the fail "
+            f"file): {dict(immutable_guarded)}. Nothing on those moves was changed."
+        )
 
     # Check for unaccounted records and warn the user
     unaccounted = stats.get("unaccounted_records", 0)
