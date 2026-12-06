@@ -283,25 +283,13 @@ audit-file import is therefore the **booked** case above: amounts land in the
 company currency as the file booked them, and the load itself does no conversion.
 Load currencies and rates yourself if you need revaluation or reporting on top.
 
-When you do load rates — for the derived case, or to prepare revaluation —
-load them as their own step, with the same idempotent loader (keyed by a
-deterministic external id so a re-run updates rather than duplicates):
-
-```text
-id,currency_id/id,name,rate
-rates_EUR_2024-01-01,base.EUR,2024-01-01,1.0894
-rates_EUR_2024-02-01,base.EUR,2024-02-01,1.0831
-```
-
-- Load the **`rate`** column (the "Technical Rate"). It is the one writable,
-  version-stable rate field across Odoo 16–20; `company_rate` /
-  `inverse_company_rate` are convenience fields computed from it (and Odoo 20
-  discards them when `rate` is also given). Odoo 20 enforces `rate > 0`.
-- Leave **`company_id` empty** for a rate that applies to every company; set it
-  only when a company keeps its own rate series. Conversion reads global and
-  company-specific rates together, preferring the company's own.
-- The currency must be **active** (`res.currency.active = True`) before it can be
-  used on an entry.
+When you do load rates — for the derived case, or to prepare revaluation — load
+them as their own step, before the entries that use them, with the same idempotent
+loader. The mechanics (which column to load, global vs. company rates, activating
+the currency) are the same for every monetary import, so they live in one place:
+see [Currencies and rates come first](#currencies-and-rates-come-first).
+That rule applies to sale and purchase orders too — they are not audit-file
+imports, but they store a dated `currency_rate` the same way.
 
 ## What lands, and what is deferred
 

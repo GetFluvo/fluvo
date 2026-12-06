@@ -234,6 +234,61 @@ By importing the source fields, you ensure that Odoo's business logic is trigger
 
 ---
 
+(currencies-and-rates-come-first)=
+## Currencies and rates come first
+
+When you import dated records in a foreign currency — journal entries, sale
+orders, purchase orders, invoices — activate the currency and load its exchange
+rates **before** those records. Odoo fixes each record's currency conversion **at
+creation time** from the rate of the record's own date, and it does not revisit
+that decision when you load rates later.
+
+Two things are fixed when the record is created:
+
+- **The stored `currency_rate`.** A `sale.order` and a `purchase.order` each store
+  a `currency_rate`, computed once at creation from the `res.currency.rate` rate
+  of its `date_order`. An order dated after a rate change stores the newer rate,
+  one dated before it stores the earlier one (verified on Odoo 16–20). The order's
+  own amounts stay in the order currency — the rate is metadata for later
+  conversion, not applied to the stored totals.
+- **A company amount Odoo derives.** A journal-entry line that carries only a
+  foreign `amount_currency` (no company amount) has its company balance derived at
+  the move date's rate (`balance = amount_currency / rate`). A line that already
+  carries its booked company amount is kept as booked — see the audit-file guide
+  for that split.
+
+Because these computes depend only on the record's currency, date and company —
+never on the `res.currency.rate` table — loading a rate **after** a record exists
+does **not** retro-correct it. An order imported before any rate for its currency
+exists falls back to `currency_rate = 1.0`, and loading that date's rate afterwards
+leaves the already-imported order at `1.0`; only a record imported after the rate
+carries it (verified on Odoo 16–20). If you loaded rates too late, re-import the
+affected records.
+
+So the order of steps is: **activate the currency → load the rate series → import
+the dated records.**
+
+Load the rate table as its own step, with the same idempotent loader (keyed by a
+deterministic external id so a re-run updates rather than duplicates):
+
+```text
+id,currency_id/id,name,rate
+rates_EUR_2024-01-01,base.EUR,2024-01-01,1.0894
+rates_EUR_2024-02-01,base.EUR,2024-02-01,1.0831
+```
+
+- Load the **`rate`** column (the "Technical Rate"). It is the one writable,
+  version-stable rate field across Odoo 16–20; `company_rate` /
+  `inverse_company_rate` are convenience fields computed from it (and Odoo 20
+  discards them when `rate` is also given). Odoo 20 enforces `rate > 0`.
+- Leave **`company_id` empty** for a rate that applies to every company; set it
+  only when a company keeps its own rate series. Conversion reads global and
+  company-specific rates together, preferring the company's own.
+- The currency must be **active** (`res.currency.active = True`) before it can be
+  used on a record.
+
+---
+
 ## The `Processor` Class
 
 The `Processor` is the central component of the transform phase. It handles reading the source file, applying the mapping, and generating the output files required for the load phase.
