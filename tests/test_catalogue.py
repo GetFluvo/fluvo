@@ -35,8 +35,14 @@ def test_plan_keeps_what_both_sides_have() -> None:
     entry = cat.CatalogueEntry(
         "x.model", (("name", "privilege_id"), ("name", "category_id")), ("a", "b", "c")
     )
-    target = {"name": {}, "category_id": {}, "a": {}, "b": {}}
-    source = {"name": {}, "category_id": {}, "privilege_id": {}, "a": {}, "c": {}}
+    target: dict[str, Any] = {"name": {}, "category_id": {}, "a": {}, "b": {}}
+    source: dict[str, Any] = {
+        "name": {},
+        "category_id": {},
+        "privilege_id": {},
+        "a": {},
+        "c": {},
+    }
     key, fields, dropped, reason = cat.plan_entry(entry, target, source)
     assert reason == ""
     assert key == ["name", "category_id"]  # privilege_id missing on the target
@@ -86,8 +92,8 @@ class _Conn:
 
 def test_batch_writes_report_differences_and_numbered_fixes(tmp_path: Path) -> None:
     """One run: report.csv, differences.csv and a fix file per changed model."""
-    company_fields = {"name": {}, "email": {}, "phone": {}}
-    param_fields = {"key": {}, "value": {}}
+    company_fields: dict[str, Any] = {"name": {}, "email": {}, "phone": {}}
+    param_fields: dict[str, Any] = {"key": {}, "value": {}}
     target = _Conn({"res.company": company_fields, "ir.config_parameter": param_fields})
     source = _Conn({"res.company": company_fields, "ir.config_parameter": param_fields})
     calls: list[dict[str, Any]] = []
