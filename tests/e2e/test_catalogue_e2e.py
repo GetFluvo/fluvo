@@ -1,0 +1,211 @@
+"""Copy selected settings from one live Odoo to another (#428, #429, #434).
+
+The scenario: the reference database (here the e2e *source* DB) gained an extra
+company and a changed system parameter; the other database (the *target*) has
+its own data and must not be restored over. Everything runs through the CLI,
+with both connections chosen by registry key:
+
+1. ``compare --catalogue config`` writes a report and numbered fix files;
+2. a reviewer switches one row off (``_APPLY = 0``);
+3. ``fluvo import`` loads the fix files in order;
+4. a second compare is clean for what was applied, and the switched-off row
+   is still reported.
+
+Synthetic data only.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+import pytest
+from click.testing import CliRunner
+
+from fluvo import __main__
+
+from . import assertions as A
+
+EXTRA_CO = "Cfg E2E Extra Co"
+PARAM = "fluvo.e2e.cfg_param"
+SKIPPED_PARAM = "fluvo.e2e.cfg_param_skipped"
+MODELS = "res.company,ir.config_parameter"
+
+
+def _registry(path: Path, target: dict[str, Any], source: dict[str, Any]) -> None:
+    def entry(name: str, cfg: dict[str, Any]) -> str:
+        return (
+            f"[connections.{name}]\n"
+            f'hostname = "{cfg["hostname"]}"\n'
+            f'database = "{cfg["database"]}"\n'
+            f'login = "{cfg["login"]}"\n'
+            f"port = {cfg['port']}\n"
+            f'protocol = "{cfg["protocol"]}"\n'
+            'password_env = "FLUVO_E2E_CFG_PW"\n\n'
+        )
+
+    path.write_text("schema = 1\n\n" + entry("test", target) + entry("prod", source))
+
+
+def _set_param(rpc: Any, key: str, value: str) -> None:
+    params = rpc.get_model("ir.config_parameter")
+    found = params.search([("key", "=", key)])
+    if found:
+        params.write(found, {"value": value})
+    else:
+        params.create({"key": key, "value": value})
+
+
+def _param(rpc: Any, key: str) -> str | None:
+    rows = rpc.get_model("ir.config_parameter").search_read(
+        [("key", "=", key)], ["value"]
+    )
+    return rows[0]["value"] if rows else None
+
+
+def _compare(runner: CliRunner, reg: Path, out: Path, env: dict[str, str]) -> Any:
+    result = runner.invoke(
+        __main__.cli,
+        [
+            "compare",
+            "--connection",
+            "test",
+            "--against-connection",
+            "prod",
+            "--registry",
+            str(reg),
+            "--catalogue",
+            "config",
+            "--models",
+            MODELS,
+            "--output-dir",
+            str(out),
+        ],
+        env=env,
+    )
+    assert result.exit_code == 0, result.output
+    return pl.read_csv(out / "report.csv", separator=";", infer_schema_length=0)
+
+
+def test_catalogue_compare_review_and_import(
+    conn_config: dict[str, Any],
+    conn_config_source: dict[str, Any],
+    rpc: Any,
+    rpc_source: Any,
+    tmp_path: Path,
+) -> None:
+    """Prod gained a company and changed parameters; copy them, minus one."""
+    # Reference side: a new company (the admin may use it) and two parameters.
+    companies = rpc_source.get_model("res.company")
+    if not companies.search([("name", "=", EXTRA_CO)]):
+        cid = companies.create({"name": EXTRA_CO, "email": "extra@example.test"})
+        rpc_source.get_model("res.users").write([2], {"company_ids": [(4, cid)]})
+    _set_param(rpc_source, PARAM, "prod-value")
+    _set_param(rpc_source, SKIPPED_PARAM, "prod-only")
+    _set_param(rpc, PARAM, "test-value")
+
+    reg = tmp_path / "fluvo-connections.toml"
+    _registry(reg, conn_config, conn_config_source)
+    env = {"FLUVO_E2E_CFG_PW": str(conn_config["password"])}
+    runner = CliRunner()
+
+    report = _compare(runner, reg, tmp_path / "run1", env)
+    rows = {r["model"]: r for r in report.to_dicts()}
+    assert rows["res.company"]["status"] == "compared", rows["res.company"]
+    assert int(rows["res.company"]["creates"]) >= 1
+    assert rows["ir.config_parameter"]["status"] == "compared"
+    assert int(rows["ir.config_parameter"]["updates"]) >= 1
+    assert int(rows["ir.config_parameter"]["creates"]) >= 1
+    # database.* parameters are never part of the comparison.
+    diffs = pl.read_csv(tmp_path / "run1" / "differences.csv", separator=";")
+    assert not diffs.filter(pl.col("key").str.starts_with("database.")).height
+
+    # Review: switch the second parameter off.
+    params_fix = Path(rows["ir.config_parameter"]["fixes_file"])
+    fix = pl.read_csv(params_fix, separator=";", infer_schema_length=0)
+    assert set(fix["_ACTION"]) <= {"update", "create"}
+    fix = fix.with_columns(
+        pl.when(pl.col("key") == SKIPPED_PARAM)
+        .then(pl.lit("0"))
+        .otherwise(pl.col("_APPLY"))
+        .alias("_APPLY")
+    )
+    fix.write_csv(params_fix, separator=";")
+
+    # Apply in the numbered order, through the import CLI, twice (idempotent).
+    for _ in range(2):
+        for model in ("res.company", "ir.config_parameter"):
+            result = runner.invoke(
+                __main__.cli,
+                [
+                    "import",
+                    "--connection",
+                    "test",
+                    "--registry",
+                    str(reg),
+                    "--model",
+                    model,
+                    "--file",
+                    rows[model]["fixes_file"],
+                    "--no-preflight-checks",
+                ],
+                env=env,
+            )
+            assert result.exit_code == 0, result.output
+            # A partial import still exits 0 by policy, so check the fail file.
+            fixes_path = Path(rows[model]["fixes_file"])
+            fail = fixes_path.parent / "test" / f"{model.replace('.', '_')}_fail.csv"
+            failed = fail.read_text().splitlines()[1:] if fail.exists() else []
+            assert not failed, failed
+
+    A.assert_db_count(rpc, "res.company", [("name", "=", EXTRA_CO)], 1)
+    assert _param(rpc, PARAM) == "prod-value"
+    A.assert_db_count(rpc, "ir.config_parameter", [("key", "=", PARAM)], 1)
+    assert _param(rpc, SKIPPED_PARAM) is None  # the reviewer switched it off
+
+    report = _compare(runner, reg, tmp_path / "run2", env)
+    rows = {r["model"]: r for r in report.to_dicts()}
+    assert rows["res.company"]["only_in_source"] == "0", rows["res.company"]
+    assert rows["ir.config_parameter"]["only_in_source"] == "1"  # the skipped one
+    after = pl.read_csv(tmp_path / "run2" / "differences.csv", separator=";")
+    assert not after.filter(pl.col("key") == PARAM).height
+
+
+@pytest.mark.parametrize("model", ["mail.template"])
+def test_catalogue_skips_models_that_are_not_installed(
+    conn_config: dict[str, Any],
+    conn_config_source: dict[str, Any],
+    rpc: Any,
+    tmp_path: Path,
+    model: str,
+) -> None:
+    """A model whose module is missing is reported as skipped, not dropped."""
+    if rpc.get_model("ir.model").search_count([("model", "=", model)]):
+        pytest.skip(f"{model} is installed in this database")
+    reg = tmp_path / "fluvo-connections.toml"
+    _registry(reg, conn_config, conn_config_source)
+    env = {"FLUVO_E2E_CFG_PW": str(conn_config["password"])}
+    result = CliRunner().invoke(
+        __main__.cli,
+        [
+            "compare",
+            "--connection",
+            "test",
+            "--against-connection",
+            "prod",
+            "--registry",
+            str(reg),
+            "--catalogue",
+            "config",
+            "--models",
+            model,
+            "--output-dir",
+            str(tmp_path / "out"),
+        ],
+        env=env,
+    )
+    assert result.exit_code == 0, result.output
+    report = pl.read_csv(tmp_path / "out" / "report.csv", separator=";")
+    assert report["status"].to_list() == ["skipped"]
+    assert "not installed" in report["reason"][0]
