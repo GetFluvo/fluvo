@@ -3193,14 +3193,16 @@ def _compare_catalogue(kwargs: dict[str, Any]) -> None:
             str(s.differing_records) if s else "",
             str(s.only_in_source) if s else "",
             str(s.only_in_target) if s else "",
-            f"{o.fixes_file} ({o.updates}/{o.creates})" if o.fixes_file else "",
+            "\n".join(f for f in (o.fixes_file, o.creates_file) if f)
+            + (f" ({o.updates}/{o.creates})" if o.updates or o.creates else ""),
         )
     console = Console()
     console.print(table)
     console.print(
         f"Report: {kwargs['output_dir']}/report.csv, cell differences: "
         f"{kwargs['output_dir']}/differences.csv. Review each fix file (set _APPLY "
-        "to 0 to skip a row), then import them in the numbered order with "
+        "to 0 to skip a row), then import them in the numbered order (a model's "
+        "_creates file right after its fix file) with "
         "`fluvo import --model <model> --file <fix file>`. Nothing was written to "
         "either database."
     )

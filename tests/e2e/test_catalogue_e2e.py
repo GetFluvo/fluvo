@@ -121,10 +121,16 @@ def test_catalogue_compare_review_and_import(
     diffs = pl.read_csv(tmp_path / "run1" / "differences.csv", separator=";")
     assert not diffs.filter(pl.col("key").str.starts_with("database.")).height
 
+    # Parameters have no external ids, so updates are addressed by database id
+    # and the creates sit in their own file (an empty .id breaks Odoo 16/17).
+    params = rows["ir.config_parameter"]
+    assert params["fixes_file"] and params["creates_file"]
+    assert ".id" in pl.read_csv(params["fixes_file"], separator=";").columns
+
     # Review: switch the second parameter off.
-    params_fix = Path(rows["ir.config_parameter"]["fixes_file"])
+    params_fix = Path(params["creates_file"])
     fix = pl.read_csv(params_fix, separator=";", infer_schema_length=0)
-    assert set(fix["_ACTION"]) <= {"update", "create"}
+    assert set(fix["_ACTION"]) == {"create"}
     fix = fix.with_columns(
         pl.when(pl.col("key") == SKIPPED_PARAM)
         .then(pl.lit("0"))
@@ -134,8 +140,14 @@ def test_catalogue_compare_review_and_import(
     fix.write_csv(params_fix, separator=";")
 
     # Apply in the numbered order, through the import CLI, twice (idempotent).
+    files = [
+        (model, rows[model][column])
+        for model in ("res.company", "ir.config_parameter")
+        for column in ("fixes_file", "creates_file")
+        if rows[model][column]
+    ]
     for _ in range(2):
-        for model in ("res.company", "ir.config_parameter"):
+        for model, path in files:
             result = runner.invoke(
                 __main__.cli,
                 [
@@ -147,15 +159,14 @@ def test_catalogue_compare_review_and_import(
                     "--model",
                     model,
                     "--file",
-                    rows[model]["fixes_file"],
+                    path,
                     "--no-preflight-checks",
                 ],
                 env=env,
             )
             assert result.exit_code == 0, result.output
             # A partial import still exits 0 by policy, so check the fail file.
-            fixes_path = Path(rows[model]["fixes_file"])
-            fail = fixes_path.parent / "test" / f"{model.replace('.', '_')}_fail.csv"
+            fail = Path(path).parent / "test" / f"{model.replace('.', '_')}_fail.csv"
             failed = fail.read_text().splitlines()[1:] if fail.exists() else []
             assert not failed, failed
 

@@ -33,6 +33,7 @@ from .compare import (
     CompareError,
     CompareOptions,
     CompareResult,
+    creates_path,
     run_compare,
 )
 from .conf_lib import get_connection_from_config
@@ -213,8 +214,10 @@ class ModelOutcome:
         reason: Why a model was skipped or failed.
         result: The comparison result, when compared.
         fixes_file: The fix file written, if it has rows.
-        updates: Update rows in the fix file.
-        creates: Create rows in the fix file.
+        creates_file: The separate create file, when the fix file addresses
+            records by database id (see :func:`fluvo.lib.compare.split_fixes`).
+        updates: Update rows written.
+        creates: Create rows written.
     """
 
     order: int
@@ -226,6 +229,7 @@ class ModelOutcome:
     reason: str = ""
     result: CompareResult | None = None
     fixes_file: str = ""
+    creates_file: str = ""
     updates: int = 0
     creates: int = 0
 
@@ -414,15 +418,20 @@ def run_catalogue_compare(
             outcomes.append(outcome)
             continue
         outcome.status, outcome.result = "compared", result
-        if os.path.exists(fixes):
-            written = pl.read_csv(fixes, separator=separator, infer_schema_length=0)
-            if written.height:
-                outcome.fixes_file = fixes
-                actions = written[ACTION_COLUMN].to_list()
-                outcome.updates = actions.count("update")
-                outcome.creates = actions.count("create")
-            else:
-                os.remove(fixes)
+        for path, attr in (
+            (fixes, "fixes_file"),
+            (creates_path(fixes), "creates_file"),
+        ):
+            if not os.path.exists(path):
+                continue
+            written = pl.read_csv(path, separator=separator, infer_schema_length=0)
+            if not written.height:
+                os.remove(path)
+                continue
+            setattr(outcome, attr, path)
+            actions = written[ACTION_COLUMN].to_list()
+            outcome.updates += actions.count("update")
+            outcome.creates += actions.count("create")
         if not result.differences.is_empty():
             diff_parts.append(
                 result.differences.select(
@@ -476,6 +485,7 @@ def _write_report(path: str, outcomes: list[ModelOutcome], separator: str) -> No
         "updates",
         "creates",
         "fixes_file",
+        "creates_file",
         "dropped_fields",
         "reason",
     ]
@@ -500,6 +510,7 @@ def _write_report(path: str, outcomes: list[ModelOutcome], separator: str) -> No
                     o.updates,
                     o.creates,
                     o.fixes_file,
+                    o.creates_file,
                     ",".join(o.dropped_fields),
                     o.reason,
                 ]
