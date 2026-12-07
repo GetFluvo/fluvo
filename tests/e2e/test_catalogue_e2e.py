@@ -288,8 +288,14 @@ def test_company_map_matches_a_company_named_differently(
         report = pl.read_csv(
             tmp_path / out / "report.csv", separator=";", infer_schema_length=0
         )
-        path = report["fixes_file"][0]
-        frame = pl.read_csv(path, separator=";", infer_schema_length=0)
+        frames = [
+            pl.read_csv(p, separator=";", infer_schema_length=0).drop(
+                ".id", strict=False
+            )
+            for p in (report["fixes_file"][0], report["creates_file"][0])
+            if p
+        ]
+        frame = pl.concat(frames, how="diagonal")
         return frame.filter(pl.col("name").str.starts_with("Cfg Map"))
 
     plain_rows = fixes_for("plain")
