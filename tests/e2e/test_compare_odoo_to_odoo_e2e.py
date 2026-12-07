@@ -126,6 +126,7 @@ def test_two_live_instances_report_only_the_real_drift(
 def test_a_fix_file_from_the_source_instance_closes_the_difference(
     conn_config_source: dict[str, Any],
     conn_config: dict[str, Any],
+    rpc: Any,
 ) -> None:
     """The compare-review-import loop, with the source values coming from an Odoo."""
     fixes = Path(__file__).parent / "_o2o_fixes.csv"
@@ -135,14 +136,21 @@ def test_a_fix_file_from_the_source_instance_closes_the_difference(
         assert fixes.exists(), "no fix file was written"
 
         frame = pl.read_csv(fixes, separator=";", infer_schema_length=0)
-        assert frame.height == 1
+        # One update for the renamed partner and, since #428, one create for the
+        # partner only the source has.
+        assert sorted(frame["_ACTION"].to_list()) == ["create", "update"]
+        assert set(frame["_APPLY"].to_list()) == {"1"}
         ok, stats = load_dataframe(frame, conn_config, MODEL)
         assert ok, f"loading the fix file failed: {stats}"
-        # An update, not a new partner.
-        assert stats["created_records"] in (0, 1)
 
         after = _compare(conn_config_source, conn_config)
         assert after.stats.differing_cells == 0
-        assert after.stats.identical_records == len(_SHARED)
+        assert after.stats.only_in_source == 0
+        assert after.stats.identical_records == len(_SHARED) + len(_SOURCE_ONLY)
+
+        # Loading the same file again updates; it never duplicates the create.
+        ok, _ = load_dataframe(frame, conn_config, MODEL)
+        assert ok
+        A.assert_db_count(rpc, MODEL, _domain(_SOURCE_ONLY), len(_SOURCE_ONLY))
     finally:
         fixes.unlink(missing_ok=True)

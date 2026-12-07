@@ -2978,9 +2978,16 @@ def _literal_option(raw: str | None, option: str, expected: type) -> Any:
     "--write-fixes",
     default=None,
     type=click.Path(dir_okay=False),
-    help="Write a Fluvo-loadable CSV of the file's values for the differing "
-    "records. Review it, then load it with `fluvo import` -- compare itself never "
-    "writes to Odoo.",
+    help="Write a Fluvo-loadable CSV that makes Odoo match the source: an update "
+    "row per differing record and a create row per record only the source has. "
+    "Set _APPLY to 0 on a row to skip it, then load the file with `fluvo import` "
+    "-- compare itself never writes to Odoo.",
+)
+@click.option(
+    "--no-creates",
+    is_flag=True,
+    default=False,
+    help="With --write-fixes: leave out records that exist only in the source.",
 )
 @click.option(
     "--fail-on-difference",
@@ -3071,6 +3078,7 @@ def compare_cmd(**kwargs: Any) -> None:
             fmt=kwargs["report_format"].lower(),
             output=kwargs["output"],
             write_fixes=kwargs["write_fixes"],
+            include_creates=not kwargs["no_creates"],
             reporter=ConsoleReporter(),
         )
     except CompareError as exc:

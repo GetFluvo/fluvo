@@ -189,6 +189,59 @@ def _parquet_to_temp_csv(parquet_path: str, separator: str) -> str:
     return tmp
 
 
+#: Review columns written by ``compare --write-fixes`` (#428).
+REVIEW_COLUMNS = ("_ACTION", "_APPLY")
+_SWITCHED_OFF = {"0", "false", "no", "n", "off"}
+
+
+def _review_to_temp_csv(path: str, separator: str, encoding: str) -> str | None:
+    """Honour a fix file's review columns before the load (#428).
+
+    Rows whose ``_APPLY`` is switched off (``0``, ``false``, ``no``, ``n``,
+    ``off``; an empty cell counts as on) are left out, and the ``_ACTION`` /
+    ``_APPLY`` columns are dropped, since neither is an Odoo field. Written as
+    a sibling temporary CSV, like a Parquet source; the caller removes it.
+
+    Args:
+        path: The source CSV.
+        separator: Field delimiter.
+        encoding: File encoding.
+
+    Returns:
+        str | None: The temporary CSV, or None when the file has no review
+        columns (it is then loaded as is).
+    """
+    with open(path, encoding=encoding, newline="") as handle:
+        header = next(csv.reader(handle, delimiter=separator), [])
+    present = [c for c in REVIEW_COLUMNS if c in header]
+    if not present:
+        return None
+    frame = pl.read_csv(
+        path,
+        separator=separator,
+        encoding="utf8" if encoding.lower().replace("-", "") == "utf8" else encoding,
+        infer_schema_length=0,
+        missing_utf8_is_empty_string=True,
+    )
+    total = frame.height
+    if "_APPLY" in frame.columns:
+        frame = frame.filter(
+            ~pl.col("_APPLY")
+            .fill_null("")
+            .str.strip_chars()
+            .str.to_lowercase()
+            .is_in(list(_SWITCHED_OFF))
+        )
+    skipped = total - frame.height
+    if skipped:
+        log.info(f"{skipped} row(s) switched off with _APPLY are not loaded.")
+    parent = str(Path(path).resolve().parent)
+    fd, tmp = tempfile.mkstemp(prefix=".fluvo_review_", suffix=".csv", dir=parent)
+    os.close(fd)
+    frame.drop(present).write_csv(tmp, separator=separator)
+    return tmp
+
+
 def _run_translation_passes(
     config: str | dict[str, Any],
     model: str,
@@ -663,6 +716,17 @@ def run_import(  # noqa: C901
             return None
         filename = parquet_temp
 
+    # A reviewed fix file from `compare --write-fixes` (#428): drop the rows a
+    # reviewer switched off and the review columns themselves.
+    review_temp: str | None = None
+    if not fail:
+        try:
+            review_temp = _review_to_temp_csv(filename, separator, encoding)
+        except (OSError, pl.exceptions.PolarsError) as e:
+            log.debug(f"Review-column check skipped: {e}")
+        if review_temp:
+            filename = review_temp
+
     file_to_process = filename
     # Determine environment-specific output directory from config file name
     env_name = _get_env_from_config(config)
@@ -731,6 +795,7 @@ def run_import(  # noqa: C901
             allow_default_company=allow_default_company,
         ):
             _rm_temp(parquet_temp)
+            _rm_temp(review_temp)
             return None
 
     # Translation columns (field@lang, #254) are written in dedicated per-language
@@ -896,6 +961,7 @@ def run_import(  # noqa: C901
             "The import process failed. Check logs for details.",
         )
         _rm_temp(parquet_temp)
+        _rm_temp(review_temp)
         return None
 
     if id_map:
@@ -1253,6 +1319,7 @@ def run_import(  # noqa: C901
         )
 
     _rm_temp(parquet_temp)
+    _rm_temp(review_temp)
     return id_map
 
 

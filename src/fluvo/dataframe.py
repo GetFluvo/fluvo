@@ -170,6 +170,18 @@ def load_dataframe(
             "load_dataframe expects a polars.DataFrame; call .collect() on a "
             "LazyFrame first."
         )
+    # A reviewed fix file from `compare --write-fixes` (#428): honour _APPLY and
+    # drop the review columns, exactly as `fluvo import` does.
+    if "_APPLY" in df.columns:
+        df = df.filter(
+            ~pl.col("_APPLY")
+            .cast(pl.String, strict=False)
+            .fill_null("")
+            .str.strip_chars()
+            .str.to_lowercase()
+            .is_in(["0", "false", "no", "n", "off"])
+        )
+    df = df.drop([c for c in ("_ACTION", "_APPLY") if c in df.columns])
     at_columns = [c for c in df.columns if "@" in c]
     if at_columns:
         raise FluvoError(
