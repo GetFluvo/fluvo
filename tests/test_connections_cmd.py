@@ -14,7 +14,7 @@ from click.testing import CliRunner
 
 from fluvo import __main__
 
-SECRET = "s3cr3t-never-printed"  # noqa: S105 - synthetic
+CANARY = "canary-value-never-printed"  # synthetic value that must never be printed
 
 REGISTRY = (
     "schema = 1\n\n"
@@ -37,7 +37,7 @@ REGISTRY = (
 )
 LEGACY = (
     "[Connection]\nhostname = legacy.example.com\ndatabase = legacy_db\n"
-    f"login = admin\npassword = {SECRET}\nprotocol = jsonrpc\nport = 8069\n"
+    f"login = admin\npassword = {CANARY}\nprotocol = jsonrpc\nport = 8069\n"
 )
 
 
@@ -49,7 +49,7 @@ def _run(args: list[str], env: dict[str, str] | None = None) -> Any:
         return runner.invoke(
             __main__.cli,
             ["connections", *args, "--registry", "reg.toml"],
-            env={"FLUVO_T_PW": SECRET, "COLUMNS": "250", **(env or {})},
+            env={"FLUVO_T_PW": CANARY, "COLUMNS": "250", **(env or {})},
         )
 
 
@@ -57,7 +57,7 @@ def test_list_json_describes_every_entry_without_secrets() -> None:
     """All keys in file order, resolved fields, source, secret readiness."""
     result = _run(["list", "--json"], env={"FLUVO_P_KEY": ""})
     assert result.exit_code == 0, result.output
-    assert SECRET not in result.output
+    assert CANARY not in result.output
     rows = {r["key"]: r for r in json.loads(result.output)}
     assert list(rows) == ["test", "prod", "legacy", "broken"]
 
@@ -90,7 +90,7 @@ def test_show_json_one_key() -> None:
     """Show returns the same description for one key."""
     result = _run(["show", "legacy", "--json"])
     assert result.exit_code == 0, result.output
-    assert SECRET not in result.output
+    assert CANARY not in result.output
     row = json.loads(result.output)
     assert row["key"] == "legacy" and row["database"] == "legacy_db"
 
@@ -108,7 +108,7 @@ def test_table_output_has_no_secret(args: list[str]) -> None:
     """The human table never shows a secret either."""
     result = _run(args)
     assert result.exit_code == 0, result.output
-    assert SECRET not in result.output
+    assert CANARY not in result.output
     assert "FLUVO_T_PW" in result.output
 
 
@@ -119,14 +119,14 @@ def test_literal_secret_in_registry_is_flagged_not_echoed() -> None:
         Path("reg.toml").write_text(
             "schema = 1\n[connections.bad]\n"
             'hostname = "h"\ndatabase = "d"\nlogin = "l"\n'
-            f'password = "{SECRET}"\n'
+            f'password = "{CANARY}"\n'
         )
         result = runner.invoke(
             __main__.cli,
             ["connections", "list", "--json", "--registry", "reg.toml"],
         )
     assert result.exit_code == 0, result.output
-    assert SECRET not in result.output
+    assert CANARY not in result.output
     assert "literal secret" in json.loads(result.output)[0]["error"]
 
 
