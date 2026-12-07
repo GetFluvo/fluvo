@@ -152,17 +152,25 @@ def _read_config_file(config_file: str) -> dict[str, Any]:
     return dict(config["Connection"])
 
 
-def get_connection_from_config(config_file: str) -> Any:
+def get_connection_from_config(config_file: str | dict[str, Any]) -> Any:
     """Reads a config file and returns an Odoo connection.
 
-    It caches connections based on the file path to reuse them.
+    It caches connections based on the file path to reuse them. An already
+    resolved config dict (an inline registry entry, #434) is accepted too and
+    handed to :func:`get_connection_from_dict`, so every command can take a
+    ``--connection <key>`` without each call site branching on the type.
 
     Args:
-        config_file: The path to the connection.conf file.
+        config_file: The path to the connection.conf file, or a config dict.
 
     Returns:
         An initialized and connected Odoo client object.
+
+    Raises:
+        FileNotFoundError: If the file is missing or empty.
     """
+    if isinstance(config_file, dict):
+        return get_connection_from_dict(config_file)
     if config_file in _connection_cache:
         log.debug(f"Reusing cached connection for {config_file}")
         return _connection_cache[config_file]
