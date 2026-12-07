@@ -264,6 +264,21 @@ fluvo import --connection test --model res.company --file cfg-diff/01_res_compan
 fluvo import --connection test --model ir.config_parameter --file cfg-diff/02_ir_config_parameter_fixes.csv
 ```
 
+When the same company has a different name on each side, for example
+`Prod Co` in production and `Test Co` in test, its records would all look
+missing, because records are matched by their company's name. Map the names:
+
+```bash
+fluvo compare --connection test --against-connection prod \
+    --catalogue config --output-dir cfg-diff \
+    --company-map "Prod Co=Test Co"
+```
+
+The map renames companies on the reference side before matching. It applies
+to every field that points to a company and, for `res.company` itself, to the
+company name. The fix files then use the target's names. Repeat
+`--company-map` for each company. It also works for a single-model compare.
+
 `--models res.company,ir.config_parameter` limits a run to some models.
 `--fail-on-difference` makes it usable as a drift check.
 
