@@ -39,10 +39,16 @@ Example::
     port = 443
     protocol = "jsonrpcs"
     password_env = "FLUVO_PROD_PASSWORD"   # a reference; the secret stays in the env
+
+Instead of ``*_env``, ``password_cmd`` / ``api_key_cmd`` give an argv that
+prints the secret (#443), run without a shell, only for the connections a
+command uses. That lets one run reach two environments whose secrets a
+manager injects one environment at a time.
 """
 
 import configparser
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -62,7 +68,15 @@ PYPROJECT_FILENAME = "pyproject.toml"
 # environment variable), never inlined.
 _INLINE_OPTIONAL = {"port", "protocol", "user_agent"}
 _INLINE_REQUIRED = {"hostname", "database", "login"}
-_SECRET_REF_KEYS = {"password_env", "api_key_env"}
+_SECRET_ENV_KEYS = {"password_env", "api_key_env"}
+# An argv list that prints the secret: one fetch per connection, for runs that
+# address two environments whose secrets a manager injects one at a time (#443).
+_SECRET_CMD_KEYS = {"password_cmd", "api_key_cmd"}
+_SECRET_REF_KEYS = _SECRET_ENV_KEYS | _SECRET_CMD_KEYS
+SECRET_CMD_TIMEOUT = 120  # seconds; long enough for an interactive unlock
+# One fetch per command per process: resolving a connection twice in one run
+# must not prompt twice. Lives only as long as the process.
+_SECRET_CACHE: dict[tuple[str, ...], str] = {}
 _INLINE_KEYS = _INLINE_REQUIRED | _INLINE_OPTIONAL | _SECRET_REF_KEYS
 # A literal secret must never appear in a committed registry.
 _FORBIDDEN_INLINE = {"password", "api_key"}
@@ -162,6 +176,79 @@ def discover_registry(explicit: str | None) -> str | None:
     return str(pyproject) if in_pyproject else None
 
 
+def _secret_argv(key: str, ref_key: str, entry: dict[str, Any]) -> list[str]:
+    """Validate a ``*_cmd`` value: a non-empty list of strings.
+
+    Args:
+        key: The connection key.
+        ref_key: ``password_cmd`` or ``api_key_cmd``.
+        entry: The ``[connections.<key>]`` table.
+
+    Returns:
+        list[str]: The argv.
+
+    Raises:
+        InputError: When the value is not a non-empty list of strings. A plain
+            string is refused on purpose: it would need a shell to split.
+    """
+    argv = entry[ref_key]
+    if (
+        not isinstance(argv, list)
+        or not argv
+        or not all(isinstance(a, str) and a for a in argv)
+    ):
+        raise InputError(
+            f"connection '{key}': `{ref_key}` must be a list of strings (an argv, "
+            'e.g. ["pass", "show", "odoo/prod"]); it is never run through a shell.'
+        )
+    return argv
+
+
+def _run_secret_cmd(key: str, ref_key: str, argv: list[str]) -> str:
+    """Run a ``*_cmd`` argv and return its trimmed stdout as the secret (#443).
+
+    stdin and stderr stay on the terminal so a manager can prompt for an
+    unlock. The output is never included in an error message.
+
+    Args:
+        key: The connection key.
+        ref_key: ``password_cmd`` or ``api_key_cmd``.
+        argv: The command to run.
+
+    Returns:
+        str: The secret.
+
+    Raises:
+        ConnectError: On a missing executable, a timeout, a non-zero exit or
+            empty output, before any network call is made.
+    """
+    cached = _SECRET_CACHE.get(tuple(argv))
+    if cached:
+        return cached
+    where = f"connection '{key}': `{ref_key}` ({argv[0]})"
+    try:
+        done = subprocess.run(  # noqa: S603 - argv from the registry, no shell
+            argv,
+            stdout=subprocess.PIPE,
+            text=True,
+            timeout=SECRET_CMD_TIMEOUT,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise ConnectError(f"{where}: command not found.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ConnectError(f"{where}: no answer within {SECRET_CMD_TIMEOUT}s.") from exc
+    except OSError as exc:
+        raise ConnectError(f"{where}: could not run ({exc.strerror}).") from exc
+    if done.returncode != 0:
+        raise ConnectError(f"{where}: exited with status {done.returncode}.")
+    secret = (done.stdout or "").strip()
+    if not secret:
+        raise ConnectError(f"{where}: printed nothing.")
+    _SECRET_CACHE[tuple(argv)] = secret
+    return secret
+
+
 def _resolve_inline(key: str, entry: dict[str, Any]) -> dict[str, Any]:
     """Resolve an inline connection entry into a connection dict.
 
@@ -176,7 +263,8 @@ def _resolve_inline(key: str, entry: dict[str, Any]) -> dict[str, Any]:
     Raises:
         InputError: On a forbidden inline secret, a missing required field, the
             wrong number of secret references, or an unknown key.
-        ConnectError: If the referenced environment variable is unset or empty.
+        ConnectError: If the referenced environment variable is unset or empty,
+            or the ``*_cmd`` command fails.
     """
     forbidden = _FORBIDDEN_INLINE & set(entry)
     if forbidden:
@@ -196,21 +284,25 @@ def _resolve_inline(key: str, entry: dict[str, Any]) -> dict[str, Any]:
     secret_refs = _SECRET_REF_KEYS & set(entry)
     if len(secret_refs) != 1:
         raise InputError(
-            f"connection '{key}': needs exactly one of `password_env` or "
-            f"`api_key_env`, got {sorted(secret_refs)}."
+            f"connection '{key}': needs exactly one of `password_env`, "
+            f"`api_key_env`, `password_cmd` or `api_key_cmd`, got "
+            f"{sorted(secret_refs)}."
         )
 
     config: dict[str, Any] = {
         k: entry[k] for k in (_INLINE_REQUIRED | _INLINE_OPTIONAL) & set(entry)
     }
     ref_key = secret_refs.pop()
-    env_var = str(entry[ref_key])
-    secret = os.environ.get(env_var)
-    if not secret:
-        raise ConnectError(
-            f"connection '{key}': environment variable '{env_var}' "
-            f"(from `{ref_key}`) is unset or empty."
-        )
+    if ref_key in _SECRET_CMD_KEYS:
+        secret = _run_secret_cmd(key, ref_key, _secret_argv(key, ref_key, entry))
+    else:
+        env_var = str(entry[ref_key])
+        secret = os.environ.get(env_var) or ""
+        if not secret:
+            raise ConnectError(
+                f"connection '{key}': environment variable '{env_var}' "
+                f"(from `{ref_key}`) is unset or empty."
+            )
     # Both password and api_key map to odoolib's password field downstream.
     config["password"] = secret
     # The fail-file environment directory follows the connection key, not a file.
@@ -318,7 +410,11 @@ def _describe_inline_entry(entry: dict[str, Any], out: dict[str, Any]) -> None:
     for name in _DESCRIBED:
         out[name] = entry.get(name)
     refs = sorted(_SECRET_REF_KEYS & set(entry))
-    if refs:
+    if refs and refs[0] in _SECRET_CMD_KEYS:
+        # Never run here: describing must not fetch a secret or prompt.
+        out["secret_cmd"] = entry[refs[0]]
+        out["secret_set"] = None
+    elif refs:
         env_var = str(entry[refs[0]])
         out["secret_env"] = env_var
         out["secret_set"] = bool(os.environ.get(env_var))
@@ -330,7 +426,10 @@ def _describe_inline_entry(entry: dict[str, Any], out: dict[str, Any]) -> None:
     if _INLINE_REQUIRED - set(entry):
         problems.append(f"missing {sorted(_INLINE_REQUIRED - set(entry))}")
     if len(refs) != 1:
-        problems.append("needs exactly one of `password_env` or `api_key_env`")
+        problems.append(
+            "needs exactly one of `password_env`, `api_key_env`, `password_cmd` "
+            "or `api_key_cmd`"
+        )
     if problems:
         out["error"] = "; ".join(problems)
 

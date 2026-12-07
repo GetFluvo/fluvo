@@ -1117,7 +1117,9 @@ def _print_connections(rows: list[dict[str, Any]]) -> None:
     table.add_column("secret")
     table.add_column("source")
     for r in rows:
-        if "secret_env" in r:
+        if "secret_cmd" in r:
+            secret = f"command: {' '.join(r['secret_cmd'])}"
+        elif "secret_env" in r:
             secret = f"${r['secret_env']} ({'set' if r.get('secret_set') else 'unset'})"
         else:
             secret = "in file" if r.get("secret_set") else ""
