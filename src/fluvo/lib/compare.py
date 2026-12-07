@@ -1260,6 +1260,10 @@ def build_fix_frame(
     ``_ACTION`` says which kind each row is; ``_APPLY`` (default ``1``) lets a
     reviewer switch a row off. ``fluvo import`` honours and drops both.
 
+    When the target export has both ``id`` and ``.id``, both are written: an
+    existing record without an external id (created in the UI) is addressed by
+    its database id instead.
+
     Args:
         result: The comparison result.
         target: The Odoo-side frame, which must carry an addressing column.
@@ -1281,6 +1285,11 @@ def build_fix_frame(
     options = options or CompareOptions()
     if source is None or key is None or fields is None:
         return _legacy_fix_frame(result, target, column)
+    # With both columns available, each record is addressed by its external id
+    # when it has one and by its database id when it does not (a record created
+    # in the UI has none): one column for the whole file would leave such rows
+    # unaddressed, and the import would try to create them again.
+    both = column == id_column and ".id" in target.columns
 
     specs = [f for f in fields if not f.name.endswith("/.id") and f.name != ".id"]
     key_names = [k for k in key if not k.endswith("/.id") and k != ".id"]
@@ -1301,9 +1310,7 @@ def build_fix_frame(
         )
         src_rows = rows["source_row"].to_list()
         tgt_rows = rows["target_row"].to_list()
-        addr = target[tgt_rows].select(
-            pl.col(column).cast(pl.String, strict=False).alias(column)
-        )
+        addr = _address_rows(target[tgt_rows], column, both)
         upd = source[src_rows].select(values())
         parts.append(
             pl.concat([addr, upd], how="horizontal").with_columns(
@@ -1323,16 +1330,43 @@ def build_fix_frame(
         parts.append(
             new.with_columns(
                 pl.Series(column, ids, dtype=pl.String),
+                *([pl.lit("").alias(".id")] if both else []),
                 pl.lit("create").alias(ACTION_COLUMN),
             )
         )
-    order = [ACTION_COLUMN, APPLY_COLUMN, column, *value_cols]
+    order = [ACTION_COLUMN, APPLY_COLUMN, column, *([".id"] if both else [])]
+    order += value_cols
     if not parts:
         return pl.DataFrame(schema={c: pl.String for c in order})
     return (
         pl.concat(parts, how="diagonal")
         .with_columns(pl.lit("1").alias(APPLY_COLUMN))
         .select(order)
+    )
+
+
+def _address_rows(rows: pl.DataFrame, column: str, both: bool) -> pl.DataFrame:
+    """The addressing cells for existing target records.
+
+    Args:
+        rows: The target rows to address.
+        column: The addressing column picked for the file.
+        both: Whether to write ``id`` and ``.id`` side by side, filling ``.id``
+            only where a record has no external id.
+
+    Returns:
+        pl.DataFrame: ``column`` (and ``.id`` when ``both``).
+    """
+    xid = pl.col(column).cast(pl.String, strict=False).fill_null("")
+    if not both:
+        return rows.select(xid.alias(column))
+    has_xid = xid.str.contains(r"^[^.]+\.")
+    return rows.select(
+        pl.when(has_xid).then(xid).otherwise(pl.lit("")).alias(column),
+        pl.when(has_xid)
+        .then(pl.lit(""))
+        .otherwise(pl.col(".id").cast(pl.String, strict=False).fill_null(""))
+        .alias(".id"),
     )
 
 
@@ -1514,7 +1548,8 @@ def run_compare(  # noqa: C901
         delimiter: Field separator, for a delimited source file.
         sheet: Worksheet name, for a workbook.
         options: Locale and comparison settings.
-        fmt: ``table``, ``json`` or ``markdown``.
+        fmt: ``table``, ``json``, ``markdown``, or ``none`` for no console
+            output (a batch caller renders its own summary).
         output: Also write the report to this path.
         write_fixes: Write a Fluvo-loadable CSV that makes the target match the
             source to this path: updates for differing records and, unless
@@ -1641,7 +1676,9 @@ def run_compare(  # noqa: C901
     )
 
     fmt = fmt.lower()
-    if fmt == "json":
+    if fmt == "none":  # a batch caller (the catalogue) renders its own summary
+        pass
+    elif fmt == "json":
         Console().print_json(
             to_json(result, model, source_label=source_label, target_label=target_label)
         )

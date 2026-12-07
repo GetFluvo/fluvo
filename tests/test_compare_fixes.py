@@ -162,3 +162,32 @@ def test_import_without_review_columns_is_untouched(tmp_path: Path) -> None:
     src = tmp_path / "plain.csv"
     src.write_text("id;name\nm.a;A\n")
     assert _review_to_temp_csv(str(src), ";", "utf-8") is None
+
+
+def test_record_without_external_id_is_addressed_by_database_id() -> None:
+    """A record created in the UI has no external id: use its database id.
+
+    Leaving the row unaddressed would make the import try to create it again,
+    which a unique key (or a silent duplicate) turns into a failure.
+    """
+    source = pl.DataFrame({"key": ["a", "b", "c"], "value": ["1", "2", "3"]})
+    target = pl.DataFrame(
+        {
+            "id": ["base.a", "", None],
+            ".id": ["11", "12", "13"],
+            "key": ["a", "b", "c"],
+            "value": ["x", "x", "x"],
+        }
+    )
+    result = compare_frames(source, target, key="key", fields=["value"])
+    fixes = build_fix_frame(
+        result,
+        target,
+        source=source,
+        key=["key"],
+        fields=[FieldSpec("key"), FieldSpec("value")],
+        model="ir.config_parameter",
+    )
+    assert fixes.columns[:4] == [ACTION_COLUMN, APPLY_COLUMN, "id", ".id"]
+    rows = {r["key"]: (r["id"], r[".id"]) for r in fixes.to_dicts()}
+    assert rows == {"a": ("base.a", ""), "b": ("", "12"), "c": ("", "13")}
