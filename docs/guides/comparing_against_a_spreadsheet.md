@@ -250,6 +250,11 @@ The run writes to `--output-dir`:
 - `differences.csv`: every differing value, for all models.
 - `NN_<model>_fixes.csv`: one fix file per model that has something to change,
   numbered in load order (see [Then fixing](#then-fixing)).
+- `NN_<model>_fixes_creates.csv`: the new records for that model, written to
+  their own file when some existing records have no external id (records
+  created in the UI). Those records are addressed by their database id in a
+  `.id` column, and Odoo 16 and 17 cannot load new records from a file that
+  has that column. Import this file right after the model's fix file.
 
 Nothing is written to either database. Review each fix file, set `_APPLY` to
 `0` on the rows you do not want, then import the files in their numbered order:
