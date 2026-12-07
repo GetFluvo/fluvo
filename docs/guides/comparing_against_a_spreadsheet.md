@@ -194,6 +194,13 @@ Values are written in the form Odoo's import accepts:
 A database id from the source is never written, because it means nothing in
 the target.
 
+A target record created in the UI has no external id. When an update row needs
+one, every update row also gets the target's database id in a `.id` column. If
+the record has an external id as well, Odoo uses the external id. New records
+have no database id, and Odoo 16 and 17 reject a file with an empty `.id`
+cell, so in that case the `create` rows go to a separate file next to the fix
+file, `diff_creates.csv`. Load it after `diff.csv`.
+
 Two review columns come first. `_ACTION` says `update` or `create`. `_APPLY`
 defaults to `1`; set it to `0` to skip that row. `fluvo import` drops both
 columns and leaves out the rows you switched off.
