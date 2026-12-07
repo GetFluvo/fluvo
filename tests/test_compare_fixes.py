@@ -197,7 +197,8 @@ def test_record_without_external_id_is_addressed_by_database_id() -> None:
     assert rows == {"a": ("base.a", "11"), "b": ("", "12"), "c": ("", "13")}
     assert creates is not None and ".id" not in creates.columns
     assert creates["key"].to_list() == ["n"]
-    assert creates_path("/d/02_x_fixes.csv") == "/d/02_x_fixes_creates.csv"
+    expected = Path("d", "02_x_fixes_creates.csv")
+    assert Path(creates_path(str(Path("d", "02_x_fixes.csv")))) == expected
 
 
 def test_database_id_column_only_when_needed() -> None:
