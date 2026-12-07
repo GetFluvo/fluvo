@@ -212,6 +212,56 @@ is wrong. Then run:
 fluvo import --connection-file conf/connection.conf --model res.partner --file diff.csv
 ```
 
+## Comparing configuration between two databases
+
+To copy settings from one database to another without restoring one over the
+other, compare a whole catalogue of configuration models in one run. Typical
+cases are production and a test database that keeps its own users and data, or
+production that gained a company the test database lacks.
+
+```bash
+fluvo compare --connection test --against-connection prod \
+    --catalogue config --output-dir cfg-diff
+```
+
+`--connection` is the database to change, and `--against-connection` is the
+reference. Both accept a registry name or a connection file. The `config`
+catalogue covers these models, in load order (dependencies first):
+
+1. `res.company`
+2. `ir.config_parameter` (except the `database.*` parameters, which identify a
+   database)
+3. `res.groups`, `ir.model.access`, `ir.rule`
+4. `mail.template`, `sale.order.template`
+5. `stock.warehouse`, `stock.route`, `stock.rule`
+6. `account.journal`, `account.tax`, `account.fiscal.position`
+
+Each model has a natural key, such as `code` plus `company_id` for a journal,
+and a set of fields to compare. A run keeps only the fields that both databases
+have, so one catalogue works across Odoo 16–20. Fields it had to drop are listed
+in the report. A model that is not installed on one side is reported as
+`skipped`, never silently ignored. Both sides are read with every company the
+user can access and with archived records, so a new company's records are not
+invisible.
+
+The run writes to `--output-dir`:
+
+- `report.csv`: one row per model, with its status, key, counts and fix file.
+- `differences.csv`: every differing value, for all models.
+- `NN_<model>_fixes.csv`: one fix file per model that has something to change,
+  numbered in load order (see [Then fixing](#then-fixing)).
+
+Nothing is written to either database. Review each fix file, set `_APPLY` to
+`0` on the rows you do not want, then import the files in their numbered order:
+
+```bash
+fluvo import --connection test --model res.company --file cfg-diff/01_res_company_fixes.csv
+fluvo import --connection test --model ir.config_parameter --file cfg-diff/02_ir_config_parameter_fixes.csv
+```
+
+`--models res.company,ir.config_parameter` limits a run to some models.
+`--fail-on-difference` makes it usable as a drift check.
+
 ## In a pipeline
 
 ```bash
