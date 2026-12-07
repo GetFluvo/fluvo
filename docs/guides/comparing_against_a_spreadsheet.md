@@ -170,10 +170,36 @@ compared as the target's type, with a warning.
 fluvo compare ... --write-fixes diff.csv
 ```
 
-writes a loadable CSV: the external id of each differing record plus the file's
-values, in the canonical form Odoo accepts (`1`/`0` for a boolean, an ISO date, a
-selection key). **Review it before loading it** — the spreadsheet is usually the
-side that is wrong — then:
+writes a loadable CSV that makes Odoo match the source. It has one row per
+record to change:
+
+- **`update`**: a record that differs. It is addressed by its external id and
+  carries the source's values for *every* compared field, not only the ones
+  that differ. An empty cell in an import clears the field, so none are left
+  empty.
+- **`create`**: a record that exists only in the source, such as a new
+  company's journals when the source is another Odoo. It gets a deterministic
+  external id (`__import__.fluvo_<model>_<key>_<hash>`), so loading the file
+  twice updates the record instead of duplicating it. Pass `--no-creates` to
+  leave these rows out.
+
+Values are written in the form Odoo's import accepts:
+
+- `1`/`0` for a boolean
+- an ISO date
+- the key of a selection field
+- the label of a related record (a many2one is matched by name, not by
+  database id)
+
+A database id from the source is never written, because it means nothing in
+the target.
+
+Two review columns come first. `_ACTION` says `update` or `create`. `_APPLY`
+defaults to `1`; set it to `0` to skip that row. `fluvo import` drops both
+columns and leaves out the rows you switched off.
+
+**Review the file before loading it.** The spreadsheet is usually the side that
+is wrong. Then run:
 
 ```bash
 fluvo import --connection-file conf/connection.conf --model res.partner --file diff.csv

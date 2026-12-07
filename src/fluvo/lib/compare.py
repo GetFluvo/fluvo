@@ -652,8 +652,9 @@ def _build_differences(
     Returns:
         pl.DataFrame: Key columns plus ``field``, the two raw values, the two
         normalised values actually compared (so a disputed result can be
-        explained), and ``target_row`` -- the 0-based row of the record in the
-        target frame, which is how a fix file finds its external id again.
+        explained), and ``target_row`` / ``source_row`` -- the 0-based rows of
+        the record in each frame, which is how a fix file finds its external id
+        and its source values again.
     """
     schema: dict[str, Any] = {name: pl.String for name in key_names}
     schema |= {
@@ -663,6 +664,7 @@ def _build_differences(
         "source_normalised": pl.String,
         "target_normalised": pl.String,
         "target_row": pl.UInt32,
+        "source_row": pl.UInt32,
     }
     parts: list[pl.DataFrame] = []
     for i, spec in enumerate(specs):
@@ -678,6 +680,7 @@ def _build_differences(
                 pl.col(f"s_n{i}").alias("source_normalised"),
                 pl.col(f"t_n{i}").alias("target_normalised"),
                 pl.col("t_row").alias("target_row"),
+                pl.col("s_row").alias("source_row"),
             )
         )
     if not parts:
@@ -1010,7 +1013,12 @@ def _stat_rows(
 
 
 #: Columns kept for machine consumption but dropped from a rendered table.
-_INTERNAL_DIFF_COLUMNS = ("source_normalised", "target_normalised", "target_row")
+_INTERNAL_DIFF_COLUMNS = (
+    "source_normalised",
+    "target_normalised",
+    "target_row",
+    "source_row",
+)
 
 
 def _display_differences(result: CompareResult) -> pl.DataFrame:
@@ -1169,31 +1177,178 @@ def _addressing_column(target: pl.DataFrame, id_column: str) -> str:
     )
 
 
+#: Review columns in a fix file. ``fluvo import`` drops them before loading and
+#: skips rows whose ``_APPLY`` is switched off (``0``, ``false``, ``no``, ``n``).
+ACTION_COLUMN = "_ACTION"
+APPLY_COLUMN = "_APPLY"
+
+
+def _fix_value(expr: pl.Expr, spec: FieldSpec, options: CompareOptions) -> pl.Expr:
+    """The value to *write* for one field: what Odoo's import accepts.
+
+    Text and relations keep their original spelling (a many2one reduced to its
+    label, never casefolded, so the import's name lookup finds it); every other
+    kind uses the comparator's canonical form (``1``/``0``, ISO dates, selection
+    keys, plain numbers).
+
+    Args:
+        expr: The raw source column.
+        spec: The field's comparison kind.
+        options: Comparison settings (for numbers and dates).
+
+    Returns:
+        pl.Expr: The value to write.
+    """
+    trimmed = expr.cast(pl.String, strict=False).str.strip_chars()
+    if spec.kind in ("text", "relation"):
+        label = trimmed.str.extract(r"^\(\s*\d+\s*,\s*['\"](.*)['\"]\s*\)$", 1)
+        return pl.coalesce([label, trimmed]).fill_null("")
+    return _canonical(trimmed, spec, options).fill_null("")
+
+
+def _create_xmlid(model: str, key_values: list[str]) -> str:
+    """A deterministic external id for a record the fix file creates.
+
+    Re-importing the same fix file then updates instead of duplicating.
+
+    Args:
+        model: The model name.
+        key_values: The record's key values, in key order.
+
+    Returns:
+        str: ``__import__.fluvo_<model>_<slug>_<hash>``.
+    """
+    import hashlib
+    import re
+
+    joined = "\x1f".join(key_values)
+    slug = re.sub(r"[^a-z0-9]+", "_", joined.lower()).strip("_")[:40]
+    digest = hashlib.sha1(joined.encode("utf-8")).hexdigest()[:8]  # noqa: S324
+    return f"__import__.fluvo_{model.replace('.', '_')}_{slug}_{digest}"
+
+
 def build_fix_frame(
-    result: CompareResult, target: pl.DataFrame, *, id_column: str = "id"
+    result: CompareResult,
+    target: pl.DataFrame,
+    *,
+    source: pl.DataFrame | None = None,
+    key: list[str] | None = None,
+    fields: list[FieldSpec] | None = None,
+    model: str = "",
+    options: CompareOptions | None = None,
+    id_column: str = "id",
+    include_creates: bool = True,
 ) -> pl.DataFrame:
-    """Build a Fluvo-loadable frame of the source values for the differing records.
+    """Build a Fluvo-loadable frame that makes the target match the source.
 
     This is the explicit second step: ``compare`` never writes to Odoo, but it can
-    hand you a file that ``fluvo import`` would. Review it before loading it — the
-    source is the spreadsheet, and the spreadsheet is the side more likely to be
-    wrong.
+    hand you a file that ``fluvo import`` would. Review it first.
+
+    One row per record to change, carrying the source's values for **every**
+    compared field -- not only the differing ones, because an empty cell in an
+    import means "clear this field".
+
+    * ``update`` rows address the existing target record by its external id
+      (or ``.id`` when the export could produce none).
+    * ``create`` rows are the records only the source has (#428). They carry a
+      deterministic external id (see :func:`_create_xmlid`) so re-importing the
+      file updates rather than duplicates. Their key columns are written too,
+      since a new record needs them.
+    * A source database id is never written: ``.id``-style columns are dropped,
+      because an id from one database means nothing in another.
+
+    ``_ACTION`` says which kind each row is; ``_APPLY`` (default ``1``) lets a
+    reviewer switch a row off. ``fluvo import`` honours and drops both.
 
     Args:
         result: The comparison result.
-        target: The Odoo-side frame, which must carry a column that addresses the
-            record -- see :func:`_addressing_column`, which raises
-            :class:`CompareError` when it carries none.
+        target: The Odoo-side frame, which must carry an addressing column.
+        source: The source frame. Without it only differing cells are known, so
+            only those are written (the pre-#428 behaviour, kept for callers
+            that pass no source).
+        key: The key column names.
+        fields: The compared field specs.
+        model: The model, used to name created records' external ids.
+        options: Comparison settings, for value canonicalisation.
         id_column: The external-id column to prefer in ``target``.
+        include_creates: Also write records that exist only in the source.
 
     Returns:
-        pl.DataFrame: the addressing column (``id``, or ``.id`` when the export
-        could not produce external ids) plus one column per differing field,
-        holding the **normalised source** value -- the canonical form Odoo will
-        accept (``1``/``0`` for a boolean, an ISO date, a selection key), not the
-        spreadsheet's raw text. Empty when there is nothing to fix.
+        pl.DataFrame: ``_ACTION``, ``_APPLY``, the addressing column, then the
+        key and field columns, all as text. Empty when there is nothing to fix.
     """
     column = _addressing_column(target, id_column)
+    options = options or CompareOptions()
+    if source is None or key is None or fields is None:
+        return _legacy_fix_frame(result, target, column)
+
+    specs = [f for f in fields if not f.name.endswith("/.id") and f.name != ".id"]
+    key_names = [k for k in key if not k.endswith("/.id") and k != ".id"]
+    key_specs = {s.name: s for s in fields}
+    value_cols = list(dict.fromkeys(key_names + [s.name for s in specs]))
+
+    def values() -> list[pl.Expr]:
+        out = []
+        for name in value_cols:
+            spec = key_specs.get(name, FieldSpec(name))
+            out.append(_fix_value(pl.col(name), spec, options).alias(name))
+        return out
+
+    parts: list[pl.DataFrame] = []
+    if not result.differences.is_empty():
+        rows = result.differences.select("target_row", "source_row").unique(
+            subset=["target_row"], keep="first", maintain_order=True
+        )
+        src_rows = rows["source_row"].to_list()
+        tgt_rows = rows["target_row"].to_list()
+        addr = target[tgt_rows].select(
+            pl.col(column).cast(pl.String, strict=False).alias(column)
+        )
+        upd = source[src_rows].select(values())
+        parts.append(
+            pl.concat([addr, upd], how="horizontal").with_columns(
+                pl.lit("update").alias(ACTION_COLUMN)
+            )
+        )
+    if include_creates and result.only_in_source.height:
+        new = result.only_in_source.select(values())
+        raw_keys = result.only_in_source.select(
+            [pl.col(k).cast(pl.String, strict=False).fill_null("") for k in key]
+        ).rows()
+        ids = (
+            [_create_xmlid(model, list(r)) for r in raw_keys]
+            if column == id_column
+            else [""] * new.height
+        )
+        parts.append(
+            new.with_columns(
+                pl.Series(column, ids, dtype=pl.String),
+                pl.lit("create").alias(ACTION_COLUMN),
+            )
+        )
+    order = [ACTION_COLUMN, APPLY_COLUMN, column, *value_cols]
+    if not parts:
+        return pl.DataFrame(schema={c: pl.String for c in order})
+    return (
+        pl.concat(parts, how="diagonal")
+        .with_columns(pl.lit("1").alias(APPLY_COLUMN))
+        .select(order)
+    )
+
+
+def _legacy_fix_frame(
+    result: CompareResult, target: pl.DataFrame, column: str
+) -> pl.DataFrame:
+    """Differing cells only, pivoted per record (no source frame available).
+
+    Args:
+        result: The comparison result.
+        target: The Odoo-side frame.
+        column: The addressing column.
+
+    Returns:
+        pl.DataFrame: The addressing column plus one column per differing field.
+    """
     if result.differences.is_empty():
         return pl.DataFrame(schema={column: pl.String})
     ids = target.select(
@@ -1324,6 +1479,7 @@ def run_compare(  # noqa: C901
     fmt: str = "table",
     output: str | None = None,
     write_fixes: str | None = None,
+    include_creates: bool = True,
     reporter: RunReporter | None = None,
 ) -> CompareResult:
     """Compare one Odoo model against a spreadsheet or a second Odoo, and report.
@@ -1360,8 +1516,10 @@ def run_compare(  # noqa: C901
         options: Locale and comparison settings.
         fmt: ``table``, ``json`` or ``markdown``.
         output: Also write the report to this path.
-        write_fixes: Write a Fluvo-loadable CSV of the source values for the
-            differing records to this path.
+        write_fixes: Write a Fluvo-loadable CSV that makes the target match the
+            source to this path: updates for differing records and, unless
+            ``include_creates`` is off, creates for source-only records.
+        include_creates: Include source-only records in ``write_fixes``.
         reporter: A :class:`RunReporter` the comparison reports progress through
             (phases: reading source, connecting, reading target, comparing).
             Defaults to a null reporter, so the CLI behaviour is unchanged (#363).
@@ -1513,13 +1671,26 @@ def run_compare(  # noqa: C901
 
     if write_fixes:
         try:
-            fixes = build_fix_frame(result, target)
+            fixes = build_fix_frame(
+                result,
+                target,
+                source=source,
+                key=key_names,
+                fields=key_specs + specs,
+                model=model,
+                options=options,
+                include_creates=include_creates,
+            )
         except CompareError as exc:
             _show_error_panel("Fix file", str(exc))
         else:
             fixes.write_csv(write_fixes, separator=delimiter)
+            actions = fixes[ACTION_COLUMN].value_counts() if fixes.height else None
+            counts = dict(actions.iter_rows()) if actions is not None else {}
             log.info(
-                f"{fixes.height} record(s) written to {write_fixes}. Review it, then "
-                f"load it with: fluvo import --model {model} --file {write_fixes}"
+                f"{counts.get('update', 0)} update(s) and {counts.get('create', 0)} "
+                f"create(s) written to {write_fixes}. Review it (set {APPLY_COLUMN} "
+                f"to 0 to skip a row), then load it with: fluvo import --model "
+                f"{model} --file {write_fixes}"
             )
     return result
