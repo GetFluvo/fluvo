@@ -166,6 +166,53 @@ uid = 2
 
 ---
 
+## Selecting a Connection by Name (Registry)
+
+Instead of passing a file path to every command, a project can name its
+connections once in a `fluvo-connections.toml`. The file contains no secrets,
+so it is safe to commit. Each entry either points at an existing connection file
+or describes the connection inline. An inline entry gives the password as the
+name of an environment variable (`password_env`), never as the password itself.
+
+```toml
+schema = 1
+
+[connections.test]
+file = "conf/test.conf"
+
+[connections.prod]
+hostname = "erp.example.com"
+database = "prod"
+login = "migration@example.com"
+protocol = "jsonrpcs"
+port = 443
+password_env = "FLUVO_PROD_PASSWORD"
+```
+
+The same table can live in `pyproject.toml` under `[tool.fluvo]` (with
+`schema = 1`) and `[tool.fluvo.connections.<name>]`.
+
+Every command that talks to Odoo accepts `--connection <name>` in place of
+`--connection-file <path>`. Give one or the other, not both. Fluvo looks for the
+registry in this order:
+
+1. `--registry <path>`
+2. `$FLUVO_REGISTRY`
+3. `./fluvo-connections.toml`
+4. `[tool.fluvo]` in `./pyproject.toml`
+
+It never searches parent or home directories.
+
+```bash
+fluvo compare --connection test --against-connection prod \
+    --model res.company --key name --fields email,phone
+```
+
+`compare --against-connection` takes either a registry name or the path to a
+connection file. An existing file path is always used as a file. `auditfile
+stage` still takes `--connection-file`, because it writes that path into the
+`flows.yml` it generates.
+
 ## Managing Multiple Environments
 
 Most projects target more than one Odoo instance — a local sandbox, a test/UAT

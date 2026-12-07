@@ -1,6 +1,7 @@
 """Command-line interface for fluvo."""
 
 import ast
+import functools
 import json
 import os
 import shlex
@@ -107,6 +108,107 @@ def _registry_options(command: Callable[..., Any]) -> Callable[..., Any]:
     )(command)
 
 
+def _resolve_registry_key(key: str, registry: str | None) -> str | dict[str, Any]:
+    """Resolve a registry key to a file path or an inline config dict (#363).
+
+    Args:
+        key: The registry key.
+        registry: The explicit ``--registry`` path, if any.
+
+    Returns:
+        str | dict[str, Any]: A connection-file path or an inline config dict.
+
+    Raises:
+        click.UsageError: If no registry is found or the entry is invalid.
+    """
+    from .lib import registry as registry_lib
+    from .lib.core import FluvoError
+
+    registry_path = registry_lib.discover_registry(registry)
+    if not registry_path:
+        raise click.UsageError(
+            f"connection '{key}' was given as a registry key but no registry was "
+            "found; pass --registry, set $FLUVO_REGISTRY, add "
+            "./fluvo-connections.toml, or define [tool.fluvo.connections] in "
+            "./pyproject.toml."
+        )
+    try:
+        return registry_lib.resolve_connection(key, registry_path)
+    except FluvoError as exc:
+        raise click.UsageError(str(exc)) from exc
+
+
+def _against_config(value: str, registry: str | None) -> str | dict[str, Any]:
+    """Resolve ``--against-connection``: an existing file path, else a registry key.
+
+    Args:
+        value: The option value.
+        registry: The explicit ``--registry`` path, if any.
+
+    Returns:
+        str | dict[str, Any]: A connection-file path or an inline config dict.
+    """
+    if os.path.isfile(value):
+        return value
+    return _resolve_registry_key(value, registry)
+
+
+def _compose_protocol(
+    config: str | dict[str, Any], protocol: str | None
+) -> str | dict[str, Any]:
+    """Layer a ``--protocol`` override on a file path or config dict.
+
+    Args:
+        config: A connection-file path or a config dict.
+        protocol: The override, if any.
+
+    Returns:
+        str | dict[str, Any]: The config with the protocol applied.
+    """
+    if not protocol:
+        return config
+    if isinstance(config, dict):
+        return {**config, "protocol": protocol}
+    return {"_config_file": config, "protocol": protocol}
+
+
+def _resolve_config(
+    connection: str | None,
+    connection_file: str | None,
+    registry: str | None,
+    *,
+    required: bool = True,
+) -> str | dict[str, Any] | None:
+    """Resolve ``--connection`` / ``--connection-file`` to one config.
+
+    Args:
+        connection: The ``--connection`` registry key, if any.
+        connection_file: The ``--connection-file`` path, if any.
+        registry: The explicit ``--registry`` path, if any.
+        required: Whether one of the two must be given.
+
+    Returns:
+        str | dict[str, Any] | None: A file path, an inline config dict, or None
+        when neither was given and none is required.
+
+    Raises:
+        click.UsageError: If both are given, or neither when one is required.
+    """
+    if connection and connection_file:
+        raise click.UsageError(
+            "provide exactly one of --connection <key> or --connection-file <path>."
+        )
+    if connection:
+        return _resolve_registry_key(connection, registry)
+    if connection_file:
+        return connection_file
+    if required:
+        raise click.UsageError(
+            "provide exactly one of --connection <key> or --connection-file <path>."
+        )
+    return None
+
+
 def _effective_config(
     connection: str | None,
     connection_file: str | None,
@@ -128,42 +230,57 @@ def _effective_config(
     Returns:
         str | dict[str, Any]: A connection-file path, or an inline config dict,
         ready for the existing connection helpers.
-
-    Raises:
-        click.UsageError: If not exactly one connection source is given, or a
-            ``--connection`` has no registry to resolve against, or the registry
-            entry is invalid.
     """
-    from .lib import registry as registry_lib
-    from .lib.core import FluvoError
+    config = cast(
+        "str | dict[str, Any]",
+        _resolve_config(connection, connection_file, registry, required=True),
+    )
+    return _compose_protocol(config, protocol)
 
-    if bool(connection) == bool(connection_file):
-        raise click.UsageError(
-            "provide exactly one of --connection <key> or --connection-file <path>."
-        )
 
-    config: str | dict[str, Any]
-    if connection:
-        registry_path = registry_lib.discover_registry(registry)
-        if not registry_path:
-            raise click.UsageError(
-                "--connection was given but no registry was found; pass --registry, "
-                "set $FLUVO_REGISTRY, add ./fluvo-connections.toml, or define "
-                "[tool.fluvo.connections] in ./pyproject.toml."
+def _connection_options(
+    required: bool = True, pass_registry: bool = False
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Give a command ``--connection-file``, ``--connection`` and ``--registry``.
+
+    The wrapped callback still receives a single ``connection_file`` argument,
+    now holding the *resolved* config: a file path, or an inline config dict
+    from the registry (#434). Every connection helper accepts both forms, so
+    command bodies need no change.
+
+    Args:
+        required: Whether a connection must be given.
+        pass_registry: Also pass ``registry`` on to the callback, for a command
+            that resolves a second connection (``compare --against-connection``).
+
+    Returns:
+        Callable[[Callable[..., Any]], Callable[..., Any]]: The decorator.
+    """
+
+    def decorate(command: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(command)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            registry = kwargs.pop("registry", None)
+            kwargs["connection_file"] = _resolve_config(
+                kwargs.pop("connection", None),
+                kwargs.get("connection_file"),
+                registry,
+                required=required,
             )
-        try:
-            config = registry_lib.resolve_connection(connection, registry_path)
-        except FluvoError as exc:
-            raise click.UsageError(str(exc)) from exc
-    else:
-        config = cast(str, connection_file)
+            if pass_registry:
+                kwargs["registry"] = registry
+            return command(*args, **kwargs)
 
-    if protocol:
-        if isinstance(config, dict):
-            config = {**config, "protocol": protocol}
-        else:
-            config = {"_config_file": config, "protocol": protocol}
-    return config
+        wrapped = _registry_options(wrapper)
+        return click.option(
+            "--connection-file",
+            default=None,
+            type=click.Path(exists=True, dir_okay=False),
+            help="Path to the Odoo connection file. Mutually exclusive with "
+            "--connection.",
+        )(wrapped)
+
+    return decorate
 
 
 def _run_dry_run_validation(config: str | dict[str, Any], **kwargs: Any) -> None:
@@ -947,24 +1064,14 @@ def module_group() -> None:
 
 
 @module_group.command(name="update-list")
-@click.option(
-    "--connection-file",
-    required=True,
-    type=click.Path(exists=True, dir_okay=False),
-    help="Path to the Odoo connection file.",
-)
+@_connection_options()
 def update_module_list_cmd(connection_file: str) -> None:
     """Scans the addons path and updates the list of available modules."""
     run_update_module_list(config=connection_file)
 
 
 @module_group.command(name="install")
-@click.option(
-    "--connection-file",
-    required=True,
-    type=click.Path(exists=True, dir_okay=False),
-    help="Path to the Odoo connection file.",
-)
+@_connection_options()
 @click.option(
     "-m",
     "--modules",
@@ -979,12 +1086,7 @@ def install_modules_cmd(connection_file: str, modules_str: str) -> None:
 
 
 @module_group.command(name="uninstall")
-@click.option(
-    "--connection-file",
-    required=True,
-    type=click.Path(exists=True, dir_okay=False),
-    help="Path to the Odoo connection file.",
-)
+@_connection_options()
 @click.option(
     "-m",
     "--modules",
@@ -999,12 +1101,7 @@ def uninstall_modules_cmd(connection_file: str, modules_str: str) -> None:
 
 
 @module_group.command(name="install-languages")
-@click.option(
-    "--connection-file",
-    required=True,
-    type=click.Path(exists=True, dir_okay=False),
-    help="Path to the Odoo connection file.",
-)
+@_connection_options()
 @click.option(
     "-l",
     "--languages",
@@ -1027,12 +1124,7 @@ def workflow_group() -> None:
 
 # --- Create Missing Variants Sub-command (#188) ---
 @workflow_group.command(name="create-missing-variants")
-@click.option(
-    "--connection-file",
-    required=True,
-    type=click.Path(exists=True, dir_okay=False),
-    help="Path to the Odoo connection file.",
-)
+@_connection_options()
 @click.option(
     "--domain",
     default=None,
@@ -1077,12 +1169,7 @@ def create_missing_variants_cmd(
 
 # --- Invoice v9 Workflow Sub-command ---
 @workflow_group.command(name="invoice-v9")
-@click.option(
-    "--connection-file",
-    required=True,
-    type=click.Path(exists=True, dir_okay=False),
-    help="Path to the Odoo connection file.",
-)
+@_connection_options()
 @click.option(
     "--action",
     "actions",
@@ -1446,12 +1533,7 @@ def vat_group() -> None:
 
 
 @vat_group.command(name="get-settings")
-@click.option(
-    "--connection-file",
-    required=True,
-    type=click.Path(exists=True, dir_okay=False),
-    help="Path to the Odoo connection file.",
-)
+@_connection_options()
 @click.option(
     "--company-ids",
     default=None,
@@ -1502,12 +1584,7 @@ def vat_get_settings_cmd(
 
 
 @vat_group.command(name="disable")
-@click.option(
-    "--connection-file",
-    required=True,
-    type=click.Path(exists=True, dir_okay=False),
-    help="Path to the Odoo connection file.",
-)
+@_connection_options()
 @click.option(
     "--company-ids",
     default=None,
@@ -1584,12 +1661,7 @@ def vat_disable_cmd(
 
 
 @vat_group.command(name="restore")
-@click.option(
-    "--connection-file",
-    required=True,
-    type=click.Path(exists=True, dir_okay=False),
-    help="Path to the Odoo connection file.",
-)
+@_connection_options()
 @click.option(
     "--input",
     "input_file",
@@ -1642,12 +1714,7 @@ def vat_restore_cmd(
 
 
 @vat_group.command(name="validate")
-@click.option(
-    "--connection-file",
-    required=True,
-    type=click.Path(exists=True, dir_okay=False),
-    help="Path to the Odoo connection file.",
-)
+@_connection_options()
 @click.option(
     "--batch-size",
     default=50,
@@ -2536,12 +2603,7 @@ def write_cmd(connection_file: str | None = None, **kwargs: Any) -> None:
 
 # --- Post Command ---
 @cli.command(name="post")
-@click.option(
-    "--connection-file",
-    required=True,
-    type=click.Path(exists=True, dir_okay=False),
-    help="Path to the Odoo connection file.",
-)
+@_connection_options()
 @click.option(
     "--file",
     "file",
@@ -2624,12 +2686,7 @@ def _render_post_result(result: "RunResult") -> None:
 
 # --- Export Command ---
 @cli.command(name="assess")
-@click.option(
-    "--connection-file",
-    required=True,
-    type=click.Path(exists=True, dir_okay=False),
-    help="Path to the Odoo connection file (the source to assess).",
-)
+@_connection_options()
 @click.option(
     "--protocol",
     type=click.Choice(
@@ -2696,7 +2753,7 @@ def _render_post_result(result: "RunResult") -> None:
     ),
 )
 def assess_cmd(
-    connection_file: str,
+    connection_file: str | dict[str, Any],
     protocol: str | None,
     models: str | None,
     output: str | None,
@@ -2713,9 +2770,7 @@ def assess_cmd(
     from .lib.internal.ui import _show_error_panel
     from .lib.mangling import ANGLO, DUTCH
 
-    config: str | dict[str, Any] = connection_file
-    if protocol:
-        config = {"_config_file": connection_file, "protocol": protocol}
+    config = _compose_protocol(connection_file, protocol)
     model_list = [m.strip() for m in models.split(",") if m.strip()] if models else None
     # Map a typed core error to its panel title; the core no longer knows about
     # panels or exit codes — this CLI adapter owns that presentation (#363).
@@ -2780,12 +2835,7 @@ def _literal_option(raw: str | None, option: str, expected: type) -> Any:
 
 
 @cli.command(name="compare")
-@click.option(
-    "--connection-file",
-    required=True,
-    type=click.Path(exists=True, dir_okay=False),
-    help="Path to the Odoo connection file.",
-)
+@_connection_options(pass_registry=True)
 @click.option(
     "--protocol",
     type=click.Choice(
@@ -2807,10 +2857,9 @@ def _literal_option(raw: str | None, option: str, expected: type) -> Any:
 @click.option(
     "--against-connection",
     default=None,
-    type=click.Path(exists=True, dir_okay=False),
-    help="Compare against a second Odoo instance instead of a file: the path to "
-    "its connection file. Both sides are read over RPC, with no intermediate "
-    "export. --fields is required in this mode.",
+    help="Compare against a second Odoo instance instead of a file: a connection "
+    "registry key, or the path to its connection file. Both sides are read over "
+    "RPC, with no intermediate export. --fields is required in this mode.",
 )
 @click.option(
     "--against-protocol",
@@ -2961,13 +3010,15 @@ def compare_cmd(**kwargs: Any) -> None:
             "whatever the user's language, so neither applies."
         )
 
-    def _config(path: str, protocol: str | None) -> str | dict[str, Any]:
-        if not protocol:
-            return path
-        return {"_config_file": path, "protocol": protocol}
-
-    config = _config(kwargs["connection_file"], kwargs["protocol"])
-    against_config = _config(against, kwargs["against_protocol"]) if against else None
+    config = _compose_protocol(kwargs["connection_file"], kwargs["protocol"])
+    against_config = (
+        _compose_protocol(
+            _against_config(against, kwargs.get("registry")),
+            kwargs["against_protocol"],
+        )
+        if against
+        else None
+    )
 
     column_map: dict[str, str] = {}
     for pair in kwargs["column_map"]:
