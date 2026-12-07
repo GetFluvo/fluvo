@@ -41,6 +41,7 @@ Example::
     password_env = "FLUVO_PROD_PASSWORD"   # a reference; the secret stays in the env
 """
 
+import configparser
 import os
 import sys
 from pathlib import Path
@@ -235,20 +236,7 @@ def resolve_connection(key: str, registry_path: str) -> str | dict[str, Any]:
         InputError: On a bad schema, an unknown key, or an entry that mixes
             ``file`` with inline fields.
     """
-    doc = _registry_document(registry_path)
-    schema = doc.get("schema")
-    if schema != REGISTRY_SCHEMA:
-        raise InputError(
-            f"connection registry '{registry_path}': `schema` must be "
-            f"{REGISTRY_SCHEMA}, got {schema!r}."
-        )
-    connections = doc.get("connections")
-    if not isinstance(connections, dict):
-        raise InputError(
-            f"connection registry '{registry_path}': a `[connections.<key>]` "
-            "table is required (`[tool.fluvo.connections.<key>]` in a "
-            "pyproject.toml)."
-        )
+    connections = _registry_connections(registry_path)
     entry = connections.get(key)
     if not isinstance(entry, dict):
         raise InputError(
@@ -263,3 +251,150 @@ def resolve_connection(key: str, registry_path: str) -> str | dict[str, Any]:
             )
         return str(entry["file"])
     return _resolve_inline(key, entry)
+
+
+def _registry_connections(registry_path: str) -> dict[str, Any]:
+    """The validated ``connections`` table of a registry.
+
+    Args:
+        registry_path: The registry file to read.
+
+    Returns:
+        dict[str, Any]: Key -> entry table.
+
+    Raises:
+        InputError: On a bad schema or a missing ``connections`` table.
+    """
+    doc = _registry_document(registry_path)
+    schema = doc.get("schema")
+    if schema != REGISTRY_SCHEMA:
+        raise InputError(
+            f"connection registry '{registry_path}': `schema` must be "
+            f"{REGISTRY_SCHEMA}, got {schema!r}."
+        )
+    connections = doc.get("connections")
+    if not isinstance(connections, dict):
+        raise InputError(
+            f"connection registry '{registry_path}': a `[connections.<key>]` "
+            "table is required (`[tool.fluvo.connections.<key>]` in a "
+            "pyproject.toml)."
+        )
+    return connections
+
+
+_DESCRIBED = ("hostname", "port", "database", "protocol", "login")
+
+
+def _describe_file_entry(entry: dict[str, Any], out: dict[str, Any]) -> None:
+    """Fill a description from a ``file =`` entry's connection file.
+
+    Args:
+        entry: The ``[connections.<key>]`` table.
+        out: The description to fill in place; its ``source`` gains ``file``.
+    """
+    path = Path(str(entry["file"]))
+    out["source"]["file"] = str(path.resolve())
+    if set(entry) != {"file"}:
+        out["error"] = "`file` cannot be combined with inline fields"
+        return
+    parser = configparser.ConfigParser()
+    if not parser.read(path) or "Connection" not in parser:
+        out["error"] = f"connection file not found or has no [Connection]: {path}"
+        return
+    conf = parser["Connection"]
+    for name in _DESCRIBED:
+        out[name] = conf.get(name)
+    out["login"] = out["login"] or conf.get("username")
+    out["secret_set"] = bool(conf.get("password") or conf.get("api_key"))
+
+
+def _describe_inline_entry(entry: dict[str, Any], out: dict[str, Any]) -> None:
+    """Fill a description from an inline entry, naming its secret reference.
+
+    Args:
+        entry: The ``[connections.<key>]`` table.
+        out: The description to fill in place.
+    """
+    for name in _DESCRIBED:
+        out[name] = entry.get(name)
+    refs = sorted(_SECRET_REF_KEYS & set(entry))
+    if refs:
+        env_var = str(entry[refs[0]])
+        out["secret_env"] = env_var
+        out["secret_set"] = bool(os.environ.get(env_var))
+    problems = []
+    if _FORBIDDEN_INLINE & set(entry):
+        problems.append("a literal secret is not allowed in the registry")
+    if set(entry) - _INLINE_KEYS:
+        problems.append(f"unknown key(s) {sorted(set(entry) - _INLINE_KEYS)}")
+    if _INLINE_REQUIRED - set(entry):
+        problems.append(f"missing {sorted(_INLINE_REQUIRED - set(entry))}")
+    if len(refs) != 1:
+        problems.append("needs exactly one of `password_env` or `api_key_env`")
+    if problems:
+        out["error"] = "; ".join(problems)
+
+
+def _describe_entry(key: str, entry: Any, registry_path: str) -> dict[str, Any]:
+    """Describe one registry entry without resolving or returning any secret.
+
+    Args:
+        key: The connection key.
+        entry: Its ``[connections.<key>]`` table.
+        registry_path: The registry file, reported as the source.
+
+    Returns:
+        dict[str, Any]: ``key``, the connection fields, ``source`` and either
+        the secret reference's name and whether it is set, or an ``error``.
+    """
+    out: dict[str, Any] = {"key": key, **dict.fromkeys(_DESCRIBED)}
+    out["source"] = {"registry": str(Path(registry_path).resolve()), "key": key}
+    if not isinstance(entry, dict):
+        out["error"] = "not a table"
+    elif "file" in entry:
+        _describe_file_entry(entry, out)
+    else:
+        _describe_inline_entry(entry, out)
+    if isinstance(out["port"], str) and out["port"].isdigit():
+        out["port"] = int(out["port"])
+    return out
+
+
+def describe_connections(registry_path: str) -> list[dict[str, Any]]:
+    """Describe every connection in a registry, never returning a secret (#437).
+
+    Nothing here depends on the current directory's git branch: a project that
+    keeps one registry per environment branch carries every environment's key
+    in each copy, and any branch can address any environment by key.
+
+    Args:
+        registry_path: The registry file to read.
+
+    Returns:
+        list[dict[str, Any]]: One description per key, in file order. A
+        malformed entry carries an ``error`` instead of failing the listing.
+    """
+    connections = _registry_connections(registry_path)
+    return [_describe_entry(k, v, registry_path) for k, v in connections.items()]
+
+
+def describe_connection(key: str, registry_path: str) -> dict[str, Any]:
+    """Describe one connection, never returning a secret (#437).
+
+    Args:
+        key: The connection key.
+        registry_path: The registry file to read.
+
+    Returns:
+        dict[str, Any]: The description, as in :func:`describe_connections`.
+
+    Raises:
+        InputError: If the key is not defined.
+    """
+    connections = _registry_connections(registry_path)
+    if key not in connections:
+        raise InputError(
+            f"connection '{key}' is not defined in '{registry_path}'. "
+            f"Defined: {sorted(connections)}."
+        )
+    return _describe_entry(key, connections[key], registry_path)

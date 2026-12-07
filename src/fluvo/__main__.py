@@ -1057,6 +1057,140 @@ def cli(
 
 
 # --- Module Management Command Group ---
+@cli.group(name="connections")
+def connections_group() -> None:
+    """Describe the connections a registry defines, never their secrets (#437)."""
+
+
+_REGISTRY_ARG = click.option(
+    "--registry",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False),
+    help="Path to the connection registry (TOML). Defaults to $FLUVO_REGISTRY, "
+    "./fluvo-connections.toml, or [tool.fluvo.connections] in ./pyproject.toml.",
+)
+_JSON_ARG = click.option(
+    "--json", "as_json", is_flag=True, help="Print JSON for other tools to read."
+)
+
+
+def _registry_or_fail(registry: str | None) -> str:
+    """The registry to describe, or a usage error when there is none.
+
+    Args:
+        registry: The explicit ``--registry`` path, if any.
+
+    Returns:
+        str: The registry path.
+
+    Raises:
+        click.UsageError: When no registry is found, or discovery is ambiguous.
+    """
+    from .lib.core import InputError
+    from .lib.registry import discover_registry
+
+    try:
+        path = discover_registry(registry)
+    except InputError as exc:
+        raise click.UsageError(str(exc)) from exc
+    if not path:
+        raise click.UsageError(
+            "No connection registry found: pass --registry, set $FLUVO_REGISTRY, "
+            "or add ./fluvo-connections.toml or [tool.fluvo.connections] to "
+            "./pyproject.toml."
+        )
+    return path
+
+
+def _print_connections(rows: list[dict[str, Any]]) -> None:
+    """Print connection descriptions as a table.
+
+    Args:
+        rows: Descriptions from the registry.
+    """
+    from rich.console import Console
+    from rich.table import Table
+
+    table = Table()
+    for col in ("key", "hostname", "port", "database", "protocol", "login"):
+        table.add_column(col)
+    table.add_column("secret")
+    table.add_column("source")
+    for r in rows:
+        if "secret_env" in r:
+            secret = f"${r['secret_env']} ({'set' if r.get('secret_set') else 'unset'})"
+        else:
+            secret = "in file" if r.get("secret_set") else ""
+        source = r["source"].get("file") or f"{r['source']['registry']} [{r['key']}]"
+        table.add_row(
+            r["key"],
+            *(
+                "" if r.get(c) is None else str(r[c])
+                for c in ("hostname", "port", "database", "protocol", "login")
+            ),
+            f"[red]error: {r['error']}[/red]" if r.get("error") else secret,
+            source,
+        )
+    Console().print(table)
+
+
+@connections_group.command(name="list")
+@_REGISTRY_ARG
+@_JSON_ARG
+def connections_list_cmd(registry: str | None, as_json: bool) -> None:
+    """List every connection in the registry, without secrets.
+
+    Args:
+        registry: The explicit ``--registry`` path, if any.
+        as_json: Print JSON instead of a table.
+
+    Raises:
+        click.ClickException: When the registry cannot be read.
+    """
+    from .lib.core import InputError
+    from .lib.registry import describe_connections
+
+    path = _registry_or_fail(registry)
+    try:
+        rows = describe_connections(path)
+    except (InputError, OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        click.echo(json.dumps(rows, indent=2))
+    else:
+        _print_connections(rows)
+
+
+@connections_group.command(name="show")
+@click.argument("key")
+@_REGISTRY_ARG
+@_JSON_ARG
+def connections_show_cmd(key: str, registry: str | None, as_json: bool) -> None:
+    """Show one connection from the registry, without secrets.
+
+    Args:
+        key: The connection key.
+        registry: The explicit ``--registry`` path, if any.
+        as_json: Print JSON instead of a table.
+
+    Raises:
+        click.ClickException: When the registry cannot be read or the key is
+            not defined.
+    """
+    from .lib.core import InputError
+    from .lib.registry import describe_connection
+
+    path = _registry_or_fail(registry)
+    try:
+        row = describe_connection(key, path)
+    except (InputError, OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        click.echo(json.dumps(row, indent=2))
+    else:
+        _print_connections([row])
+
+
 @cli.group(name="module")
 def module_group() -> None:
     """Commands for managing Odoo modules."""

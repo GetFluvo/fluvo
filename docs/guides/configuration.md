@@ -213,6 +213,82 @@ connection file. An existing file path is always used as a file. `auditfile
 stage` still takes `--connection-file`, because it writes that path into the
 `flows.yml` it generates.
 
+### Listing the Connections
+
+`fluvo connections list` shows every connection in the registry. `fluvo
+connections show <name>` shows one. Add `--json` for output that other tools can
+read:
+
+```bash
+fluvo connections show prod --json
+```
+
+```json
+{
+  "key": "prod",
+  "hostname": "erp.example.com",
+  "port": 443,
+  "database": "prod",
+  "protocol": "jsonrpcs",
+  "login": "migration@example.com",
+  "source": {"registry": "/work/project/fluvo-connections.toml", "key": "prod"},
+  "secret_env": "FLUVO_PROD_PASSWORD",
+  "secret_set": true
+}
+```
+
+Neither command ever prints a password or API key. For an inline entry,
+`secret_env` names the environment variable and `secret_set` says whether it is
+set, so a script can check that a run will authenticate before it starts. For a
+`file =` entry, `source.file` is the connection file, the fields come from that
+file, and `secret_set` says whether it has a password. A broken entry is
+reported with an `error` field; it does not stop the listing.
+
+### One Registry, Every Environment Branch
+
+Some projects keep one branch per environment (for example `test`, `uat` and
+`prod`) and promote commits from one branch to the next. Each branch then has
+its own copy of `pyproject.toml`, and those copies can differ.
+
+Keep the same connection table, with every environment's name, in each branch:
+
+```toml
+[tool.fluvo]
+schema = 1
+
+[tool.fluvo.connections.test]
+hostname = "test.example.com"
+database = "test"
+login = "deploy@example.com"
+password_env = "FLUVO_TEST_PASSWORD"
+
+[tool.fluvo.connections.uat]
+hostname = "uat.example.com"
+database = "uat"
+login = "deploy@example.com"
+password_env = "FLUVO_UAT_PASSWORD"
+
+[tool.fluvo.connections.prod]
+hostname = "erp.example.com"
+database = "prod"
+login = "deploy@example.com"
+password_env = "FLUVO_PROD_PASSWORD"
+```
+
+The table holds no secrets, so promoting it between branches is safe. A run
+picks its environment only by name. Fluvo never looks at which branch is checked
+out, so a run on the `test` branch can still reach production with
+`--connection prod`. A comparison of test against production works from any
+branch:
+
+```bash
+fluvo compare --connection test --against-connection prod --catalogue config --output-dir cfg-diff
+```
+
+Whether a run can reach an environment depends only on whether its secret
+variable is set where the run happens. Set the production password only on the
+machines that may reach production.
+
 ## Managing Multiple Environments
 
 Most projects target more than one Odoo instance — a local sandbox, a test/UAT
