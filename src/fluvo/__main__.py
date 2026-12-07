@@ -2851,7 +2851,30 @@ def _literal_option(raw: str | None, option: str, expected: type) -> Any:
     default=None,
     help="RPC protocol to use. Defaults to the config file's, or xmlrpc.",
 )
-@click.option("--model", required=True, help="The Odoo model to compare against.")
+@click.option(
+    "--model",
+    default=None,
+    help="The Odoo model to compare against. Required unless --catalogue is given.",
+)
+@click.option(
+    "--catalogue",
+    default=None,
+    help="Compare a whole catalogue of models against --against-connection in "
+    "load order, e.g. 'config' for settings and configuration. Writes report.csv, "
+    "differences.csv and one numbered fix file per model to --output-dir.",
+)
+@click.option(
+    "--output-dir",
+    default=None,
+    type=click.Path(file_okay=False),
+    help="With --catalogue: the directory for the report and fix files.",
+)
+@click.option(
+    "--models",
+    "catalogue_models",
+    default=None,
+    help="With --catalogue: only these models (comma-separated), in catalogue order.",
+)
 @click.option(
     "--file",
     "source_file",
@@ -2892,9 +2915,10 @@ def _literal_option(raw: str | None, option: str, expected: type) -> Any:
 @click.option("-s", "--sep", "separator", default=";", help="CSV separator character.")
 @click.option(
     "--key",
-    required=True,
+    default=None,
     help="Business key column(s), comma-separated for a composite key. Must be "
-    "present on both sides (e.g. 'vat' or 'default_code,company_id').",
+    "present on both sides (e.g. 'vat' or 'default_code,company_id'). Required "
+    "unless --catalogue is given.",
 )
 @click.option(
     "--fields",
@@ -3011,6 +3035,11 @@ def compare_cmd(**kwargs: Any) -> None:
     from .lib.internal.ui import _show_error_panel
 
     against = kwargs["against_connection"]
+    if kwargs["catalogue"]:
+        _compare_catalogue(kwargs)
+        return
+    if not kwargs["model"] or not kwargs["key"]:
+        raise click.UsageError("--model and --key are required without --catalogue.")
     if (kwargs["source_file"] is None) == (against is None):
         raise click.UsageError(
             "Give exactly one source: --file for a spreadsheet, or "
@@ -3086,6 +3115,98 @@ def compare_cmd(**kwargs: Any) -> None:
         raise SystemExit(1) from exc
 
     if kwargs["fail_on_difference"] and not result.stats.clean:
+        raise SystemExit(1)
+
+
+def _compare_catalogue(kwargs: dict[str, Any]) -> None:
+    """Run ``compare --catalogue`` and print the per-model summary (#429).
+
+    Args:
+        kwargs: The compare command's parsed options.
+
+    Raises:
+        click.UsageError: On options that do not apply to a catalogue run.
+        SystemExit: 1 when the run fails, or with --fail-on-difference.
+    """
+    from rich.console import Console
+    from rich.table import Table
+
+    from .lib.catalogue import run_catalogue_compare
+    from .lib.compare import CompareError, CompareOptions
+    from .lib.internal.reporter import ConsoleReporter
+    from .lib.internal.ui import _show_error_panel
+
+    against = kwargs["against_connection"]
+    if not against or kwargs["source_file"]:
+        raise click.UsageError(
+            "--catalogue compares two Odoo instances: give --against-connection "
+            "(the reference) and no --file."
+        )
+    if not kwargs["output_dir"]:
+        raise click.UsageError("--catalogue needs --output-dir for its files.")
+    for name in ("model", "key", "fields", "domain", "against_domain", "output"):
+        if kwargs.get(name) and kwargs[name] != "[]":
+            raise click.UsageError(
+                f"--{name.replace('_', '-')} does not apply to --catalogue: the "
+                "catalogue sets the model, key, fields and domain per model."
+            )
+    models = (
+        [m.strip() for m in kwargs["catalogue_models"].split(",") if m.strip()]
+        if kwargs["catalogue_models"]
+        else None
+    )
+    try:
+        outcomes = run_catalogue_compare(
+            _compose_protocol(kwargs["connection_file"], kwargs["protocol"]),
+            _compose_protocol(
+                _against_config(against, kwargs.get("registry")),
+                kwargs["against_protocol"],
+            ),
+            kwargs["catalogue"],
+            output_dir=kwargs["output_dir"],
+            models=models,
+            options=CompareOptions(
+                case_insensitive=kwargs["case_insensitive"],
+                float_decimals=kwargs["float_decimals"],
+                datetime_granularity=kwargs["datetime_granularity"].lower(),
+            ),
+            include_creates=not kwargs["no_creates"],
+            separator=kwargs["separator"],
+            reporter=ConsoleReporter(),
+        )
+    except CompareError as exc:
+        _show_error_panel("Comparison failed", str(exc))
+        raise SystemExit(1) from exc
+
+    table = Table(title=f"Catalogue '{kwargs['catalogue']}' (source -> target)")
+    for col in ("#", "model", "status", "differ", "only source", "only target"):
+        table.add_column(col)
+    table.add_column("fix file (update/create)")
+    dirty = False
+    for o in outcomes:
+        s = o.result.stats if o.result else None
+        dirty |= bool(s and not s.clean)
+        table.add_row(
+            str(o.order),
+            o.model,
+            o.status if not o.reason else f"{o.status}: {o.reason}",
+            str(s.differing_records) if s else "",
+            str(s.only_in_source) if s else "",
+            str(s.only_in_target) if s else "",
+            f"{o.fixes_file} ({o.updates}/{o.creates})" if o.fixes_file else "",
+        )
+    console = Console()
+    console.print(table)
+    console.print(
+        f"Report: {kwargs['output_dir']}/report.csv, cell differences: "
+        f"{kwargs['output_dir']}/differences.csv. Review each fix file (set _APPLY "
+        "to 0 to skip a row), then import them in the numbered order with "
+        "`fluvo import --model <model> --file <fix file>`. Nothing was written to "
+        "either database."
+    )
+    if any(o.status == "failed" for o in outcomes) or (
+        kwargs["fail_on_difference"] and dirty
+    ):
         raise SystemExit(1)
 
 
