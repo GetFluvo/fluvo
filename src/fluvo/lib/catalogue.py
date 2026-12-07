@@ -331,6 +331,7 @@ def run_catalogue_compare(
     models: list[str] | None = None,
     options: CompareOptions | None = None,
     include_creates: bool = True,
+    company_map: dict[str, str] | None = None,
     separator: str = ";",
     reporter: RunReporter | None = None,
 ) -> list[ModelOutcome]:
@@ -353,6 +354,8 @@ def run_catalogue_compare(
         models: Restrict the run to these models (catalogue order is kept).
         options: Comparison settings.
         include_creates: Write source-only records as creates.
+        company_map: Source company name -> target company name, applied to
+            the source before matching (#430).
         separator: CSV delimiter for the files written.
         reporter: Progress sink.
 
@@ -412,6 +415,7 @@ def run_catalogue_compare(
                 fmt="none",
                 write_fixes=fixes,
                 include_creates=include_creates,
+                company_map=company_map,
             )
         except CompareError as exc:
             outcome.status, outcome.reason = "failed", str(exc)

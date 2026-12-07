@@ -3008,6 +3008,14 @@ def _literal_option(raw: str | None, option: str, expected: type) -> Any:
     "-- compare itself never writes to Odoo.",
 )
 @click.option(
+    "--company-map",
+    "company_map",
+    multiple=True,
+    help="'Source Co=Target Co': treat a company named differently on each side "
+    "as the same company when matching (repeatable). Fix files then use the "
+    "target's name.",
+)
+@click.option(
     "--no-creates",
     is_flag=True,
     default=False,
@@ -3108,6 +3116,7 @@ def compare_cmd(**kwargs: Any) -> None:
             output=kwargs["output"],
             write_fixes=kwargs["write_fixes"],
             include_creates=not kwargs["no_creates"],
+            company_map=_parse_company_map(kwargs["company_map"]),
             reporter=ConsoleReporter(),
         )
     except CompareError as exc:
@@ -3116,6 +3125,29 @@ def compare_cmd(**kwargs: Any) -> None:
 
     if kwargs["fail_on_difference"] and not result.stats.clean:
         raise SystemExit(1)
+
+
+def _parse_company_map(pairs: tuple[str, ...]) -> dict[str, str]:
+    """Parse repeated ``--company-map 'Source Co=Target Co'`` values (#430).
+
+    Args:
+        pairs: The raw option values.
+
+    Returns:
+        dict[str, str]: Source name -> target name.
+
+    Raises:
+        click.BadParameter: On a value without ``=`` or with an empty side.
+    """
+    mapping: dict[str, str] = {}
+    for pair in pairs:
+        source, sep, target = pair.partition("=")
+        if not sep or not source.strip() or not target.strip():
+            raise click.BadParameter(
+                f"--company-map expects 'Source Co=Target Co', got '{pair}'."
+            )
+        mapping[source.strip()] = target.strip()
+    return mapping
 
 
 def _compare_catalogue(kwargs: dict[str, Any]) -> None:
@@ -3171,6 +3203,7 @@ def _compare_catalogue(kwargs: dict[str, Any]) -> None:
                 datetime_granularity=kwargs["datetime_granularity"].lower(),
             ),
             include_creates=not kwargs["no_creates"],
+            company_map=_parse_company_map(kwargs["company_map"]),
             separator=kwargs["separator"],
             reporter=ConsoleReporter(),
         )

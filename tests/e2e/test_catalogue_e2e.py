@@ -220,3 +220,100 @@ def test_catalogue_skips_models_that_are_not_installed(
     report = pl.read_csv(tmp_path / "out" / "report.csv", separator=";")
     assert report["status"].to_list() == ["skipped"]
     assert "not installed" in report["reason"][0]
+
+
+def _ensure_company(rpc: Any, name: str, email: str) -> int:
+    companies = rpc.get_model("res.company")
+    found = companies.search([("name", "=", name)])
+    cid = found[0] if found else companies.create({"name": name})
+    companies.write([cid], {"email": email})
+    rpc.get_model("res.users").write([2], {"company_ids": [(4, cid)]})
+    return int(cid)
+
+
+def test_company_map_matches_a_company_named_differently(
+    conn_config: dict[str, Any],
+    conn_config_source: dict[str, Any],
+    rpc: Any,
+    rpc_source: Any,
+    tmp_path: Path,
+) -> None:
+    """Without the map the company looks new; with it, it is an update (#430)."""
+    from fluvo.lib.compare import run_compare
+
+    src_cid = _ensure_company(rpc_source, "Cfg Map Prod Co", "prod@map.test")
+    tgt_cid = _ensure_company(rpc, "Cfg Map Test Co", "test@map.test")
+    for conn, cid in ((rpc_source, src_cid), (rpc, tgt_cid)):
+        partners = conn.get_model("res.partner")
+        if not partners.search([("ref", "=", "cfgmap1")]):
+            partners.create(
+                {"name": "Cfg Map Partner", "ref": "cfgmap1", "company_id": cid}
+            )
+
+    reg = tmp_path / "fluvo-connections.toml"
+    _registry(reg, conn_config, conn_config_source)
+    env = {"FLUVO_E2E_CFG_PW": str(conn_config["password"])}
+    args = [
+        "compare",
+        "--connection",
+        "test",
+        "--against-connection",
+        "prod",
+        "--registry",
+        str(reg),
+        "--catalogue",
+        "config",
+        "--models",
+        "res.company",
+    ]
+    runner = CliRunner()
+    plain = runner.invoke(
+        __main__.cli, [*args, "--output-dir", str(tmp_path / "plain")], env=env
+    )
+    assert plain.exit_code == 0, plain.output
+    mapped = runner.invoke(
+        __main__.cli,
+        [
+            *args,
+            "--output-dir",
+            str(tmp_path / "mapped"),
+            "--company-map",
+            "Cfg Map Prod Co=Cfg Map Test Co",
+        ],
+        env=env,
+    )
+    assert mapped.exit_code == 0, mapped.output
+
+    def fixes_for(out: str) -> pl.DataFrame:
+        report = pl.read_csv(
+            tmp_path / out / "report.csv", separator=";", infer_schema_length=0
+        )
+        path = report["fixes_file"][0]
+        frame = pl.read_csv(path, separator=";", infer_schema_length=0)
+        return frame.filter(pl.col("name").str.starts_with("Cfg Map"))
+
+    plain_rows = fixes_for("plain")
+    assert plain_rows["_ACTION"].to_list() == ["create"]  # looks like a new company
+    mapped_rows = fixes_for("mapped")
+    assert mapped_rows.select("_ACTION", "name", "email").to_dicts() == [
+        {"_ACTION": "update", "name": "Cfg Map Test Co", "email": "prod@map.test"}
+    ]
+
+    # A company-keyed record matches across the renamed company too.
+    ctx = {"active_test": False, "allowed_company_ids": [src_cid]}
+    result = run_compare(
+        config=conn_config,
+        model="res.partner",
+        file=None,
+        key="ref,company_id",
+        against_connection=conn_config_source,
+        against_domain=[("ref", "=", "cfgmap1")],
+        against_context=ctx,
+        fields="name",
+        domain=[("ref", "=", "cfgmap1")],
+        context={"active_test": False, "allowed_company_ids": [tgt_cid]},
+        fmt="none",
+        company_map={"Cfg Map Prod Co": "Cfg Map Test Co"},
+    )
+    assert result.stats.matched_records == 1
+    assert result.stats.only_in_source == 0

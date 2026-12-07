@@ -964,6 +964,68 @@ def read_source_odoo(
     )
 
 
+def apply_company_map(
+    df: pl.DataFrame,
+    mapping: dict[str, str],
+    model: str,
+    odoo_fields: dict[str, Any],
+) -> pl.DataFrame:
+    """Rename companies in the source before matching (#430).
+
+    Records match across databases by the *label* of their company, so when a
+    company is named differently on each side (``Prod Co`` / ``Test Co``) its
+    records would all look missing. This rewrites, in the source frame, every
+    column that refers to a company -- many2one and many2many fields related to
+    ``res.company`` -- and, when comparing ``res.company`` itself, its ``name``.
+    Fix files then carry the target's company names.
+
+    A many2one may arrive as ``(3, 'Prod Co')``; it is reduced to its label
+    first. A many2many is a comma-separated list of labels.
+
+    Args:
+        df: The source frame.
+        mapping: Source company name -> target company name.
+        model: The compared model.
+        odoo_fields: The target's ``fields_get``.
+
+    Returns:
+        pl.DataFrame: The frame with company names mapped.
+    """
+    if not mapping:
+        return df
+    columns = [
+        c
+        for c in df.columns
+        if odoo_fields.get(c, {}).get("relation") == "res.company"
+        or (model == "res.company" and c == "name")
+    ]
+    if not columns:
+        return df
+
+    def remapper(multi: bool) -> Any:
+        def remap(value: str | None) -> str | None:
+            if value is None:
+                return None
+            label = re.match(r"^\(\s*\d+\s*,\s*['\"](.*)['\"]\s*\)$", value.strip())
+            text = label.group(1) if label else value.strip()
+            if not multi:  # a single label may itself contain a comma
+                return mapping.get(text, text)
+            return ",".join(mapping.get(p.strip(), p.strip()) for p in text.split(","))
+
+        return remap
+
+    return df.with_columns(
+        pl.col(c)
+        .cast(pl.String, strict=False)
+        .map_elements(
+            remapper(odoo_fields.get(c, {}).get("type") == "many2many"),
+            return_dtype=pl.String,
+        )
+        .alias(c)
+        for c in columns
+    )
+
+
 def apply_column_map(df: pl.DataFrame, mapping: dict[str, str]) -> pl.DataFrame:
     """Rename spreadsheet columns to the Odoo field names they correspond to.
 
@@ -1550,6 +1612,7 @@ def run_compare(  # noqa: C901
     output: str | None = None,
     write_fixes: str | None = None,
     include_creates: bool = True,
+    company_map: dict[str, str] | None = None,
     reporter: RunReporter | None = None,
 ) -> CompareResult:
     """Compare one Odoo model against a spreadsheet or a second Odoo, and report.
@@ -1591,6 +1654,8 @@ def run_compare(  # noqa: C901
             source to this path: updates for differing records and, unless
             ``include_creates`` is off, creates for source-only records.
         include_creates: Include source-only records in ``write_fixes``.
+        company_map: Source company name -> target company name, applied to
+            the source before matching (#430).
         reporter: A :class:`RunReporter` the comparison reports progress through
             (phases: reading source, connecting, reading target, comparing).
             Defaults to a null reporter, so the CLI behaviour is unchanged (#363).
@@ -1673,6 +1738,7 @@ def run_compare(  # noqa: C901
         options = replace(options, locale=ODOO_LOCALE, date_order="iso")
     if source is None:  # pragma: no cover - the XOR check above rules this out
         raise CompareError("No source side to compare.")
+    source = apply_company_map(source, company_map or {}, model, odoo_fields)
 
     # 'id' is exported alongside so a fix file can address each record, even when
     # the user did not ask for it. '.id' goes with it: when a selection or binary
