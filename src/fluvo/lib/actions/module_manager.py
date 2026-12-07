@@ -6,14 +6,15 @@ from ...lib import conf_lib
 from ...logging_config import log
 
 
-def run_update_module_list(config: str) -> bool:
+def run_update_module_list(config: str | dict[str, Any]) -> bool:
     """Connects to Odoo and triggers the 'Update Apps List' action.
 
     This function is synchronous and will wait for the server to complete
     the scan before returning.
 
     Args:
-        config: Path to the connection configuration file.
+        config: Path to the connection configuration file, or a resolved
+            connection dict (an inline registry entry).
 
     Returns:
         True if the operation was successful, False otherwise.
@@ -48,7 +49,7 @@ def run_update_module_list(config: str) -> bool:
 
 
 def run_module_installation(
-    config: str,
+    config: str | dict[str, Any],
     modules: list[str],
 ) -> None:
     """Connects to Odoo and runs the module upgrade/install process.
@@ -57,7 +58,8 @@ def run_module_installation(
     and then triggers the appropriate 'install' or 'upgrade' action.
 
     Args:
-        config: Path to the connection configuration file.
+        config: Path to the connection configuration file, or a resolved
+            connection dict (an inline registry entry).
         modules: A list of technical module names to install or upgrade.
     """
     log.info(f"--- Starting Module Installation Workflow for: {', '.join(modules)} ---")
@@ -112,13 +114,14 @@ def run_module_installation(
 
 
 def run_module_uninstallation(
-    config: str,
+    config: str | dict[str, Any],
     modules: list[str],
 ) -> None:
     """Connects to Odoo and runs the module uninstallation process.
 
     Args:
-        config: Path to the connection configuration file.
+        config: Path to the connection configuration file, or a resolved
+            connection dict (an inline registry entry).
         modules: A list of technical module names to uninstall.
     """
     log.info(

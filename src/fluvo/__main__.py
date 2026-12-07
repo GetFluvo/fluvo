@@ -1065,7 +1065,7 @@ def module_group() -> None:
 
 @module_group.command(name="update-list")
 @_connection_options()
-def update_module_list_cmd(connection_file: str) -> None:
+def update_module_list_cmd(connection_file: str | dict[str, Any]) -> None:
     """Scans the addons path and updates the list of available modules."""
     run_update_module_list(config=connection_file)
 
@@ -1079,7 +1079,9 @@ def update_module_list_cmd(connection_file: str) -> None:
     required=True,
     help="A comma-separated list of module names to install or upgrade.",
 )
-def install_modules_cmd(connection_file: str, modules_str: str) -> None:
+def install_modules_cmd(
+    connection_file: str | dict[str, Any], modules_str: str
+) -> None:
     """Installs or upgrades a list of Odoo modules."""
     modules_list = [mod.strip() for mod in modules_str.split(",") if mod.strip()]
     run_module_installation(config=connection_file, modules=modules_list)
@@ -1094,7 +1096,9 @@ def install_modules_cmd(connection_file: str, modules_str: str) -> None:
     required=True,
     help="A comma-separated list of module names to uninstall.",
 )
-def uninstall_modules_cmd(connection_file: str, modules_str: str) -> None:
+def uninstall_modules_cmd(
+    connection_file: str | dict[str, Any], modules_str: str
+) -> None:
     """Uninstalls a list of Odoo modules."""
     modules_list = [mod.strip() for mod in modules_str.split(",")]
     run_module_uninstallation(config=connection_file, modules=modules_list)
@@ -1109,7 +1113,9 @@ def uninstall_modules_cmd(connection_file: str, modules_str: str) -> None:
     required=True,
     help="A comma-separated list of language codes to install (e.g., 'nl_BE,fr_FR').",
 )
-def install_languages_cmd(connection_file: str, languages_str: str) -> None:
+def install_languages_cmd(
+    connection_file: str | dict[str, Any], languages_str: str
+) -> None:
     """Installs one or more languages in the Odoo database."""
     languages_list = [lang.strip() for lang in languages_str.split(",")]
     run_language_installation(config=connection_file, languages=languages_list)
@@ -1145,7 +1151,7 @@ def workflow_group() -> None:
     help="Only report how many templates lack variants; create nothing.",
 )
 def create_missing_variants_cmd(
-    connection_file: str,
+    connection_file: str | dict[str, Any],
     domain: str | None,
     batch_size: int,
     dry_run: bool,
@@ -1207,7 +1213,7 @@ def create_missing_variants_cmd(
 @click.option(
     "--max-connection", default=4, type=int, help="Number of parallel threads."
 )
-def invoice_v9_cmd(connection_file: str, **kwargs: Any) -> None:
+def invoice_v9_cmd(connection_file: str | dict[str, Any], **kwargs: Any) -> None:
     """Runs the legacy Odoo v9 invoice processing workflow."""
     kwargs["config"] = connection_file
     run_invoice_v9_workflow(**kwargs)
@@ -1545,7 +1551,7 @@ def vat_group() -> None:
     help="Include stdnum validation settings. Default: True.",
 )
 def vat_get_settings_cmd(
-    connection_file: str,
+    connection_file: str | dict[str, Any],
     company_ids: str | None,
     include_stdnum: bool,
 ) -> None:
@@ -1613,7 +1619,7 @@ def vat_get_settings_cmd(
     help="Save settings to a JSON file for later restoration.",
 )
 def vat_disable_cmd(
-    connection_file: str,
+    connection_file: str | dict[str, Any],
     company_ids: str | None,
     vies: bool,
     stdnum: bool,
@@ -1670,7 +1676,7 @@ def vat_disable_cmd(
     help="Restore settings from a JSON file saved by 'vat disable --output'.",
 )
 def vat_restore_cmd(
-    connection_file: str,
+    connection_file: str | dict[str, Any],
     input_file: str | None,
 ) -> None:
     """Restore VAT validation settings to their original state."""
@@ -1745,7 +1751,7 @@ def vat_restore_cmd(
     help="Maximum number of records to validate.",
 )
 def vat_validate_cmd(
-    connection_file: str,
+    connection_file: str | dict[str, Any],
     batch_size: int,
     delay: float,
     notify_users: str | None,
@@ -2627,7 +2633,7 @@ def write_cmd(connection_file: str | None = None, **kwargs: Any) -> None:
     "--quiet", is_flag=True, default=False, help="Suppress phase/progress lines."
 )
 def post_cmd(
-    connection_file: str,
+    connection_file: str | dict[str, Any],
     file: str,
     batch_size: int,
     separator: str,

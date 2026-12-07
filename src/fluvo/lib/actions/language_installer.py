@@ -39,11 +39,14 @@ def _wait_for_languages_to_be_active(
     return False
 
 
-def run_language_installation(config: str, languages: list[str]) -> bool:
+def run_language_installation(
+    config: str | dict[str, Any], languages: list[str]
+) -> bool:
     """Installs a list of languages into the Odoo database.
 
     Args:
-        config: Path to the connection configuration file.
+        config: Path to the connection configuration file, or a resolved
+            connection dict (an inline registry entry).
         languages: A list of language codes to install (e.g., ['de_DE', 'fr_FR']).
 
     Returns:
