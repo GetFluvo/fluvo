@@ -54,6 +54,7 @@ import json
 import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import polars as pl
@@ -1285,10 +1286,10 @@ def build_fix_frame(
     options = options or CompareOptions()
     if source is None or key is None or fields is None:
         return _legacy_fix_frame(result, target, column)
-    # With both columns available, each record is addressed by its external id
-    # when it has one and by its database id when it does not (a record created
-    # in the UI has none): one column for the whole file would leave such rows
-    # unaddressed, and the import would try to create them again.
+    # A record created in the UI has no external id. Addressed by `id` alone its
+    # row would be unaddressed and the import would try to create it again, so
+    # when any update row lacks one, every update row also carries its database
+    # id in `.id` (Odoo prefers the external id when both are filled).
     both = column == id_column and ".id" in target.columns
 
     specs = [f for f in fields if not f.name.endswith("/.id") and f.name != ".id"]
@@ -1330,10 +1331,15 @@ def build_fix_frame(
         parts.append(
             new.with_columns(
                 pl.Series(column, ids, dtype=pl.String),
-                *([pl.lit("").alias(".id")] if both else []),
+                *([pl.lit("").alias(".id")] if both else []),  # see split_fixes
                 pl.lit("create").alias(ACTION_COLUMN),
             )
         )
+    if both and parts and parts[0][ACTION_COLUMN][0] == "update":
+        both = bool((parts[0][column] == "").any())
+    else:
+        both = False
+    parts = [p.drop(".id") if not both and ".id" in p.columns else p for p in parts]
     order = [ACTION_COLUMN, APPLY_COLUMN, column, *([".id"] if both else [])]
     order += value_cols
     if not parts:
@@ -1351,8 +1357,7 @@ def _address_rows(rows: pl.DataFrame, column: str, both: bool) -> pl.DataFrame:
     Args:
         rows: The target rows to address.
         column: The addressing column picked for the file.
-        both: Whether to write ``id`` and ``.id`` side by side, filling ``.id``
-            only where a record has no external id.
+        both: Whether to also write each record's database id in ``.id``.
 
     Returns:
         pl.DataFrame: ``column`` (and ``.id`` when ``both``).
@@ -1363,11 +1368,42 @@ def _address_rows(rows: pl.DataFrame, column: str, both: bool) -> pl.DataFrame:
     has_xid = xid.str.contains(r"^[^.]+\.")
     return rows.select(
         pl.when(has_xid).then(xid).otherwise(pl.lit("")).alias(column),
-        pl.when(has_xid)
-        .then(pl.lit(""))
-        .otherwise(pl.col(".id").cast(pl.String, strict=False).fill_null(""))
-        .alias(".id"),
+        pl.col(".id").cast(pl.String, strict=False).fill_null("").alias(".id"),
     )
+
+
+def split_fixes(fixes: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame | None]:
+    """Separate the create rows when the fix file addresses by database id.
+
+    Odoo 16 and 17 read an empty ``.id`` cell as a database id and fail the
+    whole batch, so create rows (which have none) cannot share a file with a
+    ``.id`` column. They go to their own file, without that column.
+
+    Args:
+        fixes: A frame from :func:`build_fix_frame`.
+
+    Returns:
+        tuple[pl.DataFrame, pl.DataFrame | None]: The rows for the fix file,
+        and the create rows for a separate file (``None`` when not needed).
+    """
+    if ".id" not in fixes.columns or not fixes.height:
+        return fixes, None
+    is_create = pl.col(ACTION_COLUMN) == "create"
+    creates = fixes.filter(is_create).drop(".id")
+    return fixes.filter(~is_create), (creates if creates.height else None)
+
+
+def creates_path(path: str) -> str:
+    """The sibling file that holds separated create rows.
+
+    Args:
+        path: The fix file path.
+
+    Returns:
+        str: ``<stem>_creates<suffix>`` next to it.
+    """
+    p = Path(path)
+    return str(p.with_name(f"{p.stem}_creates{p.suffix}"))
 
 
 def _legacy_fix_frame(
@@ -1721,13 +1757,18 @@ def run_compare(  # noqa: C901
         except CompareError as exc:
             _show_error_panel("Fix file", str(exc))
         else:
-            fixes.write_csv(write_fixes, separator=delimiter)
+            main, creates = split_fixes(fixes)
+            main.write_csv(write_fixes, separator=delimiter)
             actions = fixes[ACTION_COLUMN].value_counts() if fixes.height else None
             counts = dict(actions.iter_rows()) if actions is not None else {}
+            files = write_fixes
+            if creates is not None:
+                files = f"{write_fixes} then {creates_path(write_fixes)}"
+                creates.write_csv(creates_path(write_fixes), separator=delimiter)
             log.info(
                 f"{counts.get('update', 0)} update(s) and {counts.get('create', 0)} "
-                f"create(s) written to {write_fixes}. Review it (set {APPLY_COLUMN} "
-                f"to 0 to skip a row), then load it with: fluvo import --model "
-                f"{model} --file {write_fixes}"
+                f"create(s) written to {files}. Review (set {APPLY_COLUMN} to 0 to "
+                f"skip a row), then load with: fluvo import --model {model} --file "
+                "<file>"
             )
     return result

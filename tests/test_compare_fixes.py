@@ -18,6 +18,8 @@ from fluvo.lib.compare import (
     _create_xmlid,
     build_fix_frame,
     compare_frames,
+    creates_path,
+    split_fixes,
 )
 
 FIELDS = [
@@ -167,10 +169,11 @@ def test_import_without_review_columns_is_untouched(tmp_path: Path) -> None:
 def test_record_without_external_id_is_addressed_by_database_id() -> None:
     """A record created in the UI has no external id: use its database id.
 
-    Leaving the row unaddressed would make the import try to create it again,
-    which a unique key (or a silent duplicate) turns into a failure.
+    Leaving the row unaddressed would make the import try to create it again.
+    Every update row then carries `.id` (an empty `.id` breaks Odoo 16/17), and
+    creates move to a separate file without that column.
     """
-    source = pl.DataFrame({"key": ["a", "b", "c"], "value": ["1", "2", "3"]})
+    source = pl.DataFrame({"key": ["a", "b", "c", "n"], "value": ["1", "2", "3", "4"]})
     target = pl.DataFrame(
         {
             "id": ["base.a", "", None],
@@ -189,5 +192,29 @@ def test_record_without_external_id_is_addressed_by_database_id() -> None:
         model="ir.config_parameter",
     )
     assert fixes.columns[:4] == [ACTION_COLUMN, APPLY_COLUMN, "id", ".id"]
-    rows = {r["key"]: (r["id"], r[".id"]) for r in fixes.to_dicts()}
-    assert rows == {"a": ("base.a", ""), "b": ("", "12"), "c": ("", "13")}
+    main, creates = split_fixes(fixes)
+    rows = {r["key"]: (r["id"], r[".id"]) for r in main.to_dicts()}
+    assert rows == {"a": ("base.a", "11"), "b": ("", "12"), "c": ("", "13")}
+    assert creates is not None and ".id" not in creates.columns
+    assert creates["key"].to_list() == ["n"]
+    assert creates_path("/d/02_x_fixes.csv") == "/d/02_x_fixes_creates.csv"
+
+
+def test_database_id_column_only_when_needed() -> None:
+    """With external ids on every record the file keeps one id column."""
+    source = pl.DataFrame({"key": ["a", "n"], "value": ["1", "2"]})
+    target = pl.DataFrame(
+        {"id": ["base.a"], ".id": ["11"], "key": ["a"], "value": ["x"]}
+    )
+    result = compare_frames(source, target, key="key", fields=["value"])
+    fixes = build_fix_frame(
+        result,
+        target,
+        source=source,
+        key=["key"],
+        fields=[FieldSpec("key"), FieldSpec("value")],
+        model="x.y",
+    )
+    assert ".id" not in fixes.columns
+    main, creates = split_fixes(fixes)
+    assert creates is None and main.height == 2
