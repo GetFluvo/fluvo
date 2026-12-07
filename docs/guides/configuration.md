@@ -172,7 +172,8 @@ Instead of passing a file path to every command, a project can name its
 connections once in a `fluvo-connections.toml`. The file contains no secrets,
 so it is safe to commit. Each entry either points at an existing connection file
 or describes the connection inline. An inline entry gives the password as the
-name of an environment variable (`password_env`), never as the password itself.
+name of an environment variable (`password_env`) or as a command that prints it
+(`password_cmd`), never as the password itself.
 
 ```toml
 schema = 1
@@ -212,6 +213,60 @@ fluvo compare --connection test --against-connection prod \
 connection file. An existing file path is always used as a file. `auditfile
 stage` still takes `--connection-file`, because it writes that path into the
 `flows.yml` it generates.
+
+### Where the Secret Comes From
+
+An inline entry names exactly one secret source. There are two routes.
+
+**From an environment variable (`password_env` / `api_key_env`).** Fluvo reads
+the variable at run time. This suits a run that addresses one environment: a
+secrets manager can wrap the whole command and inject that environment's
+secrets.
+
+```bash
+<manager> run <project>/<environment> -- fluvo import --connection test ...
+```
+
+**From a command (`password_cmd` / `api_key_cmd`).** The value is a command, as
+a list of its arguments. Fluvo runs it and uses what it prints as the secret.
+
+```toml
+[connections.prod]
+hostname = "erp.example.com"
+database = "prod"
+login = "deploy@example.com"
+api_key_cmd = ["<manager>", "run", "<project>/prod", "--", "printenv", "ODOO_API_KEY"]
+```
+
+Use this route when one run needs two environments, such as a comparison of
+test against production. A wrapped run can inject only one environment's
+secrets, and many managers use the same variable names in every environment.
+Copying the production key into the test environment would give everyone with
+test access that key. With `*_cmd`, each connection fetches its own secret:
+
+```toml
+[connections.test]
+# ...
+api_key_cmd = ["<manager>", "run", "<project>/test", "--", "printenv", "ODOO_API_KEY"]
+```
+
+How fluvo runs the command:
+
+- The list is run as is, never through a shell, so quoting and `;` have no
+  special meaning.
+- It is run only for the connections the command actually uses, at most once
+  per run, and before any connection to Odoo.
+- Surrounding whitespace is trimmed from what it prints. The terminal stays
+  attached, so the manager can ask for an unlock.
+- A non-zero exit, a missing program, empty output, or no answer within two
+  minutes stops the run with a connection error. The error never contains the
+  command's output.
+- `fluvo connections list` and `show` display the command but never run it, so
+  `secret_set` is `null` for these entries.
+
+Any tool that prints a secret works, for example a password store or a
+vault CLI. A `*_cmd` entry runs a program named in the registry, so treat a
+registry from a checkout you do not trust as you would its code.
 
 ### Listing the Connections
 
