@@ -221,7 +221,6 @@ def _review_to_temp_csv(path: str, separator: str, encoding: str) -> str | None:
         separator=separator,
         encoding="utf8" if encoding.lower().replace("-", "") == "utf8" else encoding,
         infer_schema_length=0,
-        missing_utf8_is_empty_string=True,
     )
     total = frame.height
     if "_APPLY" in frame.columns:
