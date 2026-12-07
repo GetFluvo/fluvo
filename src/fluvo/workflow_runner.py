@@ -14,7 +14,7 @@ from .logging_config import log
 
 def run_invoice_v9_workflow(
     actions: list[str],
-    config: str,
+    config: str | dict[str, Any],
     field: str,
     status_map_str: str,
     paid_date_field: str,
@@ -25,7 +25,8 @@ def run_invoice_v9_workflow(
 
     Args:
         actions: A list of workflow actions to perform (e.g., ['tax', 'validate']).
-        config: The path to the connection configuration file.
+        config: The path to the connection configuration file, or a resolved
+            connection dict (an inline registry entry).
         field: The source field containing the legacy invoice status.
         status_map_str: A string representation of the dictionary mapping Odoo
                         states to legacy states.

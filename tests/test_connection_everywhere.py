@@ -229,3 +229,34 @@ def test_compare_unknown_against_key_is_a_usage_error(runner: CliRunner) -> None
         )
     assert result.exit_code != 0
     assert "nope" in result.output
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["module", "update-list"],
+        ["module", "install", "-m", "sale"],
+        ["module", "uninstall", "-m", "sale"],
+        ["module", "install-languages", "-l", "nl_NL"],
+    ],
+)
+def test_inline_entry_reaches_the_real_runner(
+    args: list[str], runner: CliRunner
+) -> None:
+    """The resolved dict flows through the command *and* its runner unchanged.
+
+    Only the network connection is mocked, so a runtime type checker sees the
+    whole chain (callback -> runner -> conf_lib) receive a dict.
+    """
+    with (
+        runner.isolated_filesystem(),
+        patch("fluvo.lib.conf_lib.get_connection_from_config") as connect,
+    ):
+        connect.side_effect = ConnectionRefusedError("synthetic: no network")
+        _invoke(runner, [*args, "--connection", "test"])
+        assert connect.called
+        config = connect.call_args.kwargs.get(
+            "config_file", connect.call_args.args[0] if connect.call_args.args else None
+        )
+        assert isinstance(config, dict)
+        assert config["database"] == "test_db"
