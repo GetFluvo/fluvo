@@ -71,6 +71,63 @@ def get_odoo_version(connection: Any) -> int:
         return 14
 
 
+def current_uid(connection: Any) -> int:
+    """Return the connected user's database id, across RPC protocols.
+
+    The XML-RPC / JSON-RPC connection classes set ``user_id`` at login, but the
+    Odoo 19 ``json2`` / ``json2s`` bearer connection does not — it authenticates
+    with an API key and has no login step, so it carries no ``user_id`` attribute.
+    For those, ask the server: ``res.users.context_get()`` returns the current
+    ``uid`` on every version 16-20. The call takes no positional arguments, so it
+    avoids the ``json2`` positional-introspection path that a Cloudflare-fronted
+    Odoo challenges (see :func:`get_odoo_version`).
+
+    Args:
+        connection: An active Odoo connection object.
+
+    Returns:
+        int: The connecting user's ``res.users`` id.
+
+    Raises:
+        RuntimeError: If the user id cannot be determined.
+    """
+    uid = getattr(connection, "user_id", None)
+    if uid:
+        return int(uid)
+    context = connection.get_model("res.users").context_get()
+    uid = context.get("uid") if isinstance(context, dict) else None
+    if not uid:
+        raise RuntimeError(
+            "Could not determine the connected user id (uid); the connection "
+            "exposes no 'user_id' and res.users.context_get() returned none."
+        )
+    return int(uid)
+
+
+def user_company_ids(connection: Any) -> list[int]:
+    """Return the connecting user's allowed company ids (``res.users.company_ids``).
+
+    Works across RPC protocols by resolving the uid with :func:`current_uid`
+    first. Fields/domain are passed as keywords (the ``json2`` connector
+    challenges positional calls behind Cloudflare, see :func:`get_odoo_version`).
+
+    Args:
+        connection: An active Odoo connection object.
+
+    Returns:
+        list[int]: The user's company ids, in Odoo's order; empty if none.
+        Propagates :class:`RuntimeError` from :func:`current_uid` if the uid
+        cannot be determined.
+    """
+    uid = current_uid(connection)
+    rows = connection.get_model("res.users").search_read(
+        domain=[("id", "=", uid)], fields=["company_ids"], limit=1
+    )
+    if not rows:
+        return []
+    return [int(c) for c in (rows[0].get("company_ids") or [])]
+
+
 def build_polars_schema(connection: Any, model: str) -> dict[str, type[pl.DataType]]:
     """Builds a Polars schema by querying an Odoo model's fields.
 
