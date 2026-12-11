@@ -468,7 +468,7 @@ def test_all_companies_flag_sets_context(
     mock_conn = MagicMock()
     mock_conn.user_id = 2
     mock_user_model = MagicMock()
-    mock_user_model.read.return_value = {"company_ids": [1, 2, 3]}
+    mock_user_model.search_read.return_value = [{"company_ids": [1, 2, 3]}]
     mock_conn.get_model.return_value = mock_user_model
     mock_get_conn.return_value = mock_conn
 
@@ -497,14 +497,15 @@ def test_all_companies_flag_sets_context(
 
 @patch("fluvo.__main__.run_import")
 @patch("fluvo.lib.conf_lib.get_connection_from_config")
-def test_all_companies_flag_handles_empty_companies(
+def test_all_companies_flag_resolves_uid_without_user_id_attr(
     mock_get_conn: MagicMock, mock_run_import: MagicMock, runner: CliRunner
 ) -> None:
-    """Tests that --all-companies handles users with no company access gracefully."""
+    """json2 has no ``user_id`` attr: the uid is resolved via context_get()."""
     mock_conn = MagicMock()
-    mock_conn.user_id = 2
+    mock_conn.user_id = None  # as on the Odoo 19 json2 bearer connection
     mock_user_model = MagicMock()
-    mock_user_model.read.return_value = {"company_ids": []}
+    mock_user_model.context_get.return_value = {"uid": 7}
+    mock_user_model.search_read.return_value = [{"company_ids": [4, 5]}]
     mock_conn.get_model.return_value = mock_user_model
     mock_get_conn.return_value = mock_conn
 
@@ -524,18 +525,55 @@ def test_all_companies_flag_handles_empty_companies(
                 "--all-companies",
             ],
         )
-        assert result.exit_code == 0
-        # Should still proceed, just without allowed_company_ids
+        assert result.exit_code == 0, result.output
         mock_run_import.assert_called_once()
-        assert "No company access found" in result.output
+        call_kwargs = mock_run_import.call_args.kwargs
+        assert call_kwargs["context"]["allowed_company_ids"] == [4, 5]
+        # The uid came from context_get(), and company_ids from search_read.
+        mock_user_model.context_get.assert_called_once()
 
 
 @patch("fluvo.__main__.run_import")
 @patch("fluvo.lib.conf_lib.get_connection_from_config")
-def test_all_companies_flag_handles_connection_error(
+def test_all_companies_flag_aborts_when_user_has_no_companies(
     mock_get_conn: MagicMock, mock_run_import: MagicMock, runner: CliRunner
 ) -> None:
-    """Tests that --all-companies handles connection errors gracefully."""
+    """A flag that can't be honoured (no company access) ABORTS, not warn+continue."""
+    mock_conn = MagicMock()
+    mock_conn.user_id = 2
+    mock_user_model = MagicMock()
+    mock_user_model.search_read.return_value = [{"company_ids": []}]
+    mock_conn.get_model.return_value = mock_user_model
+    mock_get_conn.return_value = mock_conn
+
+    with runner.isolated_filesystem():
+        with open("conn.conf", "w") as f:
+            f.write("[Connection]")
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "import",
+                "--connection-file",
+                "conn.conf",
+                "--file",
+                "my.csv",
+                "--model",
+                "res.partner",
+                "--all-companies",
+            ],
+        )
+        # Must NOT import into an unintended company.
+        assert result.exit_code != 0
+        mock_run_import.assert_not_called()
+        assert "no companies" in result.output.lower()
+
+
+@patch("fluvo.__main__.run_import")
+@patch("fluvo.lib.conf_lib.get_connection_from_config")
+def test_all_companies_flag_aborts_on_resolution_error(
+    mock_get_conn: MagicMock, mock_run_import: MagicMock, runner: CliRunner
+) -> None:
+    """When companies can't be resolved, --all-companies ABORTS rather than loading."""
     mock_get_conn.side_effect = Exception("Connection failed")
 
     with runner.isolated_filesystem():
@@ -554,10 +592,9 @@ def test_all_companies_flag_handles_connection_error(
                 "--all-companies",
             ],
         )
-        assert result.exit_code == 0
-        # Should still proceed, just without allowed_company_ids
-        mock_run_import.assert_called_once()
-        assert "Failed to fetch user companies" in result.output
+        assert result.exit_code != 0
+        mock_run_import.assert_not_called()
+        assert "could not be resolved" in result.output.lower()
 
 
 @patch("fluvo.__main__.run_import")
@@ -600,7 +637,7 @@ def test_export_all_companies_flag_sets_context_and_domain(
     mock_conn = MagicMock()
     mock_conn.user_id = 2
     mock_user_model = MagicMock()
-    mock_user_model.read.return_value = {"company_ids": [1, 2, 3]}
+    mock_user_model.search_read.return_value = [{"company_ids": [1, 2, 3]}]
     mock_target_model = MagicMock()
     mock_target_model.fields_get.return_value = {"company_id": {"type": "many2one"}}
 
@@ -651,7 +688,7 @@ def test_export_all_companies_flag_handles_empty_companies(
     mock_conn = MagicMock()
     mock_conn.user_id = 2
     mock_user_model = MagicMock()
-    mock_user_model.read.return_value = {"company_ids": []}
+    mock_user_model.search_read.return_value = [{"company_ids": []}]
     mock_conn.get_model.return_value = mock_user_model
     mock_get_conn.return_value = mock_conn
 
@@ -720,7 +757,7 @@ def test_export_all_companies_flag_combines_with_existing_domain(
     mock_conn = MagicMock()
     mock_conn.user_id = 2
     mock_user_model = MagicMock()
-    mock_user_model.read.return_value = {"company_ids": [1, 2]}
+    mock_user_model.search_read.return_value = [{"company_ids": [1, 2]}]
     mock_target_model = MagicMock()
     mock_target_model.fields_get.return_value = {"company_id": {"type": "many2one"}}
 
@@ -2349,7 +2386,7 @@ def test_import_company_id_xmlid_not_found_aborts(
                 "base.nope",
             ],
         )
-        assert result.exit_code == 0
+        assert result.exit_code != 0
         mock_run_import.assert_not_called()
         assert "not found" in result.output
 
@@ -2379,7 +2416,7 @@ def test_import_company_id_xmlid_exception_aborts(
                 "base.main_company",
             ],
         )
-        assert result.exit_code == 0
+        assert result.exit_code != 0
         mock_run_import.assert_not_called()
         assert "Failed to resolve company XML ID" in result.output
 
@@ -2393,7 +2430,7 @@ def test_import_all_companies_with_protocol(
     mock_conn = MagicMock()
     mock_conn.user_id = 2
     mock_user_model = MagicMock()
-    mock_user_model.read.return_value = {"company_ids": [1, 2]}
+    mock_user_model.search_read.return_value = [{"company_ids": [1, 2]}]
     mock_conn.get_model.return_value = mock_user_model
     mock_get_dict.return_value = mock_conn
 
@@ -2896,7 +2933,7 @@ def test_export_all_companies_model_without_company_id(
     mock_conn = MagicMock()
     mock_conn.user_id = 2
     mock_user_model = MagicMock()
-    mock_user_model.read.return_value = {"company_ids": [1, 2]}
+    mock_user_model.search_read.return_value = [{"company_ids": [1, 2]}]
     mock_target_model = MagicMock()
     mock_target_model.fields_get.return_value = {}  # no company_id field
 
@@ -2939,7 +2976,7 @@ def test_export_all_companies_non_dict_context_and_non_list_domain(
     mock_conn = MagicMock()
     mock_conn.user_id = 2
     mock_user_model = MagicMock()
-    mock_user_model.read.return_value = {"company_ids": [1]}
+    mock_user_model.search_read.return_value = [{"company_ids": [1]}]
     mock_target_model = MagicMock()
     mock_target_model.fields_get.return_value = {"company_id": {"type": "many2one"}}
 
@@ -2987,7 +3024,7 @@ def test_export_all_companies_invalid_context_and_domain_strings(
     mock_conn = MagicMock()
     mock_conn.user_id = 2
     mock_user_model = MagicMock()
-    mock_user_model.read.return_value = {"company_ids": [1]}
+    mock_user_model.search_read.return_value = [{"company_ids": [1]}]
     mock_target_model = MagicMock()
     mock_target_model.fields_get.return_value = {"company_id": {"type": "many2one"}}
 
