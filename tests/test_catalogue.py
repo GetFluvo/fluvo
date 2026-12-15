@@ -82,7 +82,7 @@ class _Conn:
     def get_model(self, name: str) -> Any:
         m = MagicMock()
         if name == "res.users":
-            m.read.return_value = {"company_ids": [1, 5]}
+            m.search_read.return_value = [{"company_ids": [1, 5]}]
         elif name in self.models:
             m.fields_get.return_value = self.models[name]
         else:

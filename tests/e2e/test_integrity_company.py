@@ -143,3 +143,24 @@ def test_unknown_company_aborts_before_writing(
     assert id_map is None, "import should abort on an unknown company"
     # Nothing was written: the variant's cost is still the default 0.
     assert _price_in(rpc, variant_ids[0], 1) == 0.0
+
+
+def test_user_company_resolver_reads_the_users_companies(
+    rpc: Any,
+    second_company: int,
+) -> None:
+    """``--all-companies`` resolves the user's companies over RPC (real server).
+
+    The CLI's ``--all-companies`` path (and the compare/preflight helpers) resolve
+    the connecting user's companies through :func:`odoo_lib.user_company_ids`,
+    which first finds the uid with :func:`odoo_lib.current_uid`. This exercises
+    that query shape against a live Odoo over the suite's protocol (the json2
+    branch of ``current_uid`` needs a json2 server and is covered by unit tests).
+    """
+    from fluvo.lib import odoo_lib
+
+    assert odoo_lib.current_uid(rpc) == int(rpc.user_id)
+    company_ids = odoo_lib.user_company_ids(rpc)
+    # second_company granted the connecting user a second company.
+    assert second_company in company_ids
+    assert len(company_ids) >= 2

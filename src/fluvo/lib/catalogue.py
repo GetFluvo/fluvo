@@ -279,14 +279,15 @@ def _all_companies_context(connection: Any) -> dict[str, Any]:
     Returns:
         dict[str, Any]: The context.
     """
+    from .odoo_lib import user_company_ids
+
     context: dict[str, Any] = {"active_test": False}
     try:
-        data = connection.get_model("res.users").read(
-            connection.user_id, ["company_ids"]
-        )
-        record = data[0] if isinstance(data, list) else data
-        if record and record.get("company_ids"):
-            context["allowed_company_ids"] = list(record["company_ids"])
+        # user_company_ids resolves the uid protocol-agnostically — conn.user_id
+        # is absent on the Odoo 19 json2 bearer connection.
+        company_ids = user_company_ids(connection)
+        if company_ids:
+            context["allowed_company_ids"] = company_ids
     except Exception as exc:  # pragma: no cover - fall back to the default company
         log.warning(f"Could not read the user's companies ({exc}); reading default.")
     return context
