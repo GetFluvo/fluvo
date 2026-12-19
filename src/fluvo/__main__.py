@@ -2308,33 +2308,42 @@ def import_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
     all_companies = kwargs.pop("all_companies", False)
 
     if all_companies:
-        # Fetch all companies the user has access to
+        # Fetch all companies the user has access to. A company flag that cannot
+        # be honoured must ABORT, not warn and continue: if it quietly carried on,
+        # ``allowed_company_ids`` would be unset, the company preflight would see
+        # no explicit company and report that none was given, and a following
+        # --allow-default-company would land every record under the API user's
+        # default company — the exact silent wrong-company load the preflight
+        # exists to prevent. (conn.user_id is absent on the Odoo 19 json2 bearer
+        # connection; odoo_lib.user_company_ids resolves the uid protocol-agnostically.)
         from .lib.conf_lib import get_connection_from_config, get_connection_from_dict
+        from .lib.odoo_lib import user_company_ids
 
         try:
             if isinstance(kwargs["config"], dict):
                 conn = get_connection_from_dict(kwargs["config"])
             else:
                 conn = get_connection_from_config(kwargs["config"])
-
-            user_model = conn.get_model("res.users")
-            user_data = user_model.read(conn.user_id, ["company_ids"])
-            user_company_ids = user_data.get("company_ids", [])
-
-            if user_company_ids:
-                context["allowed_company_ids"] = user_company_ids
-                log.info(
-                    f"All-companies mode: enabled access to {len(user_company_ids)} "
-                    f"companies: {user_company_ids}"
-                )
-            else:
-                log.warning(
-                    "No company access found for user. "
-                    "Continuing without setting allowed_company_ids."
-                )
+            company_ids = user_company_ids(conn)
         except Exception as e:
-            log.error(f"Failed to fetch user companies: {e}")
-            log.warning("Continuing without setting allowed_company_ids.")
+            raise click.UsageError(
+                f"--all-companies was given but the connecting user's companies "
+                f"could not be resolved: {e}. Aborting rather than importing into "
+                f"an unintended company. Pass --company-id <id> to choose one "
+                f"explicitly."
+            ) from e
+
+        if not company_ids:
+            raise click.UsageError(
+                "--all-companies was given but the connecting user has access to "
+                "no companies. Aborting rather than importing into an unintended "
+                "company."
+            )
+        context["allowed_company_ids"] = company_ids
+        log.info(
+            f"All-companies mode: enabled access to {len(company_ids)} "
+            f"companies: {company_ids}"
+        )
 
     elif company_id is not None:
         # Resolve company_id (can be database ID or XML ID)
@@ -2380,14 +2389,18 @@ def import_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
                         f"to database ID {resolved_company_id}"
                     )
                 else:
-                    log.error(
-                        f"Company XML ID '{company_id}' not found. "
-                        "Make sure the external ID exists for a res.company record."
+                    raise click.UsageError(
+                        f"Company XML ID '{company_id}' not found. Make sure the "
+                        "external ID exists for a res.company record. Aborting "
+                        "rather than importing into an unintended company."
                     )
-                    return
+            except click.UsageError:
+                raise
             except Exception as e:
-                log.error(f"Failed to resolve company XML ID '{company_id}': {e}")
-                return
+                raise click.UsageError(
+                    f"Failed to resolve company XML ID '{company_id}': {e}. "
+                    "Aborting rather than importing into an unintended company."
+                ) from e
 
         if resolved_company_id is not None:
             # Set allowed_company_ids to enable cross-company access
@@ -3522,6 +3535,7 @@ def export_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
         import ast
 
         from .lib.conf_lib import get_connection_from_config, get_connection_from_dict
+        from .lib.odoo_lib import user_company_ids
 
         # Parse the existing context string
         context_str = kwargs.get("context", "{}")
@@ -3547,15 +3561,17 @@ def export_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
             else:
                 conn = get_connection_from_config(kwargs["config"])
 
-            user_model = conn.get_model("res.users")
-            user_data = user_model.read(conn.user_id, ["company_ids"])
-            user_company_ids = user_data.get("company_ids", [])
+            # conn.user_id is absent on the Odoo 19 json2 bearer connection;
+            # user_company_ids resolves the uid protocol-agnostically. Export is
+            # read-only, so an unresolved flag warns and continues (an incomplete
+            # export is visible); the import path aborts instead.
+            company_ids = user_company_ids(conn)
 
-            if user_company_ids:
-                context["allowed_company_ids"] = user_company_ids
+            if company_ids:
+                context["allowed_company_ids"] = company_ids
                 log.info(
-                    f"All-companies mode: enabled access to {len(user_company_ids)} "
-                    f"companies: {user_company_ids}"
+                    f"All-companies mode: enabled access to {len(company_ids)} "
+                    f"companies: {company_ids}"
                 )
 
                 # Check if model has company_id field before adding domain filter
@@ -3568,7 +3584,7 @@ def export_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
                     company_domain = [
                         "|",
                         ("company_id", "=", False),
-                        ("company_id", "in", user_company_ids),
+                        ("company_id", "in", company_ids),
                     ]
                     # Combine with existing domain
                     if domain:

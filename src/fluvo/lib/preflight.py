@@ -210,8 +210,11 @@ def _resolve_default_company(
             name, or ``(None, None)`` if it can't be resolved.
     """
     try:
+        from .odoo_lib import current_uid
+
         conn = _preflight_connection(config)
-        data = conn.get_model("res.users").read(conn.user_id, ["company_id"])
+        # current_uid works across protocols — conn.user_id is absent on json2.
+        data = conn.get_model("res.users").read(current_uid(conn), ["company_id"])
         rec = data[0] if isinstance(data, list) else data
         company = rec.get("company_id")
         if isinstance(company, (list, tuple)) and company:
