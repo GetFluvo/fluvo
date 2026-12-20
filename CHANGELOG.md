@@ -5,7 +5,13 @@ All notable changes to `fluvo` are recorded here. This project follows
 in `0.0.x` beta. The published notes for each tagged release also appear on the
 [GitHub releases page](https://github.com/getfluvo/fluvo/releases).
 
-## [Unreleased] — targeting 0.0.4
+## [0.2.0] — 2026-12-20
+
+A large release: the ETL moves from a loader toward a migration tool. New
+audit-file (XAF) import path, two-database compare with a configuration
+catalogue, a named connection registry with secret resolution, an explicit
+`account.move` post step, a headless core contract for embedding, and Odoo 20
+support — alongside the data-safety breaking changes below.
 
 ### Breaking changes
 
@@ -36,6 +42,32 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Added
 
+- **Audit-file (XAF) import** — a compiler-not-loader path from a tax-authority
+  audit file to posted Odoo entries: `inspect` the file, `stage` the canonical
+  ledger (streaming reader), and `stage --post` to post. Accepts XAF 3.1 and 3.2,
+  types accounts from file evidence, carries partner-less open items, and stages
+  the KvK number into `additional_identifiers` on Odoo 20. ([#407], [#408],
+  [#409], [#415], [#416])
+- **Odoo-to-Odoo compare** — `fluvo compare` reports the differences between two
+  live Odoo instances in one run, with `--write-fixes` (creates source-only
+  records, never blanks a field) and `--company-map` to match a company named
+  differently on each side. ([#350], [#428], [#430])
+- **Configuration catalogue** — a catalogue of an instance's configuration and
+  `compare --catalogue` batch mode, for promoting functional settings between
+  databases. ([#429])
+- **Named connection registry** — define connections in
+  `fluvo-connections.toml` (or `[tool.fluvo.connections]`) and select one with
+  `--connection <key>` on every command, including `compare --against-connection`.
+  `connections list` / `connections show` print the registry as JSON and never
+  reveal secrets; `password_cmd` / `api_key_cmd` fetch a connection's secret from
+  an external command. ([#363], [#404], [#434], [#437], [#443])
+- **Explicit `account.move` post step** — `import` refuses to load onto
+  posted/cancelled moves before any write, a dedicated post step posts staged
+  entries, and the audit-file path posts behind `stage --post`. ([#358])
+- **Headless core contract** — a stable embedding surface
+  (`RunResult` / `RunReporter` / `CancelToken` / a structured error taxonomy); logs
+  are routed to stderr so stdout stays clean for the contract. ([#363])
+- **Odoo 20 support** — added to the supported-version matrix (16–20). ([#365])
 - **Multi-language import** — `field@lang` columns load translations of
   translatable fields (one write pass per language). ([#254])
 - **Multi-language export** — `field@lang` columns / `--languages`, so
@@ -43,11 +75,13 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 - **Per-company import** — `field@company` columns write company-dependent field
   values per company. ([#255])
 - **Flow runner** — `fluvo --flow-file flows.yml` runs declarative, versioned
-  flows (named flows, `on_error`, `--run`, `--var`, `--dry-run`). ([#251])
+  flows (named flows, `on_error`, `--run`, `--var`, `--dry-run`), with declarative
+  column mapping on import steps. ([#251], [#352])
 - **`fluvo assess`** — a source-migration report: entity inventory, volumes,
-  field counts, and risk flags, as a table or JSON/Markdown handout. For
-  company-aware models it also audits the record distribution across companies,
-  so wrong-company data already in the database is visible.
+  field counts, and risk flags, as a table or JSON/Markdown handout, with
+  `--profile` value-level profiling. For company-aware models it also audits the
+  record distribution across companies, so wrong-company data already in the
+  database is visible. ([#349])
 - **Weekly-delta exports** — `export --since <timestamp>` sugar over `--domain`,
   for re-runnable delta pipelines paired with `import --skip-unchanged`.
 - **Public Polars DataFrame API** — `fluvo.load_dataframe` / `fluvo.export_dataframe`
@@ -55,9 +89,56 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 - **Parquet intermediate format** — `import --file x.parquet` reads (and coerces) a
   Parquet source, and `export --output x.parquet` writes Parquet — a typed handoff
   to/from a Polars-native transform step.
+- **Fail-file owner buckets** — failed rows are classified into owner buckets in
+  the fail file, so each failure lands with the party that can fix it. ([#299])
+
+### Fixed
+
+- **`--all-companies` on the json2 / json2s protocol** — it resolved the user's
+  companies through a connection attribute the Odoo 19 bearer connection does not
+  have, raising `AttributeError` on exactly the protocol Odoo 19 requires, then
+  continuing with no company context (a silent wrong-company-load hazard). The
+  user is now resolved protocol-agnostically, and a company flag that cannot be
+  honoured aborts instead of continuing. ([#447])
+- **Flow partial imports** — a partial import now fails the step and the run
+  instead of a silent ok / exit 0. ([#390])
+- **Export `id`** — kept as an external id when a selection field forces read
+  mode, instead of leaking the database id. ([#339])
+- **Preflight false alarms** — a stale `fields_get` cache self-heals instead of
+  rejecting a valid field; reference pre-checks and self-referencing-hierarchy
+  detection handle bare-name and suffixed many2one columns. ([#356], [#391],
+  [#392])
+- **json2 `create()`** — the argument list is flattened so installing languages
+  works on Odoo 20. ([#370])
 
 [#251]: https://github.com/GetFluvo/fluvo/issues/251
 [#254]: https://github.com/GetFluvo/fluvo/issues/254
 [#255]: https://github.com/GetFluvo/fluvo/issues/255
 [#282]: https://github.com/GetFluvo/fluvo/issues/282
 [#288]: https://github.com/GetFluvo/fluvo/issues/288
+[#299]: https://github.com/GetFluvo/fluvo/issues/299
+[#339]: https://github.com/GetFluvo/fluvo/issues/339
+[#349]: https://github.com/GetFluvo/fluvo/issues/349
+[#350]: https://github.com/GetFluvo/fluvo/issues/350
+[#352]: https://github.com/GetFluvo/fluvo/issues/352
+[#356]: https://github.com/GetFluvo/fluvo/issues/356
+[#358]: https://github.com/GetFluvo/fluvo/issues/358
+[#363]: https://github.com/GetFluvo/fluvo/issues/363
+[#365]: https://github.com/GetFluvo/fluvo/issues/365
+[#370]: https://github.com/GetFluvo/fluvo/issues/370
+[#390]: https://github.com/GetFluvo/fluvo/issues/390
+[#391]: https://github.com/GetFluvo/fluvo/issues/391
+[#392]: https://github.com/GetFluvo/fluvo/issues/392
+[#404]: https://github.com/GetFluvo/fluvo/issues/404
+[#407]: https://github.com/GetFluvo/fluvo/issues/407
+[#408]: https://github.com/GetFluvo/fluvo/issues/408
+[#409]: https://github.com/GetFluvo/fluvo/issues/409
+[#415]: https://github.com/GetFluvo/fluvo/issues/415
+[#416]: https://github.com/GetFluvo/fluvo/issues/416
+[#428]: https://github.com/GetFluvo/fluvo/issues/428
+[#429]: https://github.com/GetFluvo/fluvo/issues/429
+[#430]: https://github.com/GetFluvo/fluvo/issues/430
+[#434]: https://github.com/GetFluvo/fluvo/issues/434
+[#437]: https://github.com/GetFluvo/fluvo/issues/437
+[#443]: https://github.com/GetFluvo/fluvo/issues/443
+[#447]: https://github.com/GetFluvo/fluvo/issues/447
