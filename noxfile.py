@@ -160,7 +160,12 @@ def mypy(session: nox.Session) -> None:
         "mypy",
     )
 
-    session.install("mypy")
+    # Pin mypy to the version uv.lock resolves (kept in sync with the lock). The
+    # `uv sync --frozen` above already honours the lock, but this separate install
+    # into the nox venv would otherwise pull the *latest* mypy and re-introduce the
+    # toolchain drift --frozen exists to prevent: a new mypy release tightens
+    # inference and reddens master on an unrelated PR.
+    session.install("mypy==1.16.1")
     session.install("pytest")
     session.install("httpx")
     # mypy runs from this session's venv, so its stub packages must be installed
