@@ -48,6 +48,13 @@ class _FakeModel:
         recs = self._s.records.setdefault(self.model_name, {})
         for row in rows:
             vals = dict(zip(header, row, strict=False))
+            if ".id" in vals:  # an update addressed by database id (Pass 2)
+                db_id = int(vals.pop(".id"))
+                recs.setdefault(db_id, {}).update(
+                    {k.removesuffix("/.id"): int(v) for k, v in vals.items()}
+                )
+                ids.append(db_id)
+                continue
             db_id = self._s.next_id()
             recs[db_id] = vals
             xmlid = vals.get("id")

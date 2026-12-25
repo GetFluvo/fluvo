@@ -12,7 +12,7 @@ import time
 import traceback
 from collections.abc import Generator, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed  # noqa
-from typing import Any, TextIO
+from typing import Any, NamedTuple, TextIO, cast
 
 from rich.console import Console
 from rich.progress import (
@@ -2769,7 +2769,7 @@ def _execute_load_batch(  # noqa: C901
 
 def _execute_write_batch(
     thread_state: dict[str, Any],
-    batch_writes: list[tuple[list[int], dict[str, Any]]],
+    batch_writes: "list[tuple[list[int], dict[str, Any]]] | list[_Pass2LoadRow]",
     batch_number: int,
 ) -> dict[str, Any]:
     """Executes a super-batch of write operations for Pass 2.
@@ -2784,14 +2784,22 @@ def _execute_write_batch(
     Args:
         thread_state (dict[str, Any]): Shared state from the orchestrator,
             containing the Odoo model object.
-        batch_writes (list[tuple[list[int], dict[str, Any]]]): A list of
-            write operations, where each operation is a tuple of (ids, vals).
+        batch_writes (list[tuple[list[int], dict[str, Any]]] | list[_Pass2LoadRow]):
+            A list of write operations, where each operation is a tuple of
+            (ids, vals); or the rows of one ``load`` call, which
+            :func:`_execute_pass_2_load_batch` handles.
         batch_number (int): The identifier for this batch, used for logging.
 
     Returns:
         dict[str, Any]: A dictionary containing the results of the batch,
         with a `failed_writes` key if any operations failed.
     """
+    if batch_writes and isinstance(batch_writes[0], _Pass2LoadRow):
+        return _execute_pass_2_load_batch(
+            thread_state, cast("list[_Pass2LoadRow]", batch_writes), batch_number
+        )
+    write_ops = cast("list[tuple[list[int], dict[str, Any]]]", batch_writes)
+
     model = thread_state["model"]
     context = thread_state.get("context", {})
     progress = thread_state.get("progress")
@@ -2801,7 +2809,7 @@ def _execute_write_batch(
     max_retries = 3
     base_delay = 2.0  # Starting delay for exponential backoff
 
-    for ids, vals in batch_writes:
+    for ids, vals in write_ops:
         retry_count = 0
         success = False
 
@@ -2851,6 +2859,119 @@ def _execute_write_batch(
         "successful_writes": total_successful,
         "success": len(all_failed_writes) == 0,
     }
+
+
+#: A value shared by fewer records than this is sent as a load() row, not as
+#: a write call of its own. A write call costs a round trip whatever it
+#: carries; above a handful of records one shared write is cheaper per record.
+PASS_2_LOAD_MAX_GROUP = 5
+
+
+class _Pass2LoadRow(NamedTuple):
+    """A Pass 2 record sent to Odoo as one row of a ``load`` call.
+
+    A batch made of these rows is updated in one call; a batch of plain
+    ``(ids, vals)`` tuples is a list of write operations.
+
+    Attributes:
+        db_id: The database id of the record.
+        vals: The resolved relations to set on it.
+    """
+
+    db_id: int
+    vals: dict[str, Any]
+
+
+def _pass_2_loadable(vals: dict[str, Any]) -> bool:
+    """Tell whether Pass 2 values can be sent as a ``load`` row.
+
+    Only values Pass 2 resolved to database ids qualify: a many2one id, or a
+    many2many ``(6, 0, ids)`` command. Anything else (a binary, a plain value)
+    keeps going through ``write``, which takes it as it is.
+
+    Args:
+        vals: The values Pass 2 is about to write on a record.
+
+    Returns:
+        bool: True when every value is a resolved relation.
+    """
+    return bool(vals) and all(
+        _pass_2_load_cell(value) is not None for value in vals.values()
+    )
+
+
+def _pass_2_load_cell(value: Any) -> str | None:
+    """Render a resolved relation as a ``field/.id`` cell for ``load``.
+
+    Args:
+        value: A many2one database id, or a many2many ``(6, 0, ids)`` command.
+
+    Returns:
+        str | None: The cell, or ``None`` when the value is something else.
+    """
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, (list, tuple)) and len(value) == 1:
+        command = value[0]
+        if (
+            isinstance(command, (list, tuple))
+            and len(command) == 3
+            and command[0] == 6
+            and command[2]
+            and all(isinstance(i, int) for i in command[2])
+        ):
+            return ",".join(str(i) for i in command[2])
+    return None
+
+
+def _execute_pass_2_load_batch(
+    thread_state: dict[str, Any],
+    rows: list[_Pass2LoadRow],
+    batch_number: Any,
+) -> dict[str, Any]:
+    """Update a batch of Pass 2 records in one ``load`` call.
+
+    When Odoo refuses the batch (``load`` is all or nothing), or the call
+    fails, the same records are written one by one, so one bad record does not
+    fail its neighbours and each failure keeps its own error.
+
+    Args:
+        thread_state: Shared state from the orchestrator.
+        rows: The records; all of them set the same fields.
+        batch_number: The identifier for this batch, used for logging.
+
+    Returns:
+        dict[str, Any]: ``failed_writes``, ``successful_writes`` and
+        ``success``, as :func:`_execute_write_batch` returns them.
+    """
+    fields = sorted(rows[0].vals)
+    header = [".id"] + [f"{name}/.id" for name in fields]
+    lines = [
+        [str(row.db_id)] + [str(_pass_2_load_cell(row.vals[name])) for name in fields]
+        for row in rows
+    ]
+    try:
+        res = thread_state["model"].load(
+            header, lines, context=thread_state.get("context", {})
+        )
+        errors = [m for m in res.get("messages") or [] if m.get("type") == "error"]
+        ids = res.get("ids") or []
+        if not errors and len(ids) == len(lines):
+            return {
+                "failed_writes": [],
+                "successful_writes": len(lines),
+                "success": True,
+            }
+        reason = str(errors[0].get("message")) if errors else "no ids returned"
+    except Exception as e:
+        reason = str(e)
+    log.debug(
+        f"Pass 2 load batch {batch_number} refused ({reason}); "
+        f"writing its {len(lines)} records one by one"
+    )
+    return _execute_write_batch(
+        thread_state, [([row.db_id], row.vals) for row in rows], batch_number
+    )
 
 
 def _run_threaded_pass(  # noqa: C901
@@ -3450,14 +3571,25 @@ def _orchestrate_pass_2(  # noqa: C901
     # --- Batching Logic ---
     # Create individual write operations first
     individual_writes: list[tuple[list[int], dict[str, Any]]] = []
+    # Records whose values almost no other record shares would each cost a
+    # write call of their own. They go to Odoo as rows of one load() instead.
+    load_rows: dict[tuple[str, ...], list[_Pass2LoadRow]] = defaultdict(list)
     for vals_key, ids in grouped_writes.items():
         # Convert back from hashable tuple format to dict with lists
         vals = {k: _make_unhashable(v) for k, v in vals_key}
+        if len(ids) < PASS_2_LOAD_MAX_GROUP and _pass_2_loadable(vals):
+            load_rows[tuple(sorted(vals))].extend(
+                _Pass2LoadRow(db_id, vals) for db_id in ids
+            )
+            continue
         # Chunk the list of IDs into sub-batches of the desired size.
         for id_chunk in batch(ids, batch_size):
             individual_writes.append((list(id_chunk), vals))
 
-    if not individual_writes:
+    load_batches = [
+        list(chunk) for rows in load_rows.values() for chunk in batch(rows, batch_size)
+    ]
+    if not individual_writes and not load_batches:
         return True, 0
 
     # Aggregate small writes into "super-batches" to reduce RPC overhead
@@ -3468,7 +3600,7 @@ def _orchestrate_pass_2(  # noqa: C901
     # Batching is controlled by both record count (batch_size) and payload size
     # (max_batch_bytes). This prevents timeouts when updating records with large
     # binary fields like images.
-    pass_2_batches: list[list[tuple[list[int], dict[str, Any]]]] = []
+    pass_2_batches: list[Any] = []
     current_super_batch: list[tuple[list[int], dict[str, Any]]] = []
     current_record_count = 0
     current_batch_bytes = 0
@@ -3503,13 +3635,21 @@ def _orchestrate_pass_2(  # noqa: C901
     if current_super_batch:
         pass_2_batches.append(current_super_batch)
 
-    num_batches = len(pass_2_batches)
+    num_write_batches = len(pass_2_batches)
     total_ops = len(individual_writes)
-    avg_ops = total_ops / max(num_batches, 1)
+    avg_ops = total_ops / max(num_write_batches, 1)
     progress.console.print(
         f"[blue]INFO:[/blue] Pass 2: Aggregated {total_ops} write ops into "
-        f"{num_batches} super-batches (avg {avg_ops:.1f} ops/batch)"
+        f"{num_write_batches} super-batches (avg {avg_ops:.1f} ops/batch)"
     )
+    if load_batches:
+        progress.console.print(
+            f"[blue]INFO:[/blue] Pass 2: {sum(len(b) for b in load_batches)} "
+            f"records with a value of their own go in {len(load_batches)} "
+            f"load batches"
+        )
+    pass_2_batches.extend(load_batches)
+    num_batches = len(pass_2_batches)
     pass_2_task = progress.add_task(
         f"Pass 2/2: Updating [bold]{model_name}[/bold] relations",
         total=num_batches,
