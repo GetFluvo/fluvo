@@ -91,10 +91,11 @@ def test_distinct_values_go_in_load_batches_not_single_writes() -> None:
 
     assert (ok, updated) == (True, 25)
     assert model.writes == []
-    assert [len(lines) for _h, lines in model.loads] == [10, 10, 5]
-    header, lines = model.loads[0]
-    assert header == [".id", "parent_id/.id"]
-    assert lines[0] == ["1", "1000"]
+    # Two workers: the order the batches arrive in is not fixed.
+    assert sorted(len(lines) for _h, lines in model.loads) == [5, 10, 10]
+    assert {tuple(header) for header, _l in model.loads} == {(".id", "parent_id/.id")}
+    sent = sorted((line for _h, lines in model.loads for line in lines), key=str)
+    assert sent == sorted(([str(i + 1), str(1000 + i)] for i in range(25)), key=str)
 
 
 def test_a_widely_shared_value_stays_one_write() -> None:
