@@ -685,8 +685,21 @@ def _prepare_pass_2_data(  # noqa: C901
 
     from .lib.internal.tools import to_xmlid
 
-    # Cache for external ID lookups to avoid repeated RPC calls
+    # Cache for external ID lookups. It is filled up front, in bulk, with every
+    # reference Pass 1 did not create: resolving them one RPC call per row made
+    # this step take longer than the writes themselves on a large file.
     external_id_cache: dict[str, int | None] = {}
+    if ir_model_data_proxy:
+        external_id_cache = _bulk_resolve_external_ids(
+            ir_model_data_proxy,
+            _pass_2_external_refs(
+                all_data, unique_id_field_index, id_map, deferred_field_indices
+            ),
+        )
+        print(
+            f"  [Pass 2] Resolved {sum(1 for v in external_id_cache.values() if v)}"
+            f"/{len(external_id_cache)} references to existing records"
+        )
 
     processed = 0
     found_in_idmap = 0
@@ -889,6 +902,167 @@ def _prepare_pass_2_data(  # noqa: C901
     num_to_update = len(pass_2_data_to_write)
     print(f"  [Pass 2] Data prep complete: {num_to_update} records to update")
     return pass_2_data_to_write
+
+
+#: External ids resolved per ``ir.model.data`` query in Pass 2.
+PASS_2_RESOLVE_CHUNK = 1000
+
+
+def _pass_2_external_refs(
+    all_data: list[list[Any]],
+    unique_id_field_index: int,
+    id_map: dict[str, int],
+    deferred_field_indices: dict[str, tuple[int, bool, bool]],
+) -> list[str]:
+    """Collect the deferred references Pass 2 has to look up in Odoo.
+
+    These are the values of deferred columns that Pass 1 did not create (they
+    are absent from ``id_map``) and that are written as an external id, on the
+    rows Pass 2 is going to write.
+
+    Args:
+        all_data: The data rows of the source file.
+        unique_id_field_index: Column index of the row's own external id.
+        id_map: Source id to database id, as built by Pass 1.
+        deferred_field_indices: Per deferred field, its column index, whether
+            the column is an ``/id`` column and whether it is a many2many.
+
+    Returns:
+        list[str]: The distinct references, in first-seen order.
+    """
+    refs: dict[str, None] = {}
+    for row in all_data:
+        source_id = row[unique_id_field_index]
+        if not id_map.get(to_xmlid(source_id) if source_id else source_id):
+            continue
+        for field_index, _is_ext_id_col, is_m2m in deferred_field_indices.values():
+            if field_index >= len(row) or not row[field_index]:
+                continue
+            value = row[field_index]
+            if is_m2m:
+                values = [v.strip() for v in str(value).split(",") if v.strip()]
+            else:
+                values = [value]
+            for val in values:
+                if (
+                    isinstance(val, str)
+                    and "." in val
+                    and not id_map.get(to_xmlid(val))
+                ):
+                    refs[val] = None
+    return list(refs)
+
+
+def _external_id_variations(xml_id: str) -> list[tuple[str, str]]:
+    """Return the ``(module, name)`` pairs to try for an external id, in order.
+
+    Args:
+        xml_id: The external id, as ``module.name``.
+
+    Returns:
+        list[tuple[str, str]]: The candidate pairs, most specific first.
+    """
+    module, name = xml_id.split(".", 1)
+    module_norm = module.lower().replace(".", "_")
+    return [
+        (module, name),  # Exact match
+        (module.lower(), name),  # Lowercase module
+        ("__export__", f"{module.lower()}_{name}"),  # Standard export format
+        ("__export__", f"{module_norm}_{name}"),  # Normalized module name
+        ("base", name),  # Base module
+    ]
+
+
+def _bulk_resolve_external_ids(
+    ir_model_data_proxy: Any,
+    xml_ids: list[str],
+    chunk_size: int = PASS_2_RESOLVE_CHUNK,
+) -> dict[str, int | None]:
+    """Resolve many external ids to database ids in a few queries.
+
+    Gives the same answer as calling :func:`_resolve_external_id_for_pass2` for
+    each id (same variations, same order, same full-name fallback), but asks
+    Odoo for a chunk of names at a time instead of one name per call. A chunk
+    whose query fails is resolved one id at a time, so a failed query can not
+    lose more references than it did before; so is a chunk whose answer can
+    not be read.
+
+    Args:
+        ir_model_data_proxy: The ``ir.model.data`` model proxy.
+        xml_ids: The external ids to resolve.
+        chunk_size: Names per query.
+
+    Returns:
+        dict[str, int | None]: Every given id mapped to its database id, or
+        to ``None`` when it does not exist.
+    """
+    resolved: dict[str, int | None] = {}
+    pending: list[str] = []
+    for xml_id in dict.fromkeys(xml_ids):
+        if isinstance(xml_id, str) and "." in xml_id:
+            pending.append(xml_id)
+        else:
+            resolved[xml_id] = None
+
+    for rank in range(5):
+        by_module: dict[str, dict[str, list[str]]] = {}
+        for xml_id in pending:
+            module, name = _external_id_variations(xml_id)[rank]
+            by_module.setdefault(module, {}).setdefault(name, []).append(xml_id)
+        for module, names in by_module.items():
+            for chunk in batch(list(names), chunk_size):
+                chunk_names = list(chunk)
+                _resolve_chunk(
+                    ir_model_data_proxy,
+                    [("module", "=", module), ("name", "in", chunk_names)],
+                    {name: names[name] for name in chunk_names},
+                    resolved,
+                )
+        pending = [i for i in pending if i not in resolved]
+
+    # Fallback: the whole string stored as the name.
+    for chunk in batch(pending, chunk_size):
+        chunk_ids = list(chunk)
+        _resolve_chunk(
+            ir_model_data_proxy,
+            [("name", "in", chunk_ids)],
+            {xml_id: [xml_id] for xml_id in chunk_ids},
+            resolved,
+        )
+    for xml_id in pending:
+        resolved.setdefault(xml_id, None)
+    return resolved
+
+
+def _resolve_chunk(
+    ir_model_data_proxy: Any,
+    domain: list[Any],
+    names: dict[str, list[str]],
+    resolved: dict[str, int | None],
+) -> None:
+    """Run one bulk lookup and record the external ids it resolves.
+
+    Args:
+        ir_model_data_proxy: The ``ir.model.data`` model proxy.
+        domain: The search domain of this lookup.
+        names: The external ids each looked-up name stands for.
+        resolved: The results so far; updated in place. An id already
+            resolved by an earlier, more specific lookup is kept.
+    """
+    try:
+        rows = ir_model_data_proxy.search_read(domain, ["name", "res_id"])
+        found = {row["name"]: int(row["res_id"]) for row in rows}
+    except Exception as e:
+        log.debug(f"Bulk external id lookup failed, retrying singly: {e}")
+        for xml_ids in names.values():
+            for xml_id in xml_ids:
+                resolved[xml_id] = _resolve_external_id_for_pass2(
+                    ir_model_data_proxy, xml_id
+                )
+        return
+    for name, res_id in found.items():
+        for xml_id in names.get(name, []):
+            resolved.setdefault(xml_id, res_id)
 
 
 def _resolve_external_id_for_pass2(

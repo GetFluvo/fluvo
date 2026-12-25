@@ -2783,9 +2783,9 @@ class TestPreparePass2DataCrossModelResolution:
 
         # Mock ir.model.data for XML ID resolution
         mock_ir_model_data = MagicMock()
-        mock_ir_model_data.search_read.side_effect = [
-            [{"res_id": 10}],  # product.cat_electronics
-            [{"res_id": 20}],  # product.cat_phones
+        mock_ir_model_data.search_read.return_value = [
+            {"name": "cat_electronics", "res_id": 10},
+            {"name": "cat_phones", "res_id": 20},
         ]
         mock_connection = MagicMock()
         mock_connection.model.return_value = mock_ir_model_data
