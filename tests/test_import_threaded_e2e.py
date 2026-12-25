@@ -83,15 +83,18 @@ class _FakeModel:
 
     # --- ir.model.data behaviour ---
     def _match(self, domain: list[Any]) -> list[dict[str, Any]]:
-        crit = {f: v for (f, _op, v) in domain}
+        crit = {f: v if op == "in" else [v] for (f, op, v) in domain}
         out = []
         for r in self._s.imd:
-            if "module" in crit and (r["module"], r["name"]) != (
-                crit.get("module"),
-                crit.get("name"),
+            if "module" in crit and not (
+                r["module"] in crit["module"] and r["name"] in crit.get("name", [])
             ):
                 continue
-            if "module" not in crit and "name" in crit and r["full"] != crit["name"]:
+            if (
+                "module" not in crit
+                and "name" in crit
+                and r["full"] not in crit["name"]
+            ):
                 continue
             out.append(r)
         return out
@@ -104,7 +107,11 @@ class _FakeModel:
     def search_read(
         self, domain: list[Any], fields: Any = None, context: Any = None
     ) -> list[dict[str, Any]]:
-        return [{"res_id": r["res_id"]} for r in self._match(domain)]
+        by_full = not any(f == "module" for (f, _op, _v) in domain)
+        return [
+            {"name": r["full"] if by_full else r["name"], "res_id": r["res_id"]}
+            for r in self._match(domain)
+        ]
 
     def read(self, ids: Any, fields: Any = None, context: Any = None) -> Any:
         wanted = ids[0] if isinstance(ids, list) else ids
