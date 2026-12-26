@@ -2086,9 +2086,13 @@ def vat_validate_cmd(
     "--company-id",
     default=None,
     type=str,
-    help="Company ID or external ID for multicompany imports. Accepts database ID "
-    "(e.g., '1') or XML ID (e.g., 'base.main_company'). Sets allowed_company_ids "
-    "context to enable cross-company field references.",
+    help="Company to run the import as: a database ID (e.g., '1') or an XML ID "
+    "(e.g., 'base.main_company'). Sets the allowed_company_ids context, so "
+    "company-dependent values (e.g. standard_price) are stored for this company "
+    "and models that default their company take it. It does NOT write the "
+    "company_id field: a model without such a default (e.g. product.template) "
+    "still gets an empty company_id, i.e. a record shared by all companies. To "
+    "assign a record to a company, add a company_id column to the file.",
 )
 @click.option(
     "--all-companies",

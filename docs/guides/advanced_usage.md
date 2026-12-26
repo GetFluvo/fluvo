@@ -166,6 +166,15 @@ Prefer `--company-id <id>` (a database id or an XML id like `base.main_company`)
 whenever you know the target company; reach for `--allow-default-company` only when
 the default is deliberately correct.
 
+!!! note "`--company-id` sets the context, not the `company_id` field"
+    `--company-id` runs the import *as* that company: it sets the
+    `allowed_company_ids` context. Company-dependent values (such as
+    `standard_price`) are then stored for that company, and models that default
+    their company take it. It does **not** write `company_id` on the records. A
+    model without such a default — `product.template`, for example — still gets an
+    empty `company_id`, which in Odoo means the record is shared by all companies.
+    To assign a record to a company, add a `company_id` column to the file.
+
 ---
 
 ## Importing Company-Dependent Fields (Cost Prices)
