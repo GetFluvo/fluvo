@@ -5,6 +5,42 @@ All notable changes to `fluvo` are recorded here. This project follows
 in `0.0.x` beta. The published notes for each tagged release also appear on the
 [GitHub releases page](https://github.com/getfluvo/fluvo/releases).
 
+## [0.2.1] — 2026-12-26
+
+A performance release for the second import pass: files whose rows point at
+records that already exist in the database (a parent, a partner, a category) now
+load several times faster. No command, option or file format changed.
+
+### Changed
+
+- **Pass 2 looks up existing records in bulk** — references to records that were
+  not created in the same run used to be looked up one at a time, one request per
+  row. They are now looked up in groups of 1,000 before the writes start, and the
+  import prints how many it found (`Resolved X/Y references to existing
+  records`). On a test file of 5,000 rows, each pointing at a different existing
+  partner (Odoo 18, 4 workers), the pass went from 456 s to 174 s. ([#457])
+- **Pass 2 writes records in batches when each has its own value** — records that
+  share a value were already written together, but a record with a value of its
+  own cost one request each. Those now go to Odoo in batches. A batch that Odoo
+  refuses is retried one record at a time, so one bad record still fails alone
+  and is the only row in the fail file. The same test file went from 174 s to
+  72 s. Binary and plain (non-relational) values still use single writes.
+  ([#459])
+
+### Packaging
+
+- **No compiled macOS wheels in this release** — GitHub has given this
+  repository's macOS jobs no runner since 2026-12-21, which would stop the
+  release from publishing at all. On macOS, `pip install fluvo` installs the
+  pure-Python source distribution instead: the same behaviour, without the
+  compiled speed-up. Linux and Windows wheels are unchanged.
+
+### Internal
+
+- The required `all-checks` gate now fails when any test job fails, is cancelled
+  or never starts; before, a run could pass with a failed job. macOS test jobs
+  are out of the matrix until runners return. ([#460])
+
 ## [0.2.0] — 2026-12-20
 
 A large release: the ETL moves from a loader toward a migration tool. New
@@ -142,3 +178,6 @@ support — alongside the data-safety breaking changes below.
 [#437]: https://github.com/GetFluvo/fluvo/issues/437
 [#443]: https://github.com/GetFluvo/fluvo/issues/443
 [#447]: https://github.com/GetFluvo/fluvo/issues/447
+[#457]: https://github.com/GetFluvo/fluvo/issues/457
+[#459]: https://github.com/GetFluvo/fluvo/issues/459
+[#460]: https://github.com/GetFluvo/fluvo/issues/460
