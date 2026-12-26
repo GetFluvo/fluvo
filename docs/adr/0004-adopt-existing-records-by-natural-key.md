@@ -1,0 +1,155 @@
+# ADR 0004 — Adopt existing records by natural key
+
+## Status
+
+Proposed. Not implemented.
+
+## Context
+
+Fluvo decides between *create* and *update* on one thing only: the external id
+in the file's `id` column. That is correct when Fluvo loaded the target itself.
+It is wrong when the target already holds the records under a different
+identity:
+
+- an earlier load used another naming convention for its external ids;
+- the records were typed in by hand and have no external id at all;
+- a module or a previous integrator created them under its own ids.
+
+In each case Fluvo finds no match for the file's id and creates a second,
+parallel set of records. Where a unique constraint exists the rows fail with a
+duplicate-key error; where none exists the duplicates are created silently.
+
+This is not a corner case. One production migration hand-built four separate
+maps (partners, brands, product templates, vendor price lines) from natural key
+to existing external id to work around it. Before those maps existed, one run
+produced 21,505 duplicate-key failures; another created 33,843 vendor price
+lines and left 6,226 duplicated `(product, vendor, code)` groups. A hand-built
+map also belongs to one database: a map built on a test copy points at ids that
+do not exist on production, and nothing in the map says so.
+
+`--resolve-relation` already matches on natural keys, but for a different
+question: which record a *relational cell* points to. It does not decide the
+identity of the row itself.
+
+## Decision
+
+**A row may be matched to an existing record by a declared natural key. A match
+is recorded by giving the existing record the file's external id, in addition
+to any id it already has. From then on the row is an ordinary update.**
+
+### 1. Declared on the import, built from the target at run time
+
+```text
+fluvo import --model res.partner --file partners.csv --adopt-by vat
+fluvo import --model product.supplierinfo --file prices.csv \
+    --adopt-by product_tmpl_id,partner_id,product_code
+```
+
+`--adopt-by` takes one or more columns of the file. Together they form the key.
+The same setting is available per flow as `adopt_by` in a flow file.
+
+Fluvo reads the key fields of the existing records from the target at the start
+of the run and matches in memory. There is no map file to keep, so a map can
+neither go stale nor be used against the wrong database. The lookup is not
+written to the id-map cache.
+
+### 2. Adopting adds an external id; it never replaces one
+
+For each matched row Fluvo creates one `ir.model.data` record that points the
+file's external id at the existing record. External ids the record already has
+are left untouched, so everything that still refers to the old id keeps
+working.
+
+This also covers records that have no external id at all, which a "rewrite the
+file's id to the existing id" design cannot.
+
+After adoption the row goes through the normal load path as an update. A later
+run finds the file's id directly and needs no `--adopt-by`.
+
+### 3. Matching rules
+
+- **Rows whose id already exists are not matched.** Adoption only looks at rows
+  whose external id is unknown to the target.
+- **Exact comparison.** A value matches when it equals the stored value. Text is
+  compared as stored; no trimming, case folding or fuzzy matching. Cleaning the
+  key is a transform step, before the import.
+- **Relational key columns compare by record.** A key column such as
+  `partner_id` is resolved to the record it refers to first. If that reference
+  cannot be resolved, the row is not adopted and fails as it does today.
+- **Archived records are matched.** An archived record still occupies its key.
+  Adoption does not change its `active` state; the file decides that.
+
+### 4. Company boundary
+
+For a company-specific model, matching stays inside the company or companies
+chosen with `--company-id` / `--all-companies`, plus records shared across
+companies (`company_id` empty). A record that belongs to another company is
+never adopted, even when its key matches. The dry run reports how many keys
+exist only in another company, because that usually means the wrong company was
+chosen.
+
+### 5. Fluvo never chooses
+
+Each of these sends the row to the fail file with a reason, and nothing is
+written for it:
+
+| Situation | Reason in the fail file |
+| --- | --- |
+| The key matches more than one existing record | the candidates, by database id and external id |
+| Two rows in the file have the same key and neither id exists yet | the other row |
+| The file's external id already points at a different record than the key does | both records |
+
+A row with an empty value in any key column is not adopted. By default it is
+created as a new record; `--adopt-empty-key fail` sends it to the fail file
+instead.
+
+### 6. Report before writing, log after
+
+`--dry-run` with `--adopt-by` writes nothing and reports, per run: rows whose id
+already exists, rows to adopt, rows to create, ambiguous rows, rows with an
+empty key, and keys found only in another company.
+
+A real run writes an adoption log next to the fail file: key, database id,
+external ids the record already had, external id added. Deleting the listed
+`ir.model.data` records undoes the adoption.
+
+The run summary gains an `adopted` count. An adopted row is loaded like any
+other row, so the reconciliation identity
+`created + failed + unaccounted == total` is unchanged; `adopted` is reported
+beside it, not added to it.
+
+## Consequences
+
+- The four hand-built maps, and the code that builds them, are replaced by one
+  option. The class of silent duplication they guard against is closed for any
+  model with a usable key.
+- An adopted record carries two or more external ids. Odoo allows this. An
+  export that asks for the external id returns one of them, and not necessarily
+  the one the file used.
+- The first run on a large model reads the key fields of every candidate record
+  before loading. That cost is paid once per database; later runs match on id.
+- Adoption depends on the quality of the key. A key that is not unique in the
+  target produces fail-file rows, not wrong matches. That is the intended
+  outcome, and it puts the cleanup where it belongs: in the source data or the
+  target, before the load.
+- `--adopt-by` on a company-specific model without a company choice is refused
+  on a multi-company database, by the existing company check.
+
+## Out of scope
+
+- Merging duplicates that already exist in the target.
+- Fuzzy or normalised matching.
+- Adopting the line records of a one2many import.
+- Removing or renaming the external ids a record already has.
+
+## Open points
+
+1. **Where the adoption happens relative to preflight.** The reference check
+   should see adopted ids as present. Either adoption runs first, or the check
+   is told which ids will exist.
+2. **Reading strategy for large targets.** Read every key of the model in pages,
+   or query only the keys present in the file. The choice depends on the ratio
+   of file rows to target records and should be measured, not assumed.
+3. **Module of the added external id.** The file's id may carry a module prefix
+   (`__import__.x`, `my_migration.x`). The added record uses it as given; whether
+   ids under the name of an installed module should be refused needs a decision.
