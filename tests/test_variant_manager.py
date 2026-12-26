@@ -3,6 +3,7 @@
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from click.testing import CliRunner
 
 from fluvo.__main__ import cli
@@ -274,3 +275,44 @@ def test_guardrail_batches_the_search_for_large_imports(
     id_map = {f"x{i}": i for i in range(4500)}  # -> 3 batches (2000 + 2000 + 500)
     check_missing_variants_after_import("c.conf", "product.template", id_map)
     assert template.search.call_count == 3
+
+
+@patch(CFG)
+def test_guardrail_prints_the_command_on_screen(
+    mock_get: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Templates without a variant get a visible panel naming the fix command."""
+    conn, _t, _product = _mock_conn([10, 11])
+    mock_get.return_value = conn
+    check_missing_variants_after_import(
+        "c.conf", "product.template", {"a": 10, "b": 11}
+    )
+    out = " ".join(capsys.readouterr().out.split())
+    assert "Products without a variant" in out
+    assert "2 imported product template(s) have no variant yet" in out
+    assert "fluvo workflow create-missing-variants" in out
+    assert "--fix-missing-variants" in out
+
+
+@patch(CFG)
+def test_guardrail_prints_nothing_when_every_template_has_a_variant(
+    mock_get: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """No panel when no imported template lacks a variant."""
+    conn, _t, _product = _mock_conn([])
+    mock_get.return_value = conn
+    check_missing_variants_after_import("c.conf", "product.template", {"a": 1})
+    assert "without a variant" not in capsys.readouterr().out
+
+
+@patch(CFG)
+def test_guardrail_prints_no_panel_when_it_fixes(
+    mock_get: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With fix=True the variants are created, so there is nothing to act on."""
+    conn, _t, _product = _mock_conn([10])
+    mock_get.return_value = conn
+    check_missing_variants_after_import(
+        "c.conf", "product.template", {"a": 10}, fix=True
+    )
+    assert "without a variant" not in capsys.readouterr().out

@@ -13,6 +13,9 @@ directly achieves the same result for attribute-less templates.
 
 from typing import Any
 
+from rich.console import Console
+from rich.panel import Panel
+
 from ...lib import conf_lib
 from ...logging_config import log
 
@@ -116,6 +119,26 @@ def run_create_missing_variants(
     return failed == 0
 
 
+def missing_variants_message(count: int) -> str:
+    """Build the on-screen warning for imported templates that have no variant.
+
+    Args:
+        count: The number of imported templates without a variant.
+
+    Returns:
+        str: The warning text, naming the command that creates the variants.
+    """
+    return (
+        f"{count} imported product template(s) have no variant yet. Odoo creates "
+        "the default variant when a product is made in the interface, but not on "
+        "import, so these products cannot be used on sales orders, purchase "
+        "orders or bills of materials until one exists.\n\n"
+        "Create them with: [bold cyan]fluvo workflow create-missing-variants"
+        "[/bold cyan] (same connection options as this import),\n"
+        "or re-run the import with [bold cyan]--fix-missing-variants[/bold cyan]."
+    )
+
+
 def check_missing_variants_after_import(
     config: str | dict[str, Any],
     model: str | None,
@@ -184,5 +207,14 @@ def check_missing_variants_after_import(
             "are unusable in sales/purchase orders and BoMs (Odoo's load() does not "
             "auto-create them). Fix with 'fluvo workflow create-missing-variants', "
             "or re-run the import with --fix-missing-variants."
+        )
+        # The log line above is easy to miss under the import summary, and the
+        # consequence only shows up later (the product cannot be picked on an
+        # order), so repeat it as the last thing on screen.
+        Console().print(
+            Panel(
+                missing_variants_message(len(orphan_ids)),
+                title="[bold yellow]Products without a variant[/bold yellow]",
+            )
         )
     return len(orphan_ids)
