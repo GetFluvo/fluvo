@@ -432,6 +432,7 @@ class TestPass2Batching:
     """Tests for the Pass 2 batching and writing logic."""
 
     @patch("fluvo.import_threaded._run_threaded_pass")
+    @patch("fluvo.import_threaded.PASS_2_LOAD_MAX_GROUP", 1)
     def test_pass_2_groups_writes_correctly(self, mock_run_pass: MagicMock) -> None:
         """Verify that Pass 2 groups records by identical write values."""
         # Arrange
