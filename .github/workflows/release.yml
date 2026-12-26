@@ -22,7 +22,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS is out of the matrix while GitHub gives those jobs no runner
+        # (since 2026-12-21, on macos-latest and macos-15 alike). A leg that
+        # never starts keeps `publish` from running, so nothing would be
+        # released. Add macos-latest back when runners return; until then
+        # macOS installs the pure-Python sdist.
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
         with:
