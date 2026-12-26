@@ -3696,3 +3696,13 @@ def test_write_and_export_need_exactly_one_connection_source(
     for result in (neither, both):
         assert result.exit_code != 0
         assert "exactly one of --connection" in result.output
+
+
+def test_company_id_help_says_it_does_not_write_company_id(runner: CliRunner) -> None:
+    """The --company-id help states it sets context and does not assign company_id."""
+    result = runner.invoke(__main__.cli, ["import", "--help"])
+    assert result.exit_code == 0
+    text = " ".join(result.output.split())
+    assert "Sets the allowed_company_ids context" in text
+    assert "does NOT write the company_id field" in text
+    assert "add a company_id column" in text
