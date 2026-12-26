@@ -103,7 +103,23 @@ A row with an empty value in any key column is not adopted. By default it is
 created as a new record; `--adopt-empty-key fail` sends it to the fail file
 instead.
 
-### 6. Report before writing, log after
+### 6. Nothing is written before preflight passes
+
+Adoption runs in two steps. The match is computed first, and the external ids
+that will exist after adoption are handed to the preflight reference check as
+present. The `ir.model.data` records are written only after preflight has
+passed. A run that preflight stops leaves the target untouched.
+
+### 7. External ids under an installed module's name are refused
+
+The file's external id is added as given, including its module prefix
+(`__import__.x`, `my_migration.x`). If that prefix is the name of a module
+installed on the target, the run stops with an error before anything is
+written. Odoo treats external ids under a module's name as that module's data
+and can delete the records they point at when the module is updated. Adopted
+master data must not be exposed to that.
+
+### 8. Report before writing, log after
 
 `--dry-run` with `--adopt-by` writes nothing and reports, per run: rows whose id
 already exists, rows to adopt, rows to create, ambiguous rows, rows with an
@@ -142,14 +158,9 @@ beside it, not added to it.
 - Adopting the line records of a one2many import.
 - Removing or renaming the external ids a record already has.
 
-## Open points
+## Open point
 
-1. **Where the adoption happens relative to preflight.** The reference check
-   should see adopted ids as present. Either adoption runs first, or the check
-   is told which ids will exist.
-2. **Reading strategy for large targets.** Read every key of the model in pages,
-   or query only the keys present in the file. The choice depends on the ratio
-   of file rows to target records and should be measured, not assumed.
-3. **Module of the added external id.** The file's id may carry a module prefix
-   (`__import__.x`, `my_migration.x`). The added record uses it as given; whether
-   ids under the name of an installed module should be refused needs a decision.
+**Reading strategy for large targets.** Read every key of the model in pages, or
+query only the keys present in the file. The choice depends on the ratio of file
+rows to target records. It is settled by measurement during implementation, not
+here.
