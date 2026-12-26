@@ -26,6 +26,15 @@ load several times faster. No command, option or file format changed.
   and is the only row in the fail file. The same test file went from 174 s to
   72 s. Binary and plain (non-relational) values still use single writes.
   ([#459])
+- **A product import now says clearly when templates have no variant** — the
+  check already existed, but as one log line that was easy to miss. The import
+  now ends with a "Products without a variant" panel that gives the number and
+  the command to create them: `fluvo workflow create-missing-variants`. ([#463])
+- **`--company-id` help says what the option does** — it sets the company the
+  import runs as; it does not write the `company_id` field. A model without a
+  company default, such as `product.template`, still gets a record shared by all
+  companies unless the file has a `company_id` column. The multi-company guide
+  says the same. ([#463])
 
 ### Packaging
 
@@ -181,3 +190,4 @@ support — alongside the data-safety breaking changes below.
 [#457]: https://github.com/GetFluvo/fluvo/issues/457
 [#459]: https://github.com/GetFluvo/fluvo/issues/459
 [#460]: https://github.com/GetFluvo/fluvo/issues/460
+[#463]: https://github.com/GetFluvo/fluvo/issues/463
