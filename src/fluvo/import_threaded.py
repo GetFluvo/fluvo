@@ -12,7 +12,7 @@ import time
 import traceback
 from collections.abc import Generator, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed  # noqa
-from typing import Any, NamedTuple, TextIO, cast
+from typing import Any, NamedTuple, TextIO
 
 from rich.console import Console
 from rich.progress import (
@@ -2794,11 +2794,12 @@ def _execute_write_batch(
         dict[str, Any]: A dictionary containing the results of the batch,
         with a `failed_writes` key if any operations failed.
     """
-    if batch_writes and isinstance(batch_writes[0], _Pass2LoadRow):
-        return _execute_pass_2_load_batch(
-            thread_state, cast("list[_Pass2LoadRow]", batch_writes), batch_number
-        )
-    write_ops = cast("list[tuple[list[int], dict[str, Any]]]", batch_writes)
+    # A batch holds one kind of entry. Sorting them by type, not casting the
+    # list, keeps this valid for both the type check and the compiled build.
+    load_rows = [row for row in batch_writes if isinstance(row, _Pass2LoadRow)]
+    if load_rows:
+        return _execute_pass_2_load_batch(thread_state, load_rows, batch_number)
+    write_ops = [op for op in batch_writes if not isinstance(op, _Pass2LoadRow)]
 
     model = thread_state["model"]
     context = thread_state.get("context", {})
