@@ -27,11 +27,13 @@ jobs:
           - { python: "3.12", os: "ubuntu-latest", session: "tests" }
           - { python: "3.11", os: "ubuntu-latest", session: "tests" }
           - { python: "3.10", os: "ubuntu-latest", session: "tests" }
+          # macOS is out of the matrix while GitHub gives those jobs no runner
+          # (since 2026-12-21, on macos-latest and macos-15 alike). Add
+          # { os: "macos-latest", session: "tests" } back for 3.12 and 3.13
+          # when runners return.
           - { python: "3.12", os: "windows-latest", session: "tests" }
-          - { python: "3.12", os: "macos-latest", session: "tests" }
           - { python: "3.12", os: "ubuntu-latest", session: "typeguard" }
           - { python: "3.13", os: "windows-latest", session: "tests" }
-          - { python: "3.13", os: "macos-latest", session: "tests" }
           - { python: "3.13", os: "ubuntu-latest", session: "xdoctest" }
           - { python: "3.13", os: "ubuntu-latest", session: "docs-build" }
 
@@ -165,10 +167,15 @@ jobs:
     needs: [tests]
     runs-on: ubuntu-latest
     steps:
-      - name: Fail if any required job did not succeed
-        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+      # The verdict is taken in the shell, from the results printed just above
+      # it, so a run that passes shows what it passed on.
+      - name: Fail unless every required job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          echo "One or more required jobs did not succeed: ${{ join(needs.*.result, ', ') }}"
-          exit 1
-      - name: All required jobs passed
-        run: echo "All required checks passed."
+          echo "$NEEDS"
+          echo "$NEEDS" | jq -e 'length > 0 and all(.[]; .result == "success")' > /dev/null || {
+            echo "::error::One or more required jobs did not succeed."
+            exit 1
+          }
+          echo "All required checks passed."
