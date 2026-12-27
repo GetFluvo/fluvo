@@ -74,7 +74,9 @@ def _infer_model_from_filename(filename: str) -> str | None:
     return None
 
 
-def _get_fail_filename(filename: str, model: str) -> str:
+def _get_fail_filename(
+    filename: str, model: str, *, collapse_fail_suffix: bool = False
+) -> str:
     """Generate the fail-file name for an import step, named after its input.
 
     The fail file is named after the *input file* (``<stem>_fail.csv``), not the
@@ -83,20 +85,27 @@ def _get_fail_filename(filename: str, model: str) -> str:
     usual convention (``res_partner.csv`` for ``res.partner``) still produces
     ``res_partner_fail.csv``, so existing projects are unchanged. The name is
     stable across runs — it overwrites rather than accumulating timestamped
-    copies (#182) — and idempotent if ``--file`` is pointed at the fail file
-    itself.
+    copies (#182).
 
     Args:
         filename: The source file being imported.
         model: The target Odoo model, used only as a fallback when the input
             filename has no usable stem.
+        collapse_fail_suffix: When True (the ``--fail`` retry flow), a trailing
+            ``_fail`` on the stem is stripped first, so pointing ``--file`` at a
+            fail file reads/writes that same file instead of
+            ``..._fail_fail.csv``. Left False for a normal import, where a
+            genuine input named ``something_fail.csv`` must keep its own name so
+            its fail file (``something_fail_fail.csv``) never overwrites it.
 
     Returns:
         str: The fail-file name, e.g. ``partners_a_fail.csv``.
     """
     stem = Path(filename).stem
-    # Idempotent: pointing --file at the fail file must not double the suffix.
-    stem = re.sub(r"_fail$", "", stem)
+    if collapse_fail_suffix:
+        # Idempotent retry: pointing --file at the fail file must not double the
+        # suffix. Only in --fail mode; see collapse_fail_suffix above.
+        stem = re.sub(r"_fail$", "", stem)
     if not stem:
         stem = model.replace(".", "_")
     return f"{stem}_fail.csv"
@@ -727,6 +736,13 @@ def run_import(  # noqa: C901
             f"consider --worker {server_workers} or lower."
         )
 
+    # The fail file is named after the *user's* input, not the internal temp CSV
+    # that a .parquet or reviewed-fix source is converted to below. Capture the
+    # original filename now, before those reassignments, so a .parquet source
+    # writes ``data_fail.csv`` (matching ``expected_fail_file``) rather than a
+    # hidden, randomly-named ``.fluvo_parquet_<rand>_fail.csv``.
+    original_filename = filename
+
     # Parquet source support (PLAN 4.8): a transform step (e.g. Flowfile) can hand
     # off a .parquet file. Convert it to a sibling temp CSV up front, so the whole
     # pipeline — preflight, two-pass load, translation/company passes — runs
@@ -769,8 +785,12 @@ def run_import(  # noqa: C901
         env_output_dir = input_file_dir
 
     if fail:
-        # Look for fail file in environment-specific directory
-        fail_path = env_output_dir / _get_fail_filename(filename, model)
+        # Look for fail file in environment-specific directory. In --fail mode
+        # the user may point --file at the fail file itself, so collapse a
+        # trailing _fail rather than reading ..._fail_fail.csv.
+        fail_path = env_output_dir / _get_fail_filename(
+            original_filename, model, collapse_fail_suffix=True
+        )
         # Quote-aware record count: error messages with hard newlines in the
         # QUOTE_ALL fail file must not inflate the "records to retry" number.
         record_count = _count_csv_records(str(fail_path), separator, encoding)
@@ -924,7 +944,13 @@ def run_import(  # noqa: C901
     if env_name and not env_output_dir.exists():
         env_output_dir.mkdir(parents=True, exist_ok=True)
         log.info(f"Created environment directory: {env_output_dir}")
-    fail_output_file = str(env_output_dir / _get_fail_filename(filename, model))
+    # Name the fail file after the user's original input (not the parquet/review
+    # temp CSV). Collapse a trailing _fail only in --fail mode, so a normal import
+    # of a genuine ``something_fail.csv`` never writes back over its own input.
+    fail_output_file = str(
+        env_output_dir
+        / _get_fail_filename(original_filename, model, collapse_fail_suffix=fail)
+    )
 
     if fail:
         log.info("Single-record batching enabled for this import strategy.")

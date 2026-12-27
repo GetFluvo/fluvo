@@ -56,10 +56,24 @@ class TestFilenameUtils:
         )
 
     def test_get_fail_filename_is_idempotent_on_the_fail_file(self) -> None:
-        """Pointing --file at the fail file must not double the _fail suffix."""
+        """In --fail retry mode, --file at the fail file must not double _fail."""
         assert (
-            _get_fail_filename("partners_a_fail.csv", "res.partner")
+            _get_fail_filename(
+                "partners_a_fail.csv", "res.partner", collapse_fail_suffix=True
+            )
             == "partners_a_fail.csv"
+        )
+
+    def test_get_fail_filename_keeps_a_genuine_fail_input_distinct(self) -> None:
+        """A normal import of a *_fail.csv input must not write back over it.
+
+        Without collapsing (the default), an input genuinely named
+        ``partners_fail.csv`` gets its own fail file ``partners_fail_fail.csv``,
+        so failures never overwrite the source file.
+        """
+        assert (
+            _get_fail_filename("partners_fail.csv", "res.partner")
+            == "partners_fail_fail.csv"
         )
 
     def test_get_fail_filename_falls_back_to_the_model(self) -> None:
@@ -588,6 +602,58 @@ def test_run_import_fail_mode(
         groupby=None,
     )
     assert mock_import_data.call_args.kwargs["file_csv"] == str(fail_file)
+
+
+@patch("fluvo.importer.import_threaded.import_data")
+@patch("fluvo.importer._review_to_temp_csv", return_value=None)
+@patch("fluvo.importer._parquet_to_temp_csv")
+@patch("fluvo.importer._run_preflight_checks", return_value=True)
+def test_run_import_names_fail_file_after_the_original_not_the_temp(
+    mock_preflight: MagicMock,
+    mock_parquet: MagicMock,
+    mock_review: MagicMock,
+    mock_import_data: MagicMock,
+    tmp_path: Path,
+) -> None:
+    """A .parquet source names its fail file after the input, not the temp CSV.
+
+    The source is converted to a hidden, randomly-named sibling temp CSV; the
+    fail file must still be ``data_fail.csv`` (what ``expected_fail_file``
+    reports), not ``.fluvo_parquet_<rand>_fail.csv``.
+    """
+    source = tmp_path / "data.parquet"
+    source.touch()
+    temp_csv = tmp_path / ".fluvo_parquet_abc123.csv"
+    temp_csv.touch()
+    mock_parquet.return_value = str(temp_csv)
+    mock_import_data.return_value = (True, {"total_records": 1})
+
+    run_import(
+        config="dummy.conf",
+        filename=str(source),
+        model="res.partner",
+        deferred_fields=None,
+        auto_defer=False,
+        unique_id_field=None,
+        no_preflight_checks=False,
+        headless=True,
+        worker=1,
+        batch_size=100,
+        skip=0,
+        fail=False,
+        separator=";",
+        ignore=None,
+        context={},
+        encoding="utf-8",
+        o2m=False,
+        groupby=None,
+    )
+    fail_file = mock_import_data.call_args.kwargs["fail_file"]
+    assert Path(fail_file).name == "data_fail.csv"
+    assert (
+        Path(fail_file).name
+        == Path(expected_fail_file({}, "res.partner", str(source))).name
+    )
 
 
 @patch("fluvo.importer.sort.sort_for_self_referencing")
