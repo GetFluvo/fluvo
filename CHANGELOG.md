@@ -54,6 +54,24 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   field is now emitted as a comma-separated list of its ids, matching the
   `field/.id` behaviour.
 
+### Changed
+
+- **The import fail file is named after both the input file and the model.** It
+  used to be named after the model alone (`<model>_fail.csv`), so two files
+  feeding one model overwrote each other's failures. A file that follows the
+  usual convention (`res_partner.csv` for `res.partner`) keeps the familiar
+  `res_partner_fail.csv`, so existing projects and `--fail` retries are
+  unaffected; a file named differently from its model gets the model appended
+  (`people.csv` into `res.users` → `people_res_users_fail.csv`), so neither two
+  files into one model nor one file into two models can collide. When `--fail`
+  does not find that file but a pre-upgrade `<model>_fail.csv` is present, it
+  retries that one and prints a warning rather than reporting nothing to do — but
+  only when the step's own fail file is absent, so a clean run's header-only file
+  (or a later step) never pulls in a sibling step's `<model>_fail.csv`. A `--fail`
+  retry rewrites its file in place only when that file is genuinely one of Fluvo's
+  fail files (it carries an `_ERROR_REASON` column); a user's own data that merely
+  ends in `_fail.csv` is read, never overwritten.
+
 ## [0.2.1] — 2026-12-26
 
 A performance release for the second import pass: files whose rows point at

@@ -58,7 +58,6 @@ src/fluvo/import_threaded.py
     DOC203: Function `import_data` return type(s) in docstring not consistent with the return annotation. Return annotation types: ['tuple[bool, dict[str, int]]']; docstring return section types: ['tuple[bool, int]']
 --------------------
 src/fluvo/importer.py
-    DOC111: Function `_get_fail_filename`: The option `--arg-type-hints-in-docstring` is `False` but there are type hints in the docstring arg list
     DOC203: Function `_get_env_from_config` return type(s) in docstring not consistent with the return annotation. Return annotation types: ['str | None']; docstring return section types: ['']
     DOC111: Function `_run_preflight_checks`: The option `--arg-type-hints-in-docstring` is `False` but there are type hints in the docstring arg list
     DOC101: Function `run_import`: Docstring contains fewer arguments than in function signature.

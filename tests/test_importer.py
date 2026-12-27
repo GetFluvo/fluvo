@@ -5,12 +5,15 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from fluvo.importer import (
     _count_csv_records,
     _count_lines,
     _get_env_from_config,
     _get_fail_filename,
     _infer_model_from_filename,
+    expected_fail_file,
     run_import,
     run_import_for_migration,
 )
@@ -33,16 +36,83 @@ class TestFilenameUtils:
         assert _infer_model_from_filename("res_partner_fail.csv") == "res.partner"
         assert _infer_model_from_filename("res_users_123.csv") == "res.users"
 
-    def test_get_fail_filename_recovery_mode(self) -> None:
-        """Tests that _get_fail_filename returns same name regardless of mode (#182).
+    def test_get_fail_filename_follows_the_convention(self) -> None:
+        """A file named after the model keeps the historical name (#182)."""
+        assert (
+            _get_fail_filename("res_partner.csv", "res.partner")
+            == "res_partner_fail.csv"
+        )
+        # Directory and absolute paths are stripped to the stem.
+        assert (
+            _get_fail_filename("/data/prod/res_partner.csv", "res.partner")
+            == "res_partner_fail.csv"
+        )
 
-        The fail file is always the same name so it gets overwritten instead of
-        accumulating timestamped copies.
+    def test_get_fail_filename_distinguishes_two_files_into_one_model(self) -> None:
+        """Two files into one model get distinct fail files (no overwrite)."""
+        a = _get_fail_filename("partners_a.csv", "res.partner")
+        b = _get_fail_filename("partners_b.csv", "res.partner")
+        assert a != b
+        assert a == "partners_a_res_partner_fail.csv"
+        assert b == "partners_b_res_partner_fail.csv"
+
+    def test_get_fail_filename_distinguishes_one_file_into_two_models(self) -> None:
+        """One file feeding two models must not share a single fail file."""
+        partner = _get_fail_filename("people.csv", "res.partner")
+        user = _get_fail_filename("people.csv", "res.users")
+        assert partner != user
+        assert partner == "people_res_partner_fail.csv"
+        assert user == "people_res_users_fail.csv"
+
+    def test_get_fail_filename_keeps_a_genuine_fail_input_distinct(self) -> None:
+        """A normal import of a *_fail.csv input must not write back over it."""
+        name = _get_fail_filename("partners_fail.csv", "res.partner")
+        assert name != "partners_fail.csv"
+        assert name == "partners_fail_res_partner_fail.csv"
+
+    def test_get_fail_filename_falls_back_to_the_model(self) -> None:
+        """With no usable stem, the model name still yields a fail file."""
+        assert _get_fail_filename("", "res.partner") == "res_partner_fail.csv"
+
+    def test_expected_fail_file_is_distinct_per_input(self, tmp_path: Path) -> None:
+        """Two steps on one model report two fail-file paths, not one shared one."""
+        a = tmp_path / "partners_a.csv"
+        b = tmp_path / "partners_b.csv"
+        a.touch()
+        b.touch()
+        path_a = expected_fail_file({}, "res.partner", str(a))
+        path_b = expected_fail_file({}, "res.partner", str(b))
+        assert path_a != path_b
+        assert Path(path_a).name == "partners_a_res_partner_fail.csv"
+        assert Path(path_b).name == "partners_b_res_partner_fail.csv"
+
+    def test_expected_fail_file_of_a_retry_step_is_the_fail_file_itself(
+        self, tmp_path: Path
+    ) -> None:
+        """A --fail step pointed at a real fail file rewrites it, not ``_fail_fail``."""
+        fail_input = tmp_path / "people_fail.csv"
+        fail_input.write_text("id,name,_ERROR_REASON\n1,Acme,boom\n")
+        normal = expected_fail_file({}, "res.partner", str(fail_input))
+        retry = expected_fail_file({}, "res.partner", str(fail_input), fail=True)
+        assert Path(retry).name == "people_fail.csv"
+        assert Path(retry) == fail_input.resolve()
+        # A normal step on the same (genuinely named) input keeps them distinct.
+        assert Path(normal).name == "people_fail_res_partner_fail.csv"
+
+    def test_expected_fail_file_leaves_user_data_named_fail_untouched(
+        self, tmp_path: Path
+    ) -> None:
+        """A user's data that only *looks* like a fail file is never rewritten.
+
+        ``audit_fail.csv`` with no ``_ERROR_REASON`` column is genuine input; a
+        --fail retry must not overwrite it, so its path is a distinct per-input
+        fail file, not the file itself.
         """
-        filename = _get_fail_filename("res.partner", is_fail_run=True)
-        assert filename == "res_partner_fail.csv"
-        # Verify same result regardless of is_fail_run flag
-        assert _get_fail_filename("res.partner", False) == filename
+        data = tmp_path / "audit_fail.csv"
+        data.write_text("id,name\n1,Acme\n")
+        retry = expected_fail_file({}, "x.audit", str(data), fail=True)
+        assert Path(retry) != data.resolve()
+        assert Path(retry).name == "audit_fail_x_audit_fail.csv"
 
 
 class TestEnvFromConfig:
@@ -132,6 +202,101 @@ class TestFailFilePath:
         # Should be in data/uat/ folder
         assert fail_path.parent == data_dir / "uat"
         assert fail_path.name == "res_partner_fail.csv"
+
+    @patch("fluvo.importer.import_threaded.import_data")
+    @patch("fluvo.importer._run_preflight_checks", return_value=True)
+    def test_fail_mode_falls_back_to_the_legacy_model_fail_file(
+        self,
+        mock_preflight: MagicMock,
+        mock_import_data: MagicMock,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A --fail retry must not silently ignore a pre-upgrade fail file.
+
+        Older Fluvo named every fail file after the model. Re-running
+        ``--fail --file customers.csv --model res.partner`` now looks for
+        ``customers_res_partner_fail.csv`` first, but when that is absent and the
+        legacy ``res_partner_fail.csv`` holds rows, it retries that with a warning
+        instead of reporting nothing to do.
+        """
+        source = tmp_path / "customers.csv"
+        source.write_text("id;name\n1;Test\n")
+        legacy = tmp_path / "res_partner_fail.csv"
+        legacy.write_text("id;name;_ERROR_REASON\nx;Test;boom\n")
+        mock_import_data.return_value = (True, {"total_records": 1})
+
+        with caplog.at_level("WARNING"):
+            run_import(
+                config={},
+                filename=str(source),
+                model="res.partner",
+                deferred_fields=None,
+                auto_defer=False,
+                unique_id_field=None,
+                no_preflight_checks=False,
+                headless=True,
+                worker=1,
+                batch_size=10,
+                skip=0,
+                fail=True,
+                separator=";",
+                ignore=None,
+                context={},
+                encoding="utf-8",
+                o2m=False,
+                groupby=None,
+            )
+
+        assert mock_import_data.called, "the legacy fail file should have been retried"
+        assert Path(mock_import_data.call_args.kwargs["file_csv"]) == legacy.resolve()
+        assert any("earlier version" in r.message for r in caplog.records)
+
+    @patch("fluvo.importer.import_threaded.import_data")
+    @patch("fluvo.importer._run_preflight_checks", return_value=True)
+    def test_fail_mode_does_not_steal_a_sibling_steps_legacy_named_file(
+        self,
+        mock_preflight: MagicMock,
+        mock_import_data: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """An existing own fail file means "this step ran", so never pull a sibling's.
+
+        A clean run leaves a header-only ``enrich_res_partner_fail.csv``. Retrying
+        ``--fail --file enrich.csv`` must retry that (nothing to do), not the
+        ``res_partner_fail.csv`` another step wrote — whose name merely matches the
+        legacy pattern.
+        """
+        enrich = tmp_path / "enrich.csv"
+        enrich.write_text("id;name\n1;Test\n")
+        own = tmp_path / "enrich_res_partner_fail.csv"
+        own.write_text("id;name;_ERROR_REASON\n")  # header only: a clean prior run
+        sibling = tmp_path / "res_partner_fail.csv"
+        sibling.write_text("id;name;_ERROR_REASON\nx;Test;boom\n")
+
+        result = run_import(
+            config={},
+            filename=str(enrich),
+            model="res.partner",
+            deferred_fields=None,
+            auto_defer=False,
+            unique_id_field=None,
+            no_preflight_checks=False,
+            headless=True,
+            worker=1,
+            batch_size=10,
+            skip=0,
+            fail=True,
+            separator=";",
+            ignore=None,
+            context={},
+            encoding="utf-8",
+            o2m=False,
+            groupby=None,
+        )
+
+        assert result == {}, "a header-only own fail file means nothing to retry"
+        assert not mock_import_data.called, "the sibling's fail file was stolen"
 
     @patch("fluvo.importer.import_threaded.import_data")
     @patch("fluvo.importer._run_preflight_checks")
@@ -528,7 +693,8 @@ def test_run_import_fail_mode(
     # Create fail file in environment-specific folder (uat from uat_connection.conf)
     env_dir = tmp_path / "uat"
     env_dir.mkdir(parents=True)
-    fail_file = env_dir / "res_partner_fail.csv"
+    # The fail file is named after the input and model (source_res_partner_fail.csv).
+    fail_file = env_dir / "source_res_partner_fail.csv"
     fail_file.write_text("id,name\n1,test")
     mock_import_data.return_value = (True, {"total_records": 1})
 
@@ -553,6 +719,59 @@ def test_run_import_fail_mode(
         groupby=None,
     )
     assert mock_import_data.call_args.kwargs["file_csv"] == str(fail_file)
+
+
+@patch("fluvo.importer.import_threaded.import_data")
+@patch("fluvo.importer._review_to_temp_csv", return_value=None)
+@patch("fluvo.importer._parquet_to_temp_csv")
+@patch("fluvo.importer._run_preflight_checks", return_value=True)
+def test_run_import_names_fail_file_after_the_original_not_the_temp(
+    mock_preflight: MagicMock,
+    mock_parquet: MagicMock,
+    mock_review: MagicMock,
+    mock_import_data: MagicMock,
+    tmp_path: Path,
+) -> None:
+    """A .parquet source names its fail file after the input, not the temp CSV.
+
+    The source is converted to a hidden, randomly-named sibling temp CSV; the
+    fail file must still be named after the input (what ``expected_fail_file``
+    reports), not ``.fluvo_parquet_<rand>_fail.csv``.
+    """
+    source = tmp_path / "data.parquet"
+    source.touch()
+    temp_csv = tmp_path / ".fluvo_parquet_abc123.csv"
+    temp_csv.touch()
+    mock_parquet.return_value = str(temp_csv)
+    mock_import_data.return_value = (True, {"total_records": 1})
+
+    run_import(
+        config="dummy.conf",
+        filename=str(source),
+        model="res.partner",
+        deferred_fields=None,
+        auto_defer=False,
+        unique_id_field=None,
+        no_preflight_checks=False,
+        headless=True,
+        worker=1,
+        batch_size=100,
+        skip=0,
+        fail=False,
+        separator=";",
+        ignore=None,
+        context={},
+        encoding="utf-8",
+        o2m=False,
+        groupby=None,
+    )
+    fail_file = mock_import_data.call_args.kwargs["fail_file"]
+    assert Path(fail_file).name == "data_res_partner_fail.csv"
+    assert ".fluvo_parquet" not in Path(fail_file).name
+    assert (
+        Path(fail_file).name
+        == Path(expected_fail_file({}, "res.partner", str(source))).name
+    )
 
 
 @patch("fluvo.importer.sort.sort_for_self_referencing")
@@ -881,7 +1100,7 @@ def test_run_import_fail_mode_runs_strategies(
     # Fail file in the environment-specific folder (test from test_connection.conf).
     env_dir = tmp_path / "test"
     env_dir.mkdir(parents=True)
-    fail_file = env_dir / "res_partner_fail.csv"
+    fail_file = env_dir / "source_res_partner_fail.csv"
     fail_file.write_text("id,name,tag_ids,_ERROR_REASON\n1,test,t1,boom\n")
 
     def preflight_side_effect(*_args: Any, **kwargs: Any) -> bool:
@@ -1182,7 +1401,7 @@ class TestImporterEdgeCases:
 
         env_dir = tmp_path / "test"
         env_dir.mkdir(parents=True)
-        fail_file = env_dir / "res_partner_fail.csv"
+        fail_file = env_dir / "source_res_partner_fail.csv"
         fail_file.write_text("id;name;_ERROR_REASON\n1;test;error\n")
 
         mock_preflight.return_value = True

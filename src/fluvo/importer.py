@@ -74,20 +74,89 @@ def _infer_model_from_filename(filename: str) -> str | None:
     return None
 
 
-def _get_fail_filename(model: str, is_fail_run: bool = False) -> str:
-    """Generates a standardized filename for failed records.
+def _is_fail_file(filename: str) -> bool:
+    """True when the path already names a fail file (``..._fail.csv``).
 
     Args:
-        model (str): The Odoo model name being imported.
-        is_fail_run (bool): Unused, kept for API compatibility.
-            The fail file is always the same name so it gets overwritten
-            instead of accumulating timestamped copies (#182).
+        filename: The path to test.
 
     Returns:
-        str: The generated filename for the fail file.
+        bool: Whether the base name ends in ``_fail.csv``.
     """
-    model_filename = model.replace(".", "_")
-    return f"{model_filename}_fail.csv"
+    return Path(filename).name.endswith("_fail.csv")
+
+
+def _is_real_fail_file(
+    filename: str, separator: str = ",", encoding: str = "utf-8"
+) -> bool:
+    """True only when the path is one of Fluvo's own fail files.
+
+    A ``--fail`` retry rewrites the file it retries in place, so it must be sure
+    the file really is a fail file and not a user's data that merely happens to
+    end in ``_fail.csv`` (``audit_fail.csv``). Fluvo's fail files always carry an
+    ``_ERROR_REASON`` column; a genuine input does not, and retrying it in place
+    would overwrite it. The name test (:func:`_is_fail_file`) is kept as a cheap
+    pre-check so a non-fail-named file is never even opened.
+
+    Args:
+        filename: The path to test.
+        separator: The CSV delimiter to read the header with.
+        encoding: The text encoding to read the header with.
+
+    Returns:
+        bool: Whether the file is a fail file Fluvo may rewrite in place.
+    """
+    if not _is_fail_file(filename):
+        return False
+    try:
+        with open(filename, newline="", encoding=encoding) as handle:
+            header = next(csv.reader(handle, delimiter=separator), [])
+    except (OSError, UnicodeDecodeError):
+        return False
+    return "_ERROR_REASON" in header
+
+
+def _legacy_fail_filename(model: str) -> str:
+    """The model-based fail-file name Fluvo wrote before it keyed on the input.
+
+    Args:
+        model: The target Odoo model.
+
+    Returns:
+        str: ``<model>_fail.csv``, e.g. ``res_partner_fail.csv``.
+    """
+    return f"{model.replace('.', '_')}_fail.csv"
+
+
+def _get_fail_filename(filename: str, model: str) -> str:
+    """Generate the fail-file name for an import step, keyed on input *and* model.
+
+    The name carries both the input file's stem and the model, so neither two
+    files feeding one model nor one file feeding two models can collide on the
+    same fail file. A file that follows the usual convention (``res_partner.csv``
+    for ``res.partner``) still produces ``res_partner_fail.csv``, so existing
+    projects and ``--fail`` retries are unchanged; only a file whose name does
+    not already encode the model gets the model appended
+    (``people.csv`` + ``res.users`` -> ``people_res_users_fail.csv``). The name
+    is stable across runs — it overwrites rather than accumulating timestamped
+    copies (#182).
+
+    Args:
+        filename: The source file being imported.
+        model: The target Odoo model.
+
+    Returns:
+        str: The fail-file name, e.g. ``people_res_users_fail.csv``.
+    """
+    stem = Path(filename).stem
+    if not stem:
+        return _legacy_fail_filename(model)
+    # When the input already names the model, keep the historical
+    # ``<stem>_fail.csv`` (which equals ``<model>_fail.csv`` for a convention
+    # file). Otherwise append the model so the two collision axes stay distinct.
+    if _infer_model_from_filename(filename) == model:
+        return f"{stem}_fail.csv"
+    return f"{stem}_{model.replace('.', '_')}_fail.csv"
 
 
 def _get_env_from_config(
@@ -131,27 +200,43 @@ def _get_env_from_config(
     return env_name if env_name else None
 
 
-def expected_fail_file(config: str | dict[str, Any], model: str, filename: str) -> str:
-    """Return the fail-file path a normal (non-``--fail``) import would write.
+def expected_fail_file(
+    config: str | dict[str, Any],
+    model: str,
+    filename: str,
+    *,
+    fail: bool = False,
+    separator: str = ",",
+    encoding: str = "utf-8",
+) -> str:
+    """Return the fail-file path an import step would write.
 
     Mirrors the path logic in :func:`run_import` exactly, so the flow runner can
-    report where a step's failed rows landed without guessing.
+    report where a step's failed rows landed without guessing. A ``--fail`` retry
+    step that already points ``--file`` at a genuine fail file rewrites that same
+    file, so its name must not be computed a second time (which is what made a
+    failing retry step read as ``ok`` in a flow summary).
 
     Args:
         config: Connection config path or dict (used to derive the env directory).
         model: The target Odoo model.
         filename: The source CSV path.
+        fail: Whether this is a ``--fail`` retry step.
+        separator: The CSV delimiter, used to tell a real fail file from data.
+        encoding: The text encoding, used to tell a real fail file from data.
 
     Returns:
         str: The absolute path of the fail file this import would write.
     """
+    if fail and _is_real_fail_file(filename, separator, encoding):
+        return str(Path(filename).resolve())
     env_name = _get_env_from_config(config)
     input_file_dir = Path(filename).resolve().parent
     if env_name and input_file_dir.name != env_name:
         env_output_dir = input_file_dir / env_name
     else:
         env_output_dir = input_file_dir
-    return str(env_output_dir / _get_fail_filename(model, False))
+    return str(env_output_dir / _get_fail_filename(filename, model))
 
 
 def _rm_temp(path: str | None) -> None:
@@ -715,6 +800,13 @@ def run_import(  # noqa: C901
             f"consider --worker {server_workers} or lower."
         )
 
+    # The fail file is named after the *user's* input, not the internal temp CSV
+    # that a .parquet or reviewed-fix source is converted to below. Capture the
+    # original filename now, before those reassignments, so a .parquet source
+    # writes ``data_fail.csv`` (matching ``expected_fail_file``) rather than a
+    # hidden, randomly-named ``.fluvo_parquet_<rand>_fail.csv``.
+    original_filename = filename
+
     # Parquet source support (PLAN 4.8): a transform step (e.g. Flowfile) can hand
     # off a .parquet file. Convert it to a sibling temp CSV up front, so the whole
     # pipeline — preflight, two-pass load, translation/company passes — runs
@@ -757,8 +849,32 @@ def run_import(  # noqa: C901
         env_output_dir = input_file_dir
 
     if fail:
-        # Look for fail file in environment-specific directory
-        fail_path = env_output_dir / _get_fail_filename(model, False)
+        # Resolve which file --fail should retry:
+        #  - if --file already points at one of Fluvo's own fail files (it ends
+        #    in ``_fail.csv`` *and* carries an ``_ERROR_REASON`` column), retry
+        #    that file in place; a user's data that merely ends in ``_fail.csv``
+        #    is never rewritten, which would destroy it;
+        #  - otherwise look for the input's fail file in the env directory, and
+        #    only when that file does not exist fall back (with a warning) to the
+        #    pre-upgrade ``<model>_fail.csv`` so a fail file from an older Fluvo is
+        #    never silently ignored. A clean run leaves a header-only fail file,
+        #    so an existing (even empty) own file means "this step ran, nothing to
+        #    retry" and must not pull in a sibling step's ``<model>_fail.csv``.
+        if _is_real_fail_file(original_filename, separator, encoding):
+            fail_path = Path(original_filename).resolve()
+        else:
+            fail_path = env_output_dir / _get_fail_filename(original_filename, model)
+            if not fail_path.exists():
+                legacy_path = env_output_dir / _legacy_fail_filename(model)
+                if legacy_path != fail_path and (
+                    _count_csv_records(str(legacy_path), separator, encoding) >= 1
+                ):
+                    log.warning(
+                        f"Retrying the model-named fail file '{legacy_path.name}' "
+                        f"left by an earlier version; new runs write "
+                        f"'{fail_path.name}'."
+                    )
+                    fail_path = legacy_path
         # Quote-aware record count: error messages with hard newlines in the
         # QUOTE_ALL fail file must not inflate the "records to retry" number.
         record_count = _count_csv_records(str(fail_path), separator, encoding)
@@ -912,7 +1028,16 @@ def run_import(  # noqa: C901
     if env_name and not env_output_dir.exists():
         env_output_dir.mkdir(parents=True, exist_ok=True)
         log.info(f"Created environment directory: {env_output_dir}")
-    fail_output_file = str(env_output_dir / _get_fail_filename(model, fail))
+    # A --fail retry rewrites the very file it is retrying (``fail_path`` above),
+    # so remaining failures overwrite it in place. A normal import names the fail
+    # file after the user's original input (not the parquet/review temp CSV),
+    # keyed on input and model so two steps never share one fail file.
+    if fail:
+        fail_output_file = str(fail_path)
+    else:
+        fail_output_file = str(
+            env_output_dir / _get_fail_filename(original_filename, model)
+        )
 
     if fail:
         log.info("Single-record batching enabled for this import strategy.")
