@@ -5,7 +5,31 @@ All notable changes to `fluvo` are recorded here. This project follows
 in `0.0.x` beta. The published notes for each tagged release also appear on the
 [GitHub releases page](https://github.com/getfluvo/fluvo/releases).
 
-## [Unreleased]
+## [0.2.2] — 2026-12-27
+
+A correctness release for `compare` — it no longer writes to the Odoo instances
+it reads — together with the import `--worker` guard and per-model throughput in
+the summary panel.
+
+> **Upgrade note — if you ran `compare` on 0.2.1 or earlier, it may have written
+> to your Odoo.** Before this release, comparing with an `id` in the header (for
+> example `--key id`) or a `field/id` fell to Odoo's `export_data`, which mints an
+> external id in `ir.model.data` for every record that had none — for the instance
+> being read, which with `--against-connection` is both the source and the target,
+> and is usually a production database. The ids are harmless to Odoo but they are
+> clutter you did not intend to create.
+>
+> **To check whether it happened:** open **Settings → Technical → Database
+> Structure → External Identifiers** and filter the module to `__export__`, or
+> count them directly — `env['ir.model.data'].search_count([('module', '=',
+> '__export__')])`. Compare their **create date** against when you ran `compare`;
+> ids created at that time are the ones this bug minted. (A record legitimately
+> exported from the UI can also land in `__export__`, so use the date to tell them
+> apart.)
+>
+> **Cleaning them up is your call.** They are safe to leave and safe to remove
+> when nothing references them; Fluvo does not delete them for you. From 0.2.2,
+> `compare` never writes to either instance.
 
 ### Added
 
@@ -13,7 +37,7 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   elapsed time and rows/s — not only the log. Imports are per model, so this is
   the figure to compare across models when planning a cut-over window; batching
   knobs tune a non-constraint on server-bound heavy models, so the real number
-  is where the time goes.
+  is where the time goes. ([#471])
 - **`compare` matches relation fields when one path is a rooted suffix of the
   other.** A many2one reduced to a hierarchical display name read as a difference
   when the same record sat under a shorter or differently-rooted path on the two
@@ -23,7 +47,7 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   segment (`INV/2024/00001` against `BILL/2024/00001`, `WH/Stock` against
   `WH2/Stock`) are still a difference, as is a genuine change in the leaf (`Sales`
   against `Purchase`). `--no-leaf-name-match` restores the strict, full-label
-  comparison.
+  comparison. ([#468])
 - **`--worker` guard.** Declare the Odoo server's worker count with a
   `server_workers` line in the connection's `[Connection]` section (or as a
   `server_workers` key on a named registry connection) and Fluvo warns before a
@@ -41,7 +65,7 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   server registry reload mid-request (`dictionary changed size during iteration`)
   is retried as a transient error. The tally is taken on the first import pass's
   load batches; pressure during the second (relational) pass or an `--o2m` load
-  is not counted toward the guard.
+  is not counted toward the guard. ([#472])
 
 ### Fixed
 
@@ -59,7 +83,7 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   many2one shows its display label; a many2many shows its members' database ids),
   or `field/id` for its external id. With `--key id`, a source record that has no
   external id is now reported under "Unkeyed rows in source Odoo" (it cannot be
-  addressed by id) rather than "Only in source".
+  addressed by id) rather than "Only in source". ([#474])
 - **Exporting a plain many2many or one2many field on the read path no longer
   crashes or drops ids.** When a `selection` or `binary` field (or
   `--technical-names`) switches an export to the read method, a many2many comes
@@ -67,7 +91,12 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   `[id, name]` pair: a record with a single related id raised `IndexError` and
   failed the whole batch, and a record with two kept only the second id. Such a
   field is now emitted as a comma-separated list of its ids, matching the
-  `field/.id` behaviour.
+  `field/.id` behaviour. ([#473])
+- **`compare --map` onto a field that is already present, or named twice, is a
+  clear error instead of a traceback.** Mapping a spreadsheet column onto a field
+  the comparison already reads (or onto the same field from two columns) raised an
+  internal error mid-run; it is now reported up front as a `CompareError` naming
+  the clash. ([#466])
 
 ### Changed
 
@@ -85,7 +114,12 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   (or a later step) never pulls in a sibling step's `<model>_fail.csv`. A `--fail`
   retry rewrites its file in place only when that file is genuinely one of Fluvo's
   fail files (it carries an `_ERROR_REASON` column); a user's own data that merely
-  ends in `_fail.csv` is read, never overwritten.
+  ends in `_fail.csv` is read, never overwritten. ([#467])
+
+### Internal
+
+- Two latent type annotations a newer mypy flags are fixed; no behaviour change.
+  ([#470])
 
 ## [0.2.1] — 2026-12-26
 
@@ -273,3 +307,11 @@ support — alongside the data-safety breaking changes below.
 [#459]: https://github.com/GetFluvo/fluvo/issues/459
 [#460]: https://github.com/GetFluvo/fluvo/issues/460
 [#463]: https://github.com/GetFluvo/fluvo/issues/463
+[#466]: https://github.com/GetFluvo/fluvo/issues/466
+[#467]: https://github.com/GetFluvo/fluvo/issues/467
+[#468]: https://github.com/GetFluvo/fluvo/issues/468
+[#470]: https://github.com/GetFluvo/fluvo/issues/470
+[#471]: https://github.com/GetFluvo/fluvo/issues/471
+[#472]: https://github.com/GetFluvo/fluvo/issues/472
+[#473]: https://github.com/GetFluvo/fluvo/issues/473
+[#474]: https://github.com/GetFluvo/fluvo/issues/474
