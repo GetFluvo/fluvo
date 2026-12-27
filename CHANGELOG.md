@@ -5,6 +5,16 @@ All notable changes to `fluvo` are recorded here. This project follows
 in `0.0.x` beta. The published notes for each tagged release also appear on the
 [GitHub releases page](https://github.com/getfluvo/fluvo/releases).
 
+## [Unreleased]
+
+### Added
+
+- **The import summary panel shows measured throughput per model** — records,
+  elapsed time and rows/s — not only the log. Imports are per model, so this is
+  the figure to compare across models when planning a cut-over window; batching
+  knobs tune a non-constraint on server-bound heavy models, so the real number
+  is where the time goes.
+
 ## [0.2.1] — 2026-12-26
 
 A performance release for the second import pass: files whose rows point at

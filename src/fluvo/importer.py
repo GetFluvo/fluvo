@@ -1157,6 +1157,13 @@ def run_import(  # noqa: C901
         f"{total_processed} records{line_suffix} processed for '{model}' in "
         f"{elapsed:.2f}s ({rows_per_s:.1f} rows/s)."
     )
+    # The same measured throughput, for the end-of-import summary panel (#L9): a
+    # user planning a cut-over window reads the panel, not the log. Per model,
+    # because imports are per model; rows/s is the figure to compare across them.
+    throughput_line = (
+        f"Throughput: {total_processed} records{line_suffix} in "
+        f"{elapsed:.2f}s ({rows_per_s:.1f} rows/s)"
+    )
 
     # Make the per-record binary-search fallback visible: a few unresolvable
     # values (e.g. a bad many2one) can quietly push many rows into record-by-record
@@ -1244,6 +1251,7 @@ def run_import(  # noqa: C901
                 f"Records: {stats.get('total_records', 0)}, "
                 f"Created: {stats.get('created_records', 0)}, "
                 f"Updated: {stats.get('updated_relations', 0)}"
+                f"\n{throughput_line}"
             )
             head = "Import Complete" + (
                 f" (with {failure_kinds} failures)" if secondary_failed else ""
@@ -1267,7 +1275,7 @@ def run_import(  # noqa: C901
             Console().print(
                 Panel(
                     f"Import for [cyan]{model}[/cyan] finished successfully."
-                    + company_suffix,
+                    f"\n{throughput_line}" + company_suffix,
                     title=f"[bold {banner_border}]{head}[/bold {banner_border}]",
                     border_style=banner_border,
                 )
@@ -1300,8 +1308,7 @@ def run_import(  # noqa: C901
                 f"[green]{num_imported}[/green] succeeded, "
                 f"[red]{num_failed}[/red] failed. "
                 f"See {fail_output_file} for failed records."
-                + bucket_suffix
-                + company_suffix,
+                f"\n{throughput_line}" + bucket_suffix + company_suffix,
                 title="[bold yellow]Import Partially Complete[/bold yellow]",
             )
         )
