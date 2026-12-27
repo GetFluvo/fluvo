@@ -369,6 +369,28 @@ def test_apply_column_map_reports_an_unknown_column() -> None:
         apply_column_map(frame, {"Klantnaam": "name"})
 
 
+def test_apply_column_map_rejects_target_that_is_already_a_column() -> None:
+    """Mapping onto a name the file already has is a CompareError, not a crash."""
+    frame = pl.DataFrame({"ref": ["A1"], "name": ["Acme"], "Customer name": ["Acme"]})
+    with pytest.raises(CompareError, match="two columns called 'name'"):
+        apply_column_map(frame, {"Customer name": "name"})
+
+
+def test_apply_column_map_rejects_two_sources_mapped_to_one_field() -> None:
+    """Two --map options at one field is a CompareError, not a crash."""
+    frame = pl.DataFrame({"A": ["x"], "B": ["y"]})
+    with pytest.raises(CompareError, match="same field 'name'"):
+        apply_column_map(frame, {"A": "name", "B": "name"})
+
+
+def test_apply_column_map_allows_swapping_a_name_that_is_renamed_away() -> None:
+    """No clash when the colliding column is itself renamed to something else."""
+    frame = pl.DataFrame({"name": ["old"], "Customer name": ["Acme"]})
+    out = apply_column_map(frame, {"name": "legacy_name", "Customer name": "name"})
+    assert set(out.columns) == {"legacy_name", "name"}
+    assert out["name"].to_list() == ["Acme"]
+
+
 # --------------------------------------------------------------------------
 # Field specs from Odoo metadata
 # --------------------------------------------------------------------------
