@@ -7,6 +7,7 @@ data into an Odoo instance.
 import ast
 import concurrent.futures
 import csv
+import re
 import sys
 import time
 import traceback
@@ -233,6 +234,77 @@ def _record_counts(
 
 # Default maximum batch size in bytes (5MB)
 DEFAULT_MAX_BATCH_BYTES = 5 * 1024 * 1024
+
+# --worker guard, part 2 (#H7): signals that the Odoo server cannot serve the
+# client workers asked of it — the connection is refused, dropped, timed out, the
+# server's worker/connection pool is exhausted, or it replies with a 5xx/overload
+# status. These are counted (once per batch) so the importer can name ``--worker``
+# as the likely cause of a run that struggled.
+_WORKER_PRESSURE_SUBSTRINGS = (
+    # the client cannot reach, or loses, a server worker
+    "connection refused",
+    "connection aborted",
+    "connection reset",
+    "connection closed",
+    "server closed connection",
+    "broken pipe",
+    "remotedisconnected",
+    "connectionerror",
+    "network unreachable",
+    "name resolution failed",
+    # the server has no worker / connection to give
+    "too many connections",
+    "too many clients",
+    "connection pool",
+    "poolerror",
+    # the server replies overloaded
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "server busy",
+    "too many requests",
+    "internal server error",
+    # a client-side network timeout establishing or using the connection
+    "connection timed out",
+    "connect timeout",
+    "read operation timed out",
+    "read timed out",
+    "read timeout",
+    "[errno 110]",
+)
+# Database contention wears the same words ("lock wait timeout", "statement
+# timeout") but has a different cause than too many workers, so it is never
+# counted as worker pressure.
+_DB_CONTENTION_SUBSTRINGS = (
+    "lock wait timeout",
+    "statement timeout",
+    "could not serialize",
+    "concurrent update",
+    "deadlock",
+    "database is locked",
+)
+#: Matches a 502/503/504 gateway code on a digit boundary (see retry._HTTP…).
+_HTTP_OVERLOAD_RE = re.compile(r"(?<!\d)50[234](?!\d)")
+
+
+def _is_worker_pressure(error_str_lower: str) -> bool:
+    """True when an error points at too many client workers for the server.
+
+    Covers refused/dropped connections, exhausted server worker/connection pools,
+    client-side connect/read timeouts, and 5xx/overload replies — but never
+    database contention, which only looks similar.
+
+    Args:
+        error_str_lower: The lower-cased error message.
+
+    Returns:
+        bool: Whether to count this as a worker-pressure event.
+    """
+    if any(s in error_str_lower for s in _DB_CONTENTION_SUBSTRINGS):
+        return False
+    if any(s in error_str_lower for s in _WORKER_PRESSURE_SUBSTRINGS):
+        return True
+    return bool(_HTTP_OVERLOAD_RE.search(error_str_lower))
 
 
 def _estimate_payload_size(data: Any) -> int:
@@ -2164,6 +2236,13 @@ def _execute_load_batch(  # noqa: C901
     # the rows into record-by-record isolation — correct, but otherwise invisible
     # until you read the log. Counted here and surfaced in the run summary.
     fallback_records = 0
+    # --worker guard, part 2 (#H7): connection/overload pressure events seen while
+    # loading this batch. Aggregated across batches like fallback_records and
+    # surfaced so the importer can name --worker as the likely cause. Counted as
+    # one event per batch, however many times the batch is retried, so a single
+    # struggling batch cannot on its own trip the guard's threshold.
+    connection_errors = 0
+    pressure_counted = False
     chunk_size = len(lines_to_process)
 
     # Track retry attempts for serialization errors to prevent infinite retries
@@ -2546,6 +2625,18 @@ def _execute_load_batch(  # noqa: C901
             # Use retry module to categorize the error
             error_category, error_pattern = retry_lib.categorize_error(error_str)
 
+            # --worker guard, part 2 (#H7): count one worker/connection-pressure
+            # event per batch, no matter how many retries the batch takes. The
+            # client read-timeout handled below counts here too, even when its
+            # message is empty, because it is itself a pressure signal.
+            if not pressure_counted and (
+                _is_worker_pressure(error_str_lower)
+                or "timed out" == error_str_lower.strip()
+                or type(e).__name__ == "ReadTimeout"
+            ):
+                connection_errors += 1
+                pressure_counted = True
+
             # SPECIAL CASE: Client-side timeouts for local processing
             # These should be IGNORED entirely to allow long server processing
             if (
@@ -2565,6 +2656,8 @@ def _execute_load_batch(  # noqa: C901
                     f"{batch_number}; recording them to the fail file (server commit "
                     "status unknown, re-run to reconcile)."
                 )
+                # The pressure tally for this read-timeout was already taken once
+                # at the top of the handler (#H7).
                 for line in valid_chunk:
                     aggregated_failed_lines.append(
                         [
@@ -2639,6 +2732,9 @@ def _execute_load_batch(  # noqa: C901
                 "server closed connection",
             )
             is_server_overload = error_pattern in server_error_patterns
+
+            # The worker-pressure tally (#H7) is taken once per batch at the top
+            # of this handler, not here, so a batch retried many times counts once.
 
             if is_server_overload:
                 # Adaptive throttling with exponential backoff.
@@ -2764,6 +2860,7 @@ def _execute_load_batch(  # noqa: C901
         "failed_lines": aggregated_failed_lines,
         "success": True,
         "fallback_records": fallback_records,
+        "connection_errors": connection_errors,
     }
 
 
@@ -3080,6 +3177,7 @@ def _run_threaded_pass(  # noqa: C901
         "failed_writes": [],
         "successful_writes": 0,
         "fallback_records": 0,
+        "connection_errors": 0,
     }
     consecutive_failures = 0
     successful_batches = 0
@@ -3117,6 +3215,7 @@ def _run_threaded_pass(  # noqa: C901
                 aggregated["failed_writes"].extend(result.get("failed_writes", []))
                 aggregated["successful_writes"] += result.get("successful_writes", 0)
                 aggregated["fallback_records"] += result.get("fallback_records", 0)
+                aggregated["connection_errors"] += result.get("connection_errors", 0)
                 failed_lines = result.get("failed_lines", [])
                 if failed_lines:
                     aggregated["failed_lines"].extend(failed_lines)
@@ -3360,6 +3459,7 @@ def _orchestrate_streaming_pass_1(  # noqa: C901
     combined_id_map: dict[str, int] = {}
     combined_failed_lines: list[list[Any]] = []
     combined_fallback_records = 0
+    combined_connection_errors = 0
     aborted = False
     header: list[str] | None = None
     unique_id_field_index: int | None = None
@@ -3430,6 +3530,7 @@ def _orchestrate_streaming_pass_1(  # noqa: C901
                     if result:
                         combined_id_map.update(result.get("id_map", {}))
                         combined_fallback_records += result.get("fallback_records", 0)
+                        combined_connection_errors += result.get("connection_errors", 0)
                         batch_failed = result.get("failed_lines", [])
                         combined_failed_lines.extend(batch_failed)
                         # Persist failures to the fail file so streamed rows that
@@ -3461,6 +3562,7 @@ def _orchestrate_streaming_pass_1(  # noqa: C901
         "id_map": combined_id_map,
         "failed_lines": combined_failed_lines,
         "fallback_records": combined_fallback_records,
+        "connection_errors": combined_connection_errors,
     }
 
 
@@ -4320,6 +4422,7 @@ def import_data(  # noqa: C901
         "updated_relations": updates_made,
         "id_map": id_map,
         "fallback_records": pass_1_results.get("fallback_records", 0),
+        "connection_errors": pass_1_results.get("connection_errors", 0),
     }
     if line_rows:
         stats["line_rows"] = line_rows

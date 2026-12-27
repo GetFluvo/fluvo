@@ -21,7 +21,7 @@ from rich.progress import Progress
 
 from . import import_threaded
 from .enums import PreflightMode
-from .lib import buckets, cache, preflight, relational_import, sort
+from .lib import buckets, cache, conf_lib, preflight, relational_import, sort
 from .lib.internal.ui import _show_error_panel
 from .logging_config import log, suppress_console_handler
 
@@ -699,6 +699,22 @@ def run_import(  # noqa: C901
             )
             return None
 
+    # --worker guard, part 1 (#H7): if the connection declares how many workers the
+    # Odoo server runs (``server_workers``), warn before the run when --worker asks
+    # for more. More client workers than the server can serve queues requests until
+    # they time out and come back as failed writes — better said up front than left
+    # to the fail file. --fail mode forces a single connection, so the user's
+    # --worker is not in play then.
+    effective_worker = 1 if fail else worker
+    server_workers = conf_lib.get_server_workers(config)
+    if server_workers is not None and effective_worker > server_workers:
+        log.warning(
+            f"--worker is {effective_worker}, but the connection says the server "
+            f"runs {server_workers} worker(s) (server_workers). More client workers "
+            f"than the server can serve tends to produce timeouts and failed writes; "
+            f"consider --worker {server_workers} or lower."
+        )
+
     # Parquet source support (PLAN 4.8): a transform step (e.g. Flowfile) can hand
     # off a .parquet file. Convert it to a sibling temp CSV up front, so the whole
     # pipeline — preflight, two-pass load, translation/company passes — runs
@@ -1173,6 +1189,22 @@ def run_import(  # noqa: C901
         log.info(
             f"{fallback_records} record(s) required the per-record fallback "
             f"(a failing row in their batch); see the fail file for the offenders."
+        )
+
+    # --worker guard, part 3 (#H7): repeated connection/overload pressure with more
+    # than one worker usually means --worker is higher than the server can serve.
+    # Name it, rather than leaving a run of timeouts and failed writes to the fail
+    # file. Threshold: at least one pressure event per worker, floor of 3, so a
+    # stray blip on a small run stays quiet. (A sensible default; tune at review.)
+    connection_errors = stats.get("connection_errors", 0)
+    if effective_worker > 1 and connection_errors >= max(3, effective_worker):
+        log.warning(
+            f"{connection_errors} connection/overload error(s) (timeouts, refused "
+            f"connections, server overload) during an import with --worker "
+            f"{effective_worker}. "
+            f"This usually means --worker is higher than the Odoo server can serve; "
+            f"a lower --worker is often faster overall. The affected rows were "
+            f"retried and, where they still failed, written to the fail file."
         )
 
     _render_translation_summary(translation_summaries)

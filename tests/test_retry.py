@@ -15,10 +15,22 @@ class TestErrorCategorization:
         assert pattern == "timed out"
 
     def test_categorize_transient_502(self) -> None:
-        """Test that 502 errors are categorized as transient."""
+        """A 502 is transient, by its text or a bare, digit-bounded status code."""
         category, pattern = retry.categorize_error("502 Bad Gateway")
         assert category == retry.ErrorCategory.TRANSIENT
-        assert pattern == "502"
+        assert pattern == "bad gateway"
+        # A bare code with no text still matches, on a digit boundary.
+        category, pattern = retry.categorize_error("HTTP error 503")
+        assert category == retry.ErrorCategory.TRANSIENT
+        assert pattern == "503"
+
+    def test_a_status_code_inside_a_number_is_not_a_gateway_error(self) -> None:
+        """A 503 inside an id or amount must not read as a transient overload."""
+        category, pattern = retry.categorize_error(
+            "Invalid value for account 150300 on journal"
+        )
+        assert category == retry.ErrorCategory.PERMANENT
+        assert pattern == "invalid value"
 
     def test_categorize_transient_deadlock(self) -> None:
         """Test that deadlock errors are categorized as transient."""
