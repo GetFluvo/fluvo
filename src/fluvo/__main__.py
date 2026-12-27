@@ -805,7 +805,10 @@ def _step_fail_file(command: str, with_: dict[str, Any]) -> str | None:
     # `filename` is the --file flag's param name (reading "file" missed it, #402).
     if command == "import" and with_.get("model") and with_.get("filename"):
         return expected_fail_file(
-            with_.get("connection_file", ""), with_["model"], with_["filename"]
+            with_.get("connection_file", ""),
+            with_["model"],
+            with_["filename"],
+            fail=bool(with_.get("fail")),
         )
     if command == "post" and with_.get("file"):
         from .lib.actions.move_poster import post_fail_file_for

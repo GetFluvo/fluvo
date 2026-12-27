@@ -24,6 +24,7 @@ import pytest
 from click.testing import CliRunner
 
 from fluvo import __main__
+from fluvo.importer import _get_fail_filename
 
 from . import assertions as A
 
@@ -166,7 +167,9 @@ def test_catalogue_compare_review_and_import(
             )
             assert result.exit_code == 0, result.output
             # A partial import still exits 0 by policy, so check the fail file.
-            fail = Path(path).parent / "test" / f"{model.replace('.', '_')}_fail.csv"
+            # Its name follows the importer's own rule (input + model), not a
+            # bare ``<model>_fail.csv`` that no longer exists.
+            fail = Path(path).parent / "test" / _get_fail_filename(path, model)
             failed = fail.read_text().splitlines()[1:] if fail.exists() else []
             assert not failed, failed
 

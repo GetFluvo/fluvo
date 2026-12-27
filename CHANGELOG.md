@@ -56,13 +56,16 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Changed
 
-- **The import fail file is named after the input file, not the model**
-  (`<input stem>_fail.csv`). Two import steps on the same model from different
-  files in one directory used to write to the same `<model>_fail.csv`, so the
-  second step's failures overwrote the first step's. A file that follows the
-  usual convention (`res_partner.csv`) keeps the name `res_partner_fail.csv`, so
-  projects and `--fail` retries that use convention names are unaffected; only
-  input files named differently from the model get a different fail-file name.
+- **The import fail file is named after both the input file and the model.** It
+  used to be named after the model alone (`<model>_fail.csv`), so two files
+  feeding one model overwrote each other's failures. A file that follows the
+  usual convention (`res_partner.csv` for `res.partner`) keeps the familiar
+  `res_partner_fail.csv`, so existing projects and `--fail` retries are
+  unaffected; a file named differently from its model gets the model appended
+  (`people.csv` into `res.users` → `people_res_users_fail.csv`), so neither two
+  files into one model nor one file into two models can collide. When `--fail`
+  does not find that file but a pre-upgrade `<model>_fail.csv` is present, it
+  retries that one and prints a warning rather than reporting nothing to do.
 
 ## [0.2.1] — 2026-12-26
 

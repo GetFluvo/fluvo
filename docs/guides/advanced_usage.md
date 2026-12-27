@@ -422,6 +422,19 @@ The environment name is extracted from your connection file:
 
 The `_connection` suffix is automatically stripped to determine the environment name.
 
+#### Fail-file names
+
+The fail file is named after both the **input file** and the **model**, so two
+steps never overwrite each other's failures — neither two files feeding one
+model nor one file feeding two models. A file that follows the usual convention
+(`res_partner.csv` for `res.partner`) keeps the familiar `res_partner_fail.csv`;
+a file named differently from its model gets the model appended, e.g.
+`people.csv` imported into `res.users` writes `people_res_users_fail.csv`.
+
+When `--fail` cannot find that file but a `*_fail.csv` from an older Fluvo (which
+named fail files after the model alone) is present, it retries that file and
+prints a warning, so a pre-upgrade fail file is never silently skipped.
+
 ### Example: Importing to Multiple Environments
 
 **Directory Structure:**

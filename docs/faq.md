@@ -138,7 +138,7 @@ When you run a normal import, the tool first tries to import each batch of recor
 
 - **If `load` fails for a batch**: Instead of writing the entire batch to a fail file, the importer automatically **falls back** to a slower, more robust `create` method for each record *within that failed batch*.
 - **This "rescues" the good records**: Any records that succeed during the `create` retry are imported successfully.
-- **`_fail.csv` is created**: Only the single, specific record that failed the `create` call is written to the `<model_name>_fail.csv` file.  (e.g., `res_partner_fail.csv`)**:
+- **`_fail.csv` is created**: Only the single, specific record that failed the `create` call is written to a fail file named after the input file and the model (e.g., `res_partner.csv` into `res.partner` → `res_partner_fail.csv`; `people.csv` into `res.users` → `people_res_users_fail.csv`)**:
 
   * **When it's created**: During the **first pass** (a normal import).
 
@@ -150,7 +150,7 @@ When you run a normal import, the tool first tries to import each batch of recor
 
 When you run the import again with the `--fail` flag, it enters a dedicated recovery mode:
 
--   It reads the highly-focused `<model_name>_fail.csv` file.
+-   It reads the highly-focused `..._fail.csv` file for that input and model (and falls back, with a warning, to a pre-upgrade `<model>_fail.csv` if that is the only one present).
 -   It uses a safe, single-threaded, "create-only" mode to retry each record.
 -   Any records that *still* fail are written to a final, timestamped `..._failed.csv` file for your manual review.
 
@@ -167,7 +167,7 @@ When you run the import again with the `--fail` flag, it enters a dedicated reco
 
 1. Run your `load.sh` script or the `fluvo import` command.
 
-2. If a `<model_name>_fail.csv` file is created, run the command again with the `--fail` flag.
+2. If a `..._fail.csv` file is created, run the command again with the `--fail` flag.
 
 3. If a timestamped `..._failed.csv` file is created, open it to identify the data issues using the `_ERROR_REASON` column.
 
