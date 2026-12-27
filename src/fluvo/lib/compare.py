@@ -662,8 +662,17 @@ def _equality_exprs(
             this_equal = this_equal | numeric_equal
             this_coerced = ~exact & numeric_equal
         if options.leaf_name_match and spec.kind == "relation":
+            # ``relation`` is also in _COERCIBLE_KINDS, so the numeric branch
+            # above may have run for this field too. A cell can never be counted
+            # in both ``coerced`` and ``leaf``: a numeric match needs the whole
+            # value to parse as a float (so no ``/``), and a slash-free value's
+            # leaf is the whole string, making ``~exact & leaf_equal`` false.
+            #
             # Only single relations: a many2many arrives as a comma-separated list
-            # of labels, where a leaf split would be meaningless.
+            # of labels, where a leaf split would be meaningless. A many2one whose
+            # label legitimately contains a comma is conservatively treated as a
+            # list and left to the exact comparison — a missed leaf match, never a
+            # false equal.
             single = ~pl.col(f"s_n{i}").str.contains(",", literal=True) & ~pl.col(
                 f"t_n{i}"
             ).str.contains(",", literal=True)
