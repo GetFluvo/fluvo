@@ -181,6 +181,13 @@ class CompareOptions:
             comparison, absorbing float representation noise.
         datetime_granularity: ``second`` (default) or ``date`` to ignore the time
             part of a datetime field.
+        leaf_name_match: When True (default), a relation field whose two sides
+            differ only in the parent path of a hierarchical display name — the
+            leaf after the last ``/`` is the same, e.g. ``Sales`` against
+            ``Management / Sales`` — is treated as equal and counted separately in
+            :attr:`CompareStats.leaf_equal_cells`, not as a difference. A genuine
+            difference in the leaf (``Sales`` against ``Purchase``) is still a
+            difference. Turn it off for a strict, full-label comparison.
     """
 
     locale: Locale = DUTCH
@@ -190,6 +197,7 @@ class CompareOptions:
     case_insensitive: bool = False
     float_decimals: int = 6
     datetime_granularity: str = "second"
+    leaf_name_match: bool = True
 
 
 @dataclass
@@ -203,6 +211,7 @@ class CompareStats:
     differing_records: int = 0
     differing_cells: int = 0
     coerced_equal_cells: int = 0
+    leaf_equal_cells: int = 0
     only_in_source: int = 0
     only_in_target: int = 0
     duplicate_source_keys: int = 0
@@ -605,35 +614,70 @@ def _split_keys(
     )
 
 
+def _leaf(col: str) -> pl.Expr:
+    """The last ``/``-separated segment of a hierarchical display name, trimmed.
+
+    ``"Management / Sales"`` -> ``"sales"`` (already lower-cased upstream when the
+    comparison is case-insensitive). A name with no ``/`` is its own leaf.
+
+    Args:
+        col: The normalised column to read.
+
+    Returns:
+        pl.Expr: The trimmed leaf segment.
+    """
+    return pl.col(col).str.split("/").list.last().str.strip_chars()
+
+
 def _equality_exprs(
     specs: list[FieldSpec], options: CompareOptions
-) -> tuple[list[pl.Expr], list[pl.Expr]]:
-    """Build the per-field "equal" and "equal only after numeric coercion" tests.
+) -> tuple[list[pl.Expr], list[pl.Expr], list[pl.Expr]]:
+    """Build the per-field "equal", "coerced-equal" and "leaf-equal" tests.
 
     Args:
         specs: Fields being compared.
         options: Comparison settings.
 
     Returns:
-        tuple[list[pl.Expr], list[pl.Expr]]: ``(equal_exprs, coerced_exprs)``,
-        one entry per field.
+        tuple[list[pl.Expr], list[pl.Expr], list[pl.Expr]]: ``(equal_exprs,
+        coerced_exprs, leaf_exprs)``, one entry per field. ``equal`` already folds
+        in both coercion and leaf-name equality, so a leaf-name match is not a
+        difference; ``coerced`` and ``leaf`` flag *why* a non-exact cell is equal,
+        for the separate statistics.
     """
     equal: list[pl.Expr] = []
     coerced: list[pl.Expr] = []
+    leaf: list[pl.Expr] = []
     for i, spec in enumerate(specs):
         exact = pl.col(f"s_n{i}") == pl.col(f"t_n{i}")
+        this_equal = exact
+        this_coerced: pl.Expr = pl.lit(value=False)
+        this_leaf: pl.Expr = pl.lit(value=False)
         if options.numeric_coercion and spec.kind in _COERCIBLE_KINDS:
             numeric_equal = (
                 pl.col(f"s_m{i}").is_not_null()
                 & pl.col(f"t_m{i}").is_not_null()
                 & (pl.col(f"s_m{i}") == pl.col(f"t_m{i}"))
             )
-            equal.append(exact | numeric_equal)
-            coerced.append(~exact & numeric_equal)
-        else:
-            equal.append(exact)
-            coerced.append(pl.lit(value=False))
-    return equal, coerced
+            this_equal = this_equal | numeric_equal
+            this_coerced = ~exact & numeric_equal
+        if options.leaf_name_match and spec.kind == "relation":
+            # Only single relations: a many2many arrives as a comma-separated list
+            # of labels, where a leaf split would be meaningless.
+            single = ~pl.col(f"s_n{i}").str.contains(",", literal=True) & ~pl.col(
+                f"t_n{i}"
+            ).str.contains(",", literal=True)
+            leaf_equal = (
+                single
+                & (_leaf(f"s_n{i}") == _leaf(f"t_n{i}"))
+                & (_leaf(f"s_n{i}") != "")
+            )
+            this_leaf = ~exact & leaf_equal
+            this_equal = this_equal | leaf_equal
+        equal.append(this_equal)
+        coerced.append(this_coerced)
+        leaf.append(this_leaf)
+    return equal, coerced, leaf
 
 
 def _build_differences(
@@ -753,7 +797,7 @@ def compare_frames(
         pl.col("s_row").is_not_null() & pl.col("t_row").is_not_null()
     )
 
-    equal, coerced = _equality_exprs(specs, options)
+    equal, coerced, leaf = _equality_exprs(specs, options)
     stats = CompareStats(
         source_rows=source.height,
         target_rows=target.height,
@@ -770,10 +814,12 @@ def compare_frames(
             pl.any_horizontal([~e for e in equal]).alias("__differs"),
             pl.sum_horizontal([(~e).cast(pl.Int64) for e in equal]).alias("__cells"),
             pl.sum_horizontal([c.cast(pl.Int64) for c in coerced]).alias("__coerced"),
+            pl.sum_horizontal([lf.cast(pl.Int64) for lf in leaf]).alias("__leaf"),
         )
         stats.differing_records = int(flags["__differs"].sum())
         stats.differing_cells = int(flags["__cells"].sum())
         stats.coerced_equal_cells = int(flags["__coerced"].sum())
+        stats.leaf_equal_cells = int(flags["__leaf"].sum())
     stats.identical_records = stats.matched_records - stats.differing_records
 
     differences = _build_differences(matched, specs, key_names, equal)
@@ -1094,6 +1140,7 @@ def _stat_rows(
         ("Differing records", str(s.differing_records)),
         ("Differing cells", str(s.differing_cells)),
         ("Equal after numeric coercion", str(s.coerced_equal_cells)),
+        ("Equal on leaf name", str(s.leaf_equal_cells)),
         (f"Only in {source_label}", str(s.only_in_source)),
         (f"Only in {target_label}", str(s.only_in_target)),
         (f"Duplicate keys in {source_label}", str(s.duplicate_source_keys)),

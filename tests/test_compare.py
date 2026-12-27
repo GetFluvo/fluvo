@@ -184,6 +184,48 @@ def test_many2one_tuple_compares_on_its_label() -> None:
     )
 
 
+def test_relation_leaf_name_matches_across_a_different_parent() -> None:
+    """'Sales' and 'Management / Sales' are the same leaf, so not a difference."""
+    spec = FieldSpec("categ_id", "relation")
+    result = _one("Sales", "Management / Sales", spec)
+    assert result.stats.differing_cells == 0
+    assert result.stats.leaf_equal_cells == 1
+
+
+def test_relation_with_a_different_leaf_still_differs() -> None:
+    """A real difference in the leaf is still reported."""
+    spec = FieldSpec("categ_id", "relation")
+    result = _one("Management / Sales", "Management / Purchase", spec)
+    assert result.stats.differing_cells == 1
+    assert result.stats.leaf_equal_cells == 0
+
+
+def test_leaf_name_match_can_be_turned_off_for_a_strict_comparison() -> None:
+    """With the option off, the full label must match."""
+    spec = FieldSpec("categ_id", "relation")
+    assert _differs("Sales", "Management / Sales", spec, leaf_name_match=False)
+
+
+def test_identical_relation_label_is_not_counted_as_a_leaf_match() -> None:
+    """An exact match stays exact; the leaf statistic counts only rescued cells."""
+    spec = FieldSpec("categ_id", "relation")
+    result = _one("Management / Sales", "Management / Sales", spec)
+    assert result.stats.differing_cells == 0
+    assert result.stats.leaf_equal_cells == 0
+
+
+def test_leaf_name_match_does_not_apply_to_many2many_lists() -> None:
+    """A comma-separated many2many is not leaf-split; it still differs."""
+    spec = FieldSpec("tag_ids", "relation")
+    assert _differs("A / Sales,B / Buyer", "Sales,Buyer", spec)
+
+
+def test_leaf_name_match_does_not_rescue_a_plain_text_field() -> None:
+    """Leaf splitting is only for relations, never arbitrary text with a slash."""
+    spec = FieldSpec("ref", "text")
+    assert _differs("a/b", "c/b", spec)
+
+
 def test_selection_label_matches_the_stored_key() -> None:
     """The workbook's label and the database's key are the same value."""
     spec = FieldSpec("state", "selection", {"sale": "sale", "confirmed": "sale"})

@@ -107,6 +107,18 @@ behaviour off:
 --no-numeric-coercion
 ```
 
+`Equal on leaf name` counts relation cells that matched only after ignoring the
+parent path of a hierarchical display name — `Sales` against
+`Management / Sales`. A category or account that sits under a differently-named
+parent on the two sides is the same record, so this is reported separately
+rather than as a difference. A genuine difference in the leaf itself
+(`Sales` against `Purchase`) is still a difference. For a strict, full-label
+comparison, turn it off:
+
+```bash
+--no-leaf-name-match
+```
+
 ## Mapping differently-named columns
 
 When the sheet's headers are not Odoo field names:
