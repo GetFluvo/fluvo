@@ -604,6 +604,47 @@ def test_run_import_sort_strategy(
 
 
 @patch("fluvo.importer.import_threaded.import_data")
+@patch("fluvo.importer._run_preflight_checks", return_value=True)
+def test_run_import_summary_reports_throughput(
+    mock_preflight: MagicMock,
+    mock_import_data: MagicMock,
+    tmp_path: Path,
+    capsys: Any,
+) -> None:
+    """The success panel carries the measured per-model rows/s, not just the log."""
+    source_file = tmp_path / "source.csv"
+    source_file.touch()
+    mock_import_data.return_value = (
+        True,
+        {"total_records": 5, "created_records": 5},
+    )
+
+    run_import(
+        config="dummy.conf",
+        filename=str(source_file),
+        model="res.partner",
+        deferred_fields=None,
+        auto_defer=False,
+        unique_id_field=None,
+        no_preflight_checks=False,
+        headless=True,
+        worker=1,
+        batch_size=100,
+        skip=0,
+        fail=False,
+        separator=";",
+        ignore=None,
+        context={},
+        encoding="utf-8",
+        o2m=False,
+        groupby=None,
+    )
+    out = " ".join(capsys.readouterr().out.split())
+    assert "Throughput:" in out
+    assert "rows/s" in out
+
+
+@patch("fluvo.importer.import_threaded.import_data")
 def test_run_import_for_migration(mock_import_data: MagicMock) -> None:
     """Test the run_import_for_migration function."""
     mock_import_data.return_value = (True, {})
