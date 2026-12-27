@@ -132,12 +132,19 @@ def test_column_map_is_refused_for_an_odoo_source() -> None:
 
 
 def test_only_the_target_is_exported_with_an_addressing_column() -> None:
-    """The source needs no id: a fix file addresses records in the target."""
+    """The source carries no ``id``: a fix file addresses records in the target.
+
+    It is read with a ``.id`` lever so the read never falls to ``export_data``,
+    which would write ``__export__`` ids back into the source; that lever is
+    dropped before the comparison and is not the target's addressing ``id``.
+    """
     frame = pl.DataFrame({"ref": ["A"], "name": ["Acme"], "id": ["__e.a"]})
     with _odoo(frame, frame) as export:
-        _run(fields="name")
+        result = _run(fields="name")
     by_config = {call.args[0]: call.args[2] for call in export.call_args_list}
-    assert by_config[_SOURCE] == ["ref", "name"]
+    assert by_config[_SOURCE] == ["ref", "name", ".id"]
+    assert "id" not in by_config[_SOURCE]
+    assert ".id" not in result.only_in_source.columns
     assert by_config[_TARGET][:2] == ["id", ".id"]
 
 
@@ -168,12 +175,32 @@ def test_the_source_domain_can_be_set_independently() -> None:
 
 
 def test_read_source_odoo_deduplicates_and_casts_to_text() -> None:
-    """A field named twice is exported once, and everything comes back String."""
+    """A field named twice is exported once, and everything comes back String.
+
+    A ``.id`` lever is appended so the read never falls to ``export_data``.
+    """
     frame = pl.DataFrame({"ref": ["A"], "credit_limit": [1.0]})
     with patch("fluvo.dataframe.export_dataframe", return_value=frame) as export:
         out = read_source_odoo(_SOURCE, "res.partner", ["ref", "credit_limit", "ref"])
-    assert export.call_args.args[2] == ["ref", "credit_limit"]
+    assert export.call_args.args[2] == ["ref", "credit_limit", ".id"]
     assert out.dtypes == [pl.String, pl.String]
+
+
+def test_read_source_odoo_omits_the_lever_for_a_named_subfield() -> None:
+    """A non-xmlid sub-field can't ride the read path, so no ``.id`` is added."""
+    frame = pl.DataFrame({"ref": ["A"], "parent_id/name": ["X"]})
+    with patch("fluvo.dataframe.export_dataframe", return_value=frame) as export:
+        read_source_odoo(_SOURCE, "res.partner", ["ref", "parent_id/name"])
+    assert export.call_args.args[2] == ["ref", "parent_id/name"]
+
+
+def test_read_source_odoo_keeps_a_user_supplied_dot_id_key() -> None:
+    """When ``.id`` is the key it is a real column, not a lever, and is kept."""
+    frame = pl.DataFrame({".id": ["7"], "name": ["Acme"]})
+    with patch("fluvo.dataframe.export_dataframe", return_value=frame) as export:
+        out = read_source_odoo(_SOURCE, "res.partner", [".id", "name"])
+    assert export.call_args.args[2] == [".id", "name"]
+    assert ".id" in out.columns
 
 
 def test_a_failing_source_export_says_which_side_failed() -> None:

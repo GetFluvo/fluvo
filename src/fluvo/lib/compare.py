@@ -1047,14 +1047,29 @@ def read_source_odoo(
     Returns:
         pl.DataFrame: All columns as ``String``.
     """
-    return _export_frame(
+    fields = list(dict.fromkeys(fields))
+    # A compare only reads the source, so it must never fall to Odoo's
+    # ``export_data``: with an ``id`` (e.g. ``--key id``) or a ``field/id`` in the
+    # header, ``export_data`` *creates and stores* ``__export__`` ids in the
+    # source's ir.model.data, which is usually production. Requesting ``.id``
+    # forces the read path, which enriches any external id read-only; ``.id`` is
+    # a mode lever only and is dropped again. A user-named non-xmlid sub-field
+    # (``field/name``) cannot ride the read path, so there ``.id`` is left off;
+    # ``export_data`` then still only reads, unless an ``id``/``field/id`` is also
+    # present, which is the target side's documented limit as well.
+    mixes_subfields = any("/" in f and not f.endswith("/id") for f in fields)
+    added_id = not mixes_subfields and ".id" not in fields
+    frame = _export_frame(
         config,
         model,
-        list(dict.fromkeys(fields)),
+        [*fields, ".id"] if added_id else fields,
         domain=domain,
         context=context,
         side="source Odoo",
     )
+    if added_id and ".id" in frame.columns:
+        frame = frame.drop(".id")
+    return frame
 
 
 def apply_company_map(

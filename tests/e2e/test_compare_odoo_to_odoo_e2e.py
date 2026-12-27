@@ -123,6 +123,49 @@ def test_two_live_instances_report_only_the_real_drift(
     assert result.stats.identical_records == len(_SHARED) - 1
 
 
+def test_a_compare_mints_no_export_ids_in_the_source(
+    conn_config_source: dict[str, Any],
+    conn_config: dict[str, Any],
+    rpc_source: Any,
+    rpc: Any,
+) -> None:
+    """A compare only reads the source, so it must never write ids into it.
+
+    Odoo's ``export_data`` mints and stores an ``__export__`` id in ir.model.data
+    for every exported record that has none — a silent write to what is usually
+    production. With ``--key id`` the source records are matched on that external
+    id, which is exactly where ``export_data`` would be reached. The source read
+    is forced onto the read path instead, so the ir.model.data row count is left
+    untouched.
+    """
+    orphans = ["o2o_orphan_1", "o2o_orphan_2", "o2o_orphan_3"]
+    source_partner = rpc_source.get_model(MODEL)
+    for ref in orphans:
+        # A direct create, unlike a load, leaves the record without an xml-id.
+        source_partner.create({"name": f"{PREFIX} {ref}", "ref": ref})
+
+    def _export_ids() -> int:
+        return A.count(
+            rpc_source,
+            "ir.model.data",
+            [["module", "=", "__export__"], ["model", "=", MODEL]],
+        )
+
+    before = _export_ids()
+    run_compare(
+        config=conn_config,
+        model=MODEL,
+        file=None,
+        key="id",
+        against_connection=conn_config_source,
+        fields="name",
+        domain=[["ref", "in", orphans]],
+        options=CompareOptions(locale=DUTCH, date_order="dmy"),
+        fmt="table",
+    )
+    assert _export_ids() == before, "the source was written to, not just read"
+
+
 def test_a_fix_file_from_the_source_instance_closes_the_difference(
     conn_config_source: dict[str, Any],
     conn_config: dict[str, Any],
