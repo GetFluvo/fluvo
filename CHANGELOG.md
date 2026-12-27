@@ -5,6 +5,30 @@ All notable changes to `fluvo` are recorded here. This project follows
 in `0.0.x` beta. The published notes for each tagged release also appear on the
 [GitHub releases page](https://github.com/getfluvo/fluvo/releases).
 
+## [Unreleased]
+
+### Added
+
+- **`compare` decides relation fields on the external id between two Odoo
+  instances.** With `--against-connection`, a relation field is read with its
+  external id alongside its label and compared on the id wherever both sides
+  have one, so the same record under a different parent or after a rename is
+  equal (counted as `Equal on external id`). Where both sides carry an id and the
+  ids differ, the cell is a difference even if the labels match; where either
+  side has no id, a many2one falls back to the label (and leaf) comparison. A
+  many2many is matched on the *set* of its members' external ids, so a different
+  ordering or different raw database ids across the two instances are not a
+  difference, and different tags that merely share database ids are not a false
+  equal. Because its raw database ids do not cross instances, a many2many is
+  decided on identity only when every member on both sides carries an external
+  id; where one does not, the cell is a difference rather than a guess from
+  database ids (two empty sets stay equal). A synthetic `__export__` id — which
+  names a record by its database id, not a stable identity — counts as no id, so
+  it never turns two matching labels into a difference; a record carrying several
+  xml-ids resolves to one deterministically (a real id over `__export__`, then
+  the smallest), so two instances that share an id settle on the same one.
+  `--no-relation-id-match` keeps the label-only comparison.
+
 ## [0.2.2] — 2026-12-27
 
 A correctness release for `compare` — it no longer writes to the Odoo instances
@@ -66,20 +90,6 @@ the summary panel.
   is retried as a transient error. The tally is taken on the first import pass's
   load batches; pressure during the second (relational) pass or an `--o2m` load
   is not counted toward the guard. ([#472])
-- **`compare` decides relation fields on the external id between two Odoo
-  instances.** With `--against-connection`, a relation field is read with its
-  external id alongside its label and compared on the id wherever both sides
-  have one, so the same record under a different parent or after a rename is
-  equal (counted as `Equal on external id`). Where both sides carry an id and the
-  ids differ, the cell is a difference even if the labels match; where either
-  side has no id, it falls back to the label (and leaf) comparison. A many2many
-  is matched on the *set* of its members' external ids, so a different ordering
-  or different raw database ids across the two instances are not a difference,
-  and different tags that merely share database ids are not a false equal. A
-  synthetic `__export__` id — which names a record by its database id, not a
-  stable identity — counts as no id, so it never turns two matching labels into a
-  difference, and a real id is preferred over it when a record carries both.
-  `--no-relation-id-match` keeps the label-only comparison.
 
 ### Fixed
 

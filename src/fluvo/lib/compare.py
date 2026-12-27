@@ -157,12 +157,17 @@ class FieldSpec:
             (``country_id/id``). When both sides carry one, equality is decided
             on the id rather than the display label; see
             :attr:`CompareOptions.relation_id_match`.
+        is_list: True for a many2many or one2many, whose value is a list of
+            members. On the read path it is a list of raw database ids (not
+            comparable across instances), so such a field is decided on external
+            ids only when *every* member on both sides carries one.
     """
 
     name: str
     kind: str = "text"
     selection: dict[str, str] | None = None
     id_field: str | None = None
+    is_list: bool = False
 
 
 @dataclass(frozen=True)
@@ -202,11 +207,14 @@ class CompareOptions:
             labels match. A many2many is matched on the *set* of its members'
             external ids, so order and raw database ids do not matter; a synthetic
             ``__export__`` id (which names a record by database id, not stable
-            identity) counts as no id. Cells rescued by an id match are counted in
-            :attr:`CompareStats.id_equal_cells`. Where a side then has no real
-            external id, the comparison falls back to the display label (and
-            :attr:`leaf_name_match`), and only there do identical labels stay
-            equal.
+            identity) counts as no id. Because its raw database ids do not cross
+            instances, a many2many is decided on identity only when every member
+            on both sides carries a real external id; otherwise the cell is a
+            difference (two empty sets stay equal). Cells rescued by an id match
+            are counted in :attr:`CompareStats.id_equal_cells`. For a many2one,
+            where a side has no real external id the comparison falls back to the
+            display label (and :attr:`leaf_name_match`), and only there do
+            identical labels stay equal.
     """
 
     locale: Locale = DUTCH
@@ -697,6 +705,25 @@ def _id_multiset(col: str) -> pl.Expr:
     )
 
 
+def _member_count(col: str) -> pl.Expr:
+    """Count the members of a comma-joined list cell (a many2many's raw db ids).
+
+    Compared with the real-external-id count from :func:`_id_multiset`, this says
+    whether *every* member carries an external id: only then can a many2many be
+    decided on identity rather than on database ids that do not cross instances.
+
+    Args:
+        col: The normalised list column to read.
+
+    Returns:
+        pl.Expr: The number of non-empty members.
+    """
+    element = pl.element().str.strip_chars()
+    return (
+        pl.col(col).str.split(",").list.eval(element.filter(element != "")).list.len()
+    )
+
+
 def _canonical_path(col: str) -> pl.Expr:
     """A hierarchical name with every segment trimmed and joined by a sentinel.
 
@@ -784,24 +811,44 @@ def _equality_exprs(
                 leaf_equal = pl.lit(value=False)
 
             if options.relation_id_match and spec.id_field is not None:
-                # Two Odoo instances: the external id is authoritative wherever
-                # both sides carry one. Equal ids rescue the same record under a
-                # different parent path or after a rename (``this_id``); differing
-                # ids make the cell a difference even when the labels match, so a
-                # shared display name can no longer equate two different records.
-                # Ids are compared as a set (see :func:`_id_multiset`), so a
-                # many2many matches on its members regardless of order or raw
-                # database ids, and a synthetic ``__export__`` id counts as no id.
-                # Where a side then has no real id, fall back to the label/leaf —
-                # which is also where a many2one label with a comma lands.
+                # Two Odoo instances: the external id is authoritative. Ids are
+                # compared as a set (see :func:`_id_multiset`), so order and raw
+                # database ids do not matter and a synthetic ``__export__`` id
+                # counts as no id.
                 s_ids = _id_multiset(f"s_x{i}")
                 t_ids = _id_multiset(f"t_x{i}")
-                both_id = (s_ids.list.len() > 0) & (t_ids.list.len() > 0)
                 id_equal = s_ids.list.join(_PATH_SEP) == t_ids.list.join(_PATH_SEP)
-                label_equal = this_equal | leaf_equal
-                this_equal = pl.when(both_id).then(id_equal).otherwise(label_equal)
-                this_id = both_id & ~exact & id_equal
-                this_leaf = ~both_id & ~exact & leaf_equal
+                if spec.is_list:
+                    # A many2many comes back as raw database ids, which never line
+                    # up across instances, so it can be decided only when *every*
+                    # member on both sides carries a real external id — a single
+                    # member without one makes the whole set untrustworthy. Two
+                    # empty sets are equal; otherwise, lacking full ids, the cell
+                    # is a difference rather than a guess from the database ids.
+                    s_total = _member_count(f"s_n{i}")
+                    t_total = _member_count(f"t_n{i}")
+                    both_empty = (s_total == 0) & (t_total == 0)
+                    fully = (
+                        (s_ids.list.len() == s_total)
+                        & (t_ids.list.len() == t_total)
+                        & (s_total > 0)
+                        & (t_total > 0)
+                    )
+                    this_equal = both_empty | (fully & id_equal)
+                    this_id = fully & id_equal
+                    this_leaf = pl.lit(value=False)
+                else:
+                    # A many2one carries a display label, so where a side has no
+                    # real id the comparison still falls back to that label (and
+                    # leaf) — which is also where a label with a comma lands. Equal
+                    # ids rescue the same record under a renamed or re-parented
+                    # label; differing ids make it a difference even when the
+                    # labels match.
+                    both_id = (s_ids.list.len() > 0) & (t_ids.list.len() > 0)
+                    label_equal = this_equal | leaf_equal
+                    this_equal = pl.when(both_id).then(id_equal).otherwise(label_equal)
+                    this_id = both_id & ~exact & id_equal
+                    this_leaf = ~both_id & ~exact & leaf_equal
             else:
                 this_equal = this_equal | leaf_equal
                 this_leaf = ~exact & leaf_equal
@@ -1019,7 +1066,9 @@ def build_field_specs(
     for name in names:
         base = name.split("/")[0]
         meta = odoo_fields.get(base, {})
-        kind = _KIND_BY_ODOO_TYPE.get(str(meta.get("type", "")), "text")
+        odoo_type = str(meta.get("type", ""))
+        kind = _KIND_BY_ODOO_TYPE.get(odoo_type, "text")
+        is_list = odoo_type in ("many2many", "one2many")
         # "country_id/id" exports an external id, not a label: compare as text.
         if "/" in name:
             kind = "text"
@@ -1032,7 +1081,11 @@ def build_field_specs(
                 key, label = str(entry[0]), str(entry[1])
                 selection[key.lower()] = key
                 selection[label.lower()] = key
-        specs.append(FieldSpec(name=name, kind=kind, selection=selection or None))
+        specs.append(
+            FieldSpec(
+                name=name, kind=kind, selection=selection or None, is_list=is_list
+            )
+        )
     return specs
 
 

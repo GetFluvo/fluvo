@@ -383,15 +383,17 @@ def test_relation_prefers_a_real_id_over_a_synthetic_one() -> None:
     assert result.stats.id_equal_cells == 1
 
 
+_M2M = FieldSpec("tag_ids", "relation", is_list=True)
+
+
 def test_many2many_matches_on_the_set_of_external_ids() -> None:
     """Same tags in a different order / with different db ids are equal."""
-    spec = FieldSpec("tag_ids", "relation")
     result = _one_with_ids(
         "3,4",
         "8,9",  # the read path shows raw db ids, which differ across instances
         "mig.t_vip,mig.t_b2b",
         "mig.t_b2b,mig.t_vip",
-        spec,
+        _M2M,
     )
     assert result.stats.differing_cells == 0
     assert result.stats.id_equal_cells == 1
@@ -399,16 +401,78 @@ def test_many2many_matches_on_the_set_of_external_ids() -> None:
 
 def test_many2many_with_different_tags_sharing_db_ids_is_a_difference() -> None:
     """Different tags that happen to share raw db ids are not a false equal."""
-    spec = FieldSpec("tag_ids", "relation")
     result = _one_with_ids(
         "3,4",
         "3,4",  # same db ids on both sides …
         "mig.t_vip,mig.t_b2b",
         "mig.t_other,mig.t_other2",  # … but different records
-        spec,
+        _M2M,
     )
     assert result.stats.differing_cells == 1
     assert result.stats.id_equal_cells == 0
+
+
+def test_many2many_with_a_member_lacking_an_id_is_not_a_false_equal() -> None:
+    """A member without an external id makes the set untrustworthy, so not equal.
+
+    Dropping the unidentified member would make ``{VIP, Gold}`` look like the
+    target's ``{VIP}`` — a false equal that hides a real difference. The read path
+    gives only raw database ids for the member Gold has no id for, and those do
+    not cross instances, so the cell is a difference, decided on nothing it cannot
+    trust.
+    """
+    result = _one_with_ids(
+        "3,4",  # two members: VIP and Gold
+        "8",  # one member: VIP
+        "mig.t_vip",  # only VIP carries an id; Gold has none
+        "mig.t_vip",
+        _M2M,
+    )
+    assert result.stats.differing_cells == 1
+    assert result.stats.id_equal_cells == 0
+
+
+def test_many2many_with_equal_sets_where_a_member_lacks_an_id_is_not_equated() -> None:
+    """Even same-looking tags are not equated when any member lacks an id.
+
+    Source ``{VIP, Gold}`` with Gold unidentified vs target ``{VIP, Silver}`` with
+    Silver unidentified would both collapse to ``{VIP}`` and read as equal. They
+    must not: the unidentified members are unknown, so the cell is a difference.
+    """
+    result = _one_with_ids(
+        "3,4",
+        "8,9",
+        "mig.t_vip",  # Gold has no id
+        "mig.t_vip",  # Silver has no id
+        _M2M,
+    )
+    assert result.stats.differing_cells == 1
+    assert result.stats.id_equal_cells == 0
+
+
+def test_two_empty_many2many_cells_are_equal() -> None:
+    """No members on either side is equal, not an unverifiable difference."""
+    result = _one_with_ids("", "", "", "", _M2M)
+    assert result.stats.differing_cells == 0
+    assert result.stats.id_equal_cells == 0
+
+
+def test_many2one_with_two_external_ids_matches_on_the_shared_one() -> None:
+    """A record exported with the same two xml-ids on each side is equal.
+
+    The export resolves a multi-id record deterministically, so both sides offer
+    the same id and the set comparison equates them despite the raw order.
+    """
+    spec = FieldSpec("country_id", "relation")  # a many2one: is_list is False
+    result = _one_with_ids(
+        "Netherlands",
+        "Nederland",  # a different label, so only the shared id can equate them
+        "base.nl",  # the deterministic pick from {base.nl, mig.c_nl}
+        "base.nl",
+        spec,
+    )
+    assert result.stats.differing_cells == 0
+    assert result.stats.id_equal_cells == 1
 
 
 def test_relation_id_field_absent_on_a_frame_falls_back_to_label() -> None:

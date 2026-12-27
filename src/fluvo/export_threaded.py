@@ -43,6 +43,36 @@ while decrement:  # pragma: no cover
         decrement = True
 
 
+_EXPORT_ID_PREFIX = "__export__."
+"""Prefix of the synthetic ids Odoo's ``export_data`` mints; not stable identity."""
+
+
+def _preferred_xml_id(existing: str | None, candidate: str) -> str:
+    """Choose one xml-id for a record that has several, deterministically.
+
+    ``ir.model.data`` may hold more than one xml-id per record and does not return
+    them in a guaranteed order. A real id is preferred over the synthetic
+    ``__export__`` id a past export left behind; among ids of the same kind the
+    lexicographically smallest wins. The choice is a pure function of the ids, so
+    two instances that share an id settle on the same one and a read-path compare
+    matches them instead of reporting a false difference.
+
+    Args:
+        existing: The id chosen so far, or ``None`` if this is the first seen.
+        candidate: Another xml-id for the same record.
+
+    Returns:
+        str: The preferred of the two.
+    """
+    if existing is None:
+        return candidate
+    existing_synthetic = existing.startswith(_EXPORT_ID_PREFIX)
+    candidate_synthetic = candidate.startswith(_EXPORT_ID_PREFIX)
+    if existing_synthetic != candidate_synthetic:
+        return existing if candidate_synthetic else candidate
+    return min(existing, candidate)
+
+
 class RPCThreadExport(RpcThread):
     """Export Thread handler with automatic batch resizing on MemoryError.
 
@@ -127,20 +157,18 @@ class RPCThreadExport(RpcThread):
                 [("model", "=", relation_model), ("res_id", "in", list(related_ids))],
                 ["res_id", "module", "name"],
             )
-            # Build the mapping. search_read order is not guaranteed, so when a
-            # record carries more than one xml-id, prefer a real one over the
-            # synthetic ``__export__`` id a past export may have left behind;
-            # otherwise keep the first seen.
+            # Build the mapping. search_read order is not guaranteed, so a record
+            # with more than one xml-id is resolved deterministically (see
+            # :func:`_preferred_xml_id`): a real id over a synthetic ``__export__``
+            # one, and among equals the smallest — so two instances that share an
+            # id settle on the same one and a compare matches.
             db_id_to_xml_id: dict[int, str] = {}
             for item in xml_id_data:
                 res_id = item["res_id"]
                 candidate = f"{item['module']}.{item['name']}"
-                existing = db_id_to_xml_id.get(res_id)
-                if existing is None or (
-                    existing.startswith("__export__.")
-                    and not candidate.startswith("__export__.")
-                ):
-                    db_id_to_xml_id[res_id] = candidate
+                db_id_to_xml_id[res_id] = _preferred_xml_id(
+                    db_id_to_xml_id.get(res_id), candidate
+                )
 
             # Assign XML IDs to records
             for record in raw_data:
@@ -587,13 +615,21 @@ def _enrich_main_df_with_xml_ids(
         )
         return df.with_columns(pl.lit(None, dtype=pl.String).alias("id"))
 
+    # Resolve a record that has several xml-ids deterministically, the same way
+    # as the relation enrichment (see :func:`_preferred_xml_id`): a real id before
+    # a synthetic ``__export__`` one, and the smallest among equals. Sorting on
+    # that key and keeping the first makes the choice independent of the
+    # (unordered) search_read, so two instances that share an id agree on it.
     df_xml_ids = (
         pl.from_dicts(xml_id_data)
         .with_columns(
             pl.format("{}.{}", pl.col("module"), pl.col("name")).alias("xml_id")
         )
         .select(pl.col("res_id").cast(pl.Int64), "xml_id")
-        .unique(subset=["res_id"], keep="first")
+        .with_columns(pl.col("xml_id").str.starts_with(_EXPORT_ID_PREFIX).alias("_syn"))
+        .sort(["res_id", "_syn", "xml_id"])
+        .unique(subset=["res_id"], keep="first", maintain_order=True)
+        .drop("_syn")
     )
 
     # Join on a temporary column so 'id' can be the source and the target.

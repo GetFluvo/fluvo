@@ -196,10 +196,22 @@ against `Operations / Sales`), or after a rename, is counted equal — reported 
 share a display name are a difference even though the labels match. Where either
 side's record has no external id, the comparison falls back to the display label
 (and the leaf-name match above), and only there do identical labels stay equal.
+
 A many2many is matched on the *set* of its members' external ids, so a different
 ordering or different raw database ids do not read as a difference, and a
-synthetic `__export__` id (left by a past export) counts as no id. For a strict,
-label-only comparison:
+synthetic `__export__` id (left by a past export) counts as no id. Because its
+raw database ids do not cross instances, a many2many is decided on identity only
+when **every** member on both sides carries an external id; where one does not,
+the cell is reported as a difference rather than guessed from database ids (two
+empty sets are still equal).
+
+This can be a *false* difference: two sides may hold the very same tags and still
+be flagged because a member has no external id to prove it (a record created in
+the UI never got one). The safe direction is to never call unlike things equal,
+so the difference is surfaced for you to judge. To resolve it, give the members
+stable identities — assign external ids to the tags on both instances (or import
+them from the source) — and compare `tag_ids/id`, which then matches on identity.
+For a strict, label-only comparison:
 
 ```bash
 --no-relation-id-match

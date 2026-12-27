@@ -223,25 +223,23 @@ def test_source_reads_relation_ids_through_the_read_lever() -> None:
     assert result.stats.id_equal_cells == 1
 
 
-def test_a_named_subfield_disables_source_id_enrichment() -> None:
-    """A non-xmlid sub-field the user named blocks enrichment, so id match is off."""
+def test_a_named_display_subfield_is_refused_not_quietly_read() -> None:
+    """A non-xmlid sub-field can ride only export_data, so a compare refuses it."""
     relation = {"type": "many2one", "relation": "product.category"}
     src = pl.DataFrame({"ref": ["A"], "categ_id": ["Sales"], "parent_id/name": ["X"]})
     tgt = pl.DataFrame(
         {"ref": ["A"], "categ_id": ["Sales"], "parent_id/name": ["X"], "id": ["__e.a"]}
     )
-    with _odoo(
-        src,
-        tgt,
-        source_fields=_fields(categ_id=relation, parent_id={"type": "many2one"}),
-        target_fields=_fields(categ_id=relation, parent_id={"type": "many2one"}),
-    ) as export:
+    with (
+        _odoo(
+            src,
+            tgt,
+            source_fields=_fields(categ_id=relation, parent_id={"type": "many2one"}),
+            target_fields=_fields(categ_id=relation, parent_id={"type": "many2one"}),
+        ),
+        pytest.raises(CompareError, match="read-only and cannot resolve"),
+    ):
         _run(fields="categ_id,parent_id/name")
-    source_fields = {call.args[0]: call.args[2] for call in export.call_args_list}[
-        _SOURCE
-    ]
-    assert ".id" not in source_fields
-    assert "categ_id/id" not in source_fields
 
 
 def test_no_relation_id_match_does_not_read_the_external_id() -> None:
