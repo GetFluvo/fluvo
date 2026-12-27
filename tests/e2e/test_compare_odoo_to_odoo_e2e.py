@@ -204,6 +204,55 @@ def test_comparing_a_relation_id_mints_no_ids_for_the_related_records(
     assert _all_export_ids(rpc) == before_tgt, "a related id was minted in the target"
 
 
+def test_reading_a_relation_leaves_no_export_ids_in_the_source(
+    conn_config_source: dict[str, Any],
+    conn_config: dict[str, Any],
+    rpc_source: Any,
+    rpc: Any,
+) -> None:
+    """A compare must never describe the source database it only reads.
+
+    A relation field's external id is read on both sides. Odoo's ``export_data``
+    would *mint and store* ``__export__`` ids in the (usually production) source.
+    The source is instead read in the same read+enrich mode as the target, so that
+    never happens, even beside a plain field or a selection field.
+    """
+    _seed(conn_config_source, _SHARED)
+    _seed(conn_config, _SHARED, rename=_RENAMED)
+
+    before = _all_export_ids(rpc_source)
+
+    # A relation field read beside a plain field: the export_data trap.
+    plain = run_compare(
+        config=conn_config,
+        model=MODEL,
+        file=None,
+        key="ref",
+        against_connection=conn_config_source,
+        fields="name,country_id",
+        domain=_domain(_SHARED),
+        options=CompareOptions(locale=DUTCH, date_order="dmy"),
+        fmt="table",
+    )
+    assert plain.stats.matched_records == len(_SHARED)
+    assert _all_export_ids(rpc_source) == before, "the source was written to"
+
+    # A relation field read beside a selection field: the read-method trap.
+    mixed = run_compare(
+        config=conn_config,
+        model=MODEL,
+        file=None,
+        key="ref",
+        against_connection=conn_config_source,
+        fields="type,country_id",
+        domain=_domain(_SHARED),
+        options=CompareOptions(locale=DUTCH, date_order="dmy"),
+        fmt="table",
+    )
+    assert mixed.stats.matched_records == len(_SHARED)
+    assert _all_export_ids(rpc_source) == before
+
+
 def test_a_fix_file_from_the_source_instance_closes_the_difference(
     conn_config_source: dict[str, Any],
     conn_config: dict[str, Any],

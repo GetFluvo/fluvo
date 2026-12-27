@@ -66,6 +66,14 @@ the summary panel.
   is retried as a transient error. The tally is taken on the first import pass's
   load batches; pressure during the second (relational) pass or an `--o2m` load
   is not counted toward the guard. ([#472])
+- **`compare` decides relation fields on the external id between two Odoo
+  instances.** With `--against-connection`, a relation field is read with its
+  external id alongside its label and compared on the id wherever both sides
+  have one, so the same record under a different parent or after a rename is
+  equal (counted as `Equal on external id`). Where both sides carry an id and the
+  ids differ, the cell is a difference even if the labels match; where either
+  side has no id, it falls back to the label (and leaf) comparison.
+  `--no-relation-id-match` keeps the label-only comparison.
 
 ### Fixed
 

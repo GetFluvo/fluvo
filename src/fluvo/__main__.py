@@ -3137,6 +3137,17 @@ def _literal_option(raw: str | None, option: str, expected: type) -> Any:
     "comparison.",
 )
 @click.option(
+    "--relation-id-match/--no-relation-id-match",
+    default=True,
+    show_default=True,
+    help="When comparing two Odoo instances (--against-connection), decide a "
+    "relation field on the record's external id where both sides have one "
+    "(counted as 'Equal on external id'), so the same record under a different "
+    "parent or after a rename is equal and two different records with the same "
+    "name are not. Falls back to the label where an id is missing. No effect "
+    "when comparing against a file.",
+)
+@click.option(
     "--float-decimals",
     default=6,
     show_default=True,
@@ -3262,6 +3273,7 @@ def compare_cmd(**kwargs: Any) -> None:
         float_decimals=kwargs["float_decimals"],
         datetime_granularity=kwargs["datetime_granularity"].lower(),
         leaf_name_match=kwargs["leaf_name_match"],
+        relation_id_match=kwargs["relation_id_match"],
     )
 
     try:

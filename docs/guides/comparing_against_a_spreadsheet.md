@@ -187,6 +187,21 @@ display sub-field such as `country_id/name`, and a nested path such as
 write-prone export path (a nested path would otherwise be read silently as the
 wrong, one-step column), and `field/id` already gives a stable identity.
 
+**Relation fields are decided on the external id.** When both instances are Odoo,
+a relation field (`country_id`, `categ_id`, …) is read with its external id
+alongside its label, and equality is decided on the id wherever both sides have
+one. So the same record under a differently-named parent (`Management / Sales`
+against `Operations / Sales`), or after a rename, is counted equal — reported as
+`Equal on external id`, not as a difference — while two *different* records that
+share a display name are a difference even though the labels match. Where either
+side's record has no external id, the comparison falls back to the display label
+(and the leaf-name match above), and only there do identical labels stay equal.
+For a strict, label-only comparison:
+
+```bash
+--no-relation-id-match
+```
+
 ## Then fixing
 
 ```bash

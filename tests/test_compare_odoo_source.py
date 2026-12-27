@@ -148,6 +148,119 @@ def test_only_the_target_is_exported_with_an_addressing_column() -> None:
     assert by_config[_TARGET][:2] == ["id", ".id"]
 
 
+def test_relation_fields_are_read_and_compared_on_external_id() -> None:
+    """A relation field's external id is read on both sides and decides equality."""
+    relation = {"type": "many2one", "relation": "product.category"}
+    src = pl.DataFrame(
+        {
+            "ref": ["A"],
+            "categ_id": ["Management / Sales"],
+            "categ_id/id": ["base.cat_sales"],
+        }
+    )
+    tgt = pl.DataFrame(
+        {
+            "ref": ["A"],
+            "categ_id": ["Operations / Sales"],
+            "categ_id/id": ["base.cat_sales"],
+            "id": ["__e.a"],
+        }
+    )
+    with _odoo(
+        src,
+        tgt,
+        source_fields=_fields(categ_id=relation),
+        target_fields=_fields(categ_id=relation),
+    ) as export:
+        result = _run(fields="categ_id")
+    by_config = {call.args[0]: call.args[2] for call in export.call_args_list}
+    assert "categ_id/id" in by_config[_SOURCE]
+    assert "categ_id/id" in by_config[_TARGET]
+    assert result.stats.differing_cells == 0
+    assert result.stats.id_equal_cells == 1
+
+
+def test_source_reads_relation_ids_through_the_read_lever() -> None:
+    """The source requests '.id' so 'field/id' rides the read+enrich path (#B3).
+
+    Without '.id' the source export falls to Odoo's ``export_data``, which mints
+    ``__export__`` ids in the (usually production) source, and is rejected outright
+    when a selection field forces the read method. '.id' is a mode lever only, so
+    it must not survive into the compared frame.
+    """
+    relation = {"type": "many2one", "relation": "product.category"}
+    src = pl.DataFrame(
+        {
+            "ref": ["A"],
+            "type": ["contact"],
+            "categ_id": ["Sales"],
+            "categ_id/id": ["base.cat_sales"],
+        }
+    )
+    tgt = pl.DataFrame(
+        {
+            "ref": ["A"],
+            "type": ["contact"],
+            "categ_id": ["Revenue"],  # renamed, but the same external id
+            "categ_id/id": ["base.cat_sales"],
+            "id": ["__e.a"],
+        }
+    )
+    with _odoo(
+        src,
+        tgt,
+        source_fields=_fields(categ_id=relation),
+        target_fields=_fields(categ_id=relation),
+    ) as export:
+        result = _run(fields="type,categ_id")
+    source_fields = {call.args[0]: call.args[2] for call in export.call_args_list}[
+        _SOURCE
+    ]
+    assert ".id" in source_fields
+    assert "categ_id/id" in source_fields
+    # The lever is dropped before comparison; it is never a compared column.
+    assert ".id" not in result.only_in_source.columns
+    assert result.stats.id_equal_cells == 1
+
+
+def test_a_named_subfield_disables_source_id_enrichment() -> None:
+    """A non-xmlid sub-field the user named blocks enrichment, so id match is off."""
+    relation = {"type": "many2one", "relation": "product.category"}
+    src = pl.DataFrame({"ref": ["A"], "categ_id": ["Sales"], "parent_id/name": ["X"]})
+    tgt = pl.DataFrame(
+        {"ref": ["A"], "categ_id": ["Sales"], "parent_id/name": ["X"], "id": ["__e.a"]}
+    )
+    with _odoo(
+        src,
+        tgt,
+        source_fields=_fields(categ_id=relation, parent_id={"type": "many2one"}),
+        target_fields=_fields(categ_id=relation, parent_id={"type": "many2one"}),
+    ) as export:
+        _run(fields="categ_id,parent_id/name")
+    source_fields = {call.args[0]: call.args[2] for call in export.call_args_list}[
+        _SOURCE
+    ]
+    assert ".id" not in source_fields
+    assert "categ_id/id" not in source_fields
+
+
+def test_no_relation_id_match_does_not_read_the_external_id() -> None:
+    """With the option off, the extra id column is not requested."""
+    relation = {"type": "many2one", "relation": "product.category"}
+    src = pl.DataFrame({"ref": ["A"], "categ_id": ["Sales"]})
+    tgt = pl.DataFrame({"ref": ["A"], "categ_id": ["Sales"], "id": ["__e.a"]})
+    with _odoo(
+        src,
+        tgt,
+        source_fields=_fields(categ_id=relation),
+        target_fields=_fields(categ_id=relation),
+    ) as export:
+        _run(fields="categ_id", options=CompareOptions(relation_id_match=False))
+    by_config = {call.args[0]: call.args[2] for call in export.call_args_list}
+    assert "categ_id/id" not in by_config[_SOURCE]
+    assert "categ_id/id" not in by_config[_TARGET]
+
+
 def test_the_source_domain_defaults_to_the_target_domain() -> None:
     """One --domain covers both sides, which is the usual migration case."""
     frame = pl.DataFrame({"ref": ["A"], "name": ["Acme"]})

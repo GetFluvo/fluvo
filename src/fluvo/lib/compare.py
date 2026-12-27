@@ -152,11 +152,17 @@ class FieldSpec:
         selection: For ``selection`` fields, a mapping of lower-cased label (and
             of the key itself) to the stored key, so a workbook holding the
             human-readable label compares equal to the database's key.
+        id_field: For a ``relation`` field compared between two Odoo instances,
+            the name of a companion column holding the record's external id
+            (``country_id/id``). When both sides carry one, equality is decided
+            on the id rather than the display label; see
+            :attr:`CompareOptions.relation_id_match`.
     """
 
     name: str
     kind: str = "text"
     selection: dict[str, str] | None = None
+    id_field: str | None = None
 
 
 @dataclass(frozen=True)
@@ -188,6 +194,15 @@ class CompareOptions:
             :attr:`CompareStats.leaf_equal_cells`, not as a difference. A genuine
             difference in the leaf (``Sales`` against ``Purchase``) is still a
             difference. Turn it off for a strict, full-label comparison.
+        relation_id_match: When True (default), and only when comparing two Odoo
+            instances, a relation field is decided on the record's external id
+            where **both** sides carry one — so the same record read under a
+            different parent path, or after a rename, is equal, and two different
+            records that share a display name are not. Cells rescued this way are
+            counted in :attr:`CompareStats.id_equal_cells`. Where either side has
+            no external id, the comparison falls back to the display label (and
+            :attr:`leaf_name_match`). Identical labels stay equal regardless, so
+            this never manufactures a difference out of a missing id.
     """
 
     locale: Locale = DUTCH
@@ -198,6 +213,7 @@ class CompareOptions:
     float_decimals: int = 6
     datetime_granularity: str = "second"
     leaf_name_match: bool = True
+    relation_id_match: bool = True
 
 
 @dataclass
@@ -212,6 +228,7 @@ class CompareStats:
     differing_cells: int = 0
     coerced_equal_cells: int = 0
     leaf_equal_cells: int = 0
+    id_equal_cells: int = 0
     only_in_source: int = 0
     only_in_target: int = 0
     duplicate_source_keys: int = 0
@@ -577,6 +594,16 @@ def _prepare(
         exprs.append(_canonical(raw, spec, options).fill_null("").alias(f"{side}_n{i}"))
         if options.numeric_coercion and spec.kind in _COERCIBLE_KINDS:
             exprs.append(_numeric_canonical(raw, options).alias(f"{side}_m{i}"))
+        if spec.id_field is not None:
+            # The record's external id, for deciding a relation on identity rather
+            # than on its display label. Present on both frames for an Odoo-vs-Odoo
+            # comparison; empty where the record has no stored external id.
+            exprs.append(
+                _raw(spec.id_field)
+                .fill_null("")
+                .str.strip_chars()
+                .alias(f"{side}_x{i}")
+            )
 
     exprs += [filled.alias(f"__kf{j}") for j, filled in enumerate(key_filled)]
     prepared = df.select(exprs)
@@ -658,28 +685,31 @@ def _canonical_path(col: str) -> pl.Expr:
 
 def _equality_exprs(
     specs: list[FieldSpec], options: CompareOptions
-) -> tuple[list[pl.Expr], list[pl.Expr], list[pl.Expr]]:
-    """Build the per-field "equal", "coerced-equal" and "leaf-equal" tests.
+) -> tuple[list[pl.Expr], list[pl.Expr], list[pl.Expr], list[pl.Expr]]:
+    """Build the per-field "equal", "coerced", "leaf" and "external-id" tests.
 
     Args:
         specs: Fields being compared.
         options: Comparison settings.
 
     Returns:
-        tuple[list[pl.Expr], list[pl.Expr], list[pl.Expr]]: ``(equal_exprs,
-        coerced_exprs, leaf_exprs)``, one entry per field. ``equal`` already folds
-        in both coercion and leaf-name equality, so a leaf-name match is not a
-        difference; ``coerced`` and ``leaf`` flag *why* a non-exact cell is equal,
-        for the separate statistics.
+        tuple[list[pl.Expr], list[pl.Expr], list[pl.Expr], list[pl.Expr]]:
+        ``(equal_exprs, coerced_exprs, leaf_exprs, id_exprs)``, one entry per
+        field. ``equal`` already folds in coercion, leaf-name and external-id
+        equality, so none of those is a difference; ``coerced``, ``leaf`` and
+        ``id`` flag *why* a non-exact cell is equal, for the separate statistics.
+        A cell is counted under at most one of the three.
     """
     equal: list[pl.Expr] = []
     coerced: list[pl.Expr] = []
     leaf: list[pl.Expr] = []
+    id_eq: list[pl.Expr] = []
     for i, spec in enumerate(specs):
         exact = pl.col(f"s_n{i}") == pl.col(f"t_n{i}")
         this_equal = exact
         this_coerced: pl.Expr = pl.lit(value=False)
         this_leaf: pl.Expr = pl.lit(value=False)
+        this_id: pl.Expr = pl.lit(value=False)
         if options.numeric_coercion and spec.kind in _COERCIBLE_KINDS:
             numeric_equal = (
                 pl.col(f"s_m{i}").is_not_null()
@@ -688,28 +718,22 @@ def _equality_exprs(
             )
             this_equal = this_equal | numeric_equal
             this_coerced = ~exact & numeric_equal
-        if options.leaf_name_match and spec.kind == "relation":
-            # ``relation`` is also in _COERCIBLE_KINDS, so the numeric branch
-            # above may have run for this field too. A cell can never be counted
-            # in both ``coerced`` and ``leaf``: a numeric match needs the whole
-            # value to parse as a float (so no ``/``), and a slash-free value's
-            # leaf is the whole string, making ``~exact & leaf_equal`` false.
-            #
+        if spec.kind == "relation":
             # Only single relations: a many2many arrives as a comma-separated list
-            # of labels, where a leaf split would be meaningless. A many2one whose
-            # label legitimately contains a comma is conservatively treated as a
-            # list and left to the exact comparison — a missed leaf match, never a
-            # false equal.
+            # of labels, where a leaf split or an id match would be meaningless. A
+            # many2one whose label legitimately contains a comma is conservatively
+            # treated as a list and left to the exact comparison — a missed match,
+            # never a false equal.
             single = ~pl.col(f"s_n{i}").str.contains(",", literal=True) & ~pl.col(
                 f"t_n{i}"
             ).str.contains(",", literal=True)
-            # One label is a *rooted suffix* of the other: a bare ``Sales`` matches
-            # ``Management / Sales``, and ``Management / Sales`` matches
-            # ``EMEA / Management / Sales``. Two full paths that merely share a last
-            # segment (``INV/.../00001`` vs ``BILL/.../00001``, ``WH/Stock`` vs
-            # ``WH2/Stock``, ``Europe / Sales`` vs ``Asia / Sales``) are NOT equal.
-            # The sentinel prefix forces the suffix to land on a segment boundary;
-            # the ``==`` arm rescues the same path written with different spacing.
+            # A leaf match holds only when one label is a *rooted suffix* of the
+            # other: a bare ``Sales`` matches ``Management / Sales``, and
+            # ``Management / Sales`` matches ``EMEA / Management / Sales``. Two full
+            # paths that merely share a last segment (``INV/.../00001`` vs
+            # ``BILL/.../00001``, ``WH/Stock`` vs ``WH2/Stock``) are NOT equal. The
+            # sentinel prefix forces the suffix onto a segment boundary; the ``==``
+            # arm rescues the same path written with different spacing.
             canon_s = _canonical_path(f"s_n{i}")
             canon_t = _canonical_path(f"t_n{i}")
             sep = pl.lit(_PATH_SEP)
@@ -719,12 +743,34 @@ def _equality_exprs(
                 | canon_s.str.ends_with(sep + canon_t)
             )
             leaf_equal = single & rooted_suffix & (_leaf(f"s_n{i}") != "")
-            this_leaf = ~exact & leaf_equal
-            this_equal = this_equal | leaf_equal
+            if not options.leaf_name_match:
+                leaf_equal = pl.lit(value=False)
+
+            if options.relation_id_match and spec.id_field is not None:
+                # Two Odoo instances: the external id is authoritative wherever
+                # both sides carry one. Equal ids rescue the same record under a
+                # different parent path or after a rename (``this_id``); differing
+                # ids make the cell a difference even when the labels match, so a
+                # shared display name can no longer equate two different records.
+                # Where either side has no id, fall back to the label (and leaf).
+                both_id = single & (pl.col(f"s_x{i}") != "") & (pl.col(f"t_x{i}") != "")
+                id_equal = pl.col(f"s_x{i}") == pl.col(f"t_x{i}")
+                label_equal = this_equal | leaf_equal
+                this_equal = pl.when(both_id).then(id_equal).otherwise(label_equal)
+                this_id = both_id & ~exact & id_equal
+                this_leaf = ~both_id & ~exact & leaf_equal
+            else:
+                this_equal = this_equal | leaf_equal
+                this_leaf = ~exact & leaf_equal
+        # Each "why equal" flag counts only cells the comparison actually equates.
+        this_coerced = this_coerced & this_equal
+        this_leaf = this_leaf & this_equal
+        this_id = this_id & this_equal
         equal.append(this_equal)
         coerced.append(this_coerced)
         leaf.append(this_leaf)
-    return equal, coerced, leaf
+        id_eq.append(this_id)
+    return equal, coerced, leaf, id_eq
 
 
 def _build_differences(
@@ -844,7 +890,7 @@ def compare_frames(
         pl.col("s_row").is_not_null() & pl.col("t_row").is_not_null()
     )
 
-    equal, coerced, leaf = _equality_exprs(specs, options)
+    equal, coerced, leaf, id_eq = _equality_exprs(specs, options)
     stats = CompareStats(
         source_rows=source.height,
         target_rows=target.height,
@@ -862,11 +908,13 @@ def compare_frames(
             pl.sum_horizontal([(~e).cast(pl.Int64) for e in equal]).alias("__cells"),
             pl.sum_horizontal([c.cast(pl.Int64) for c in coerced]).alias("__coerced"),
             pl.sum_horizontal([lf.cast(pl.Int64) for lf in leaf]).alias("__leaf"),
+            pl.sum_horizontal([x.cast(pl.Int64) for x in id_eq]).alias("__id"),
         )
         stats.differing_records = int(flags["__differs"].sum())
         stats.differing_cells = int(flags["__cells"].sum())
         stats.coerced_equal_cells = int(flags["__coerced"].sum())
         stats.leaf_equal_cells = int(flags["__leaf"].sum())
+        stats.id_equal_cells = int(flags["__id"].sum())
     stats.identical_records = stats.matched_records - stats.differing_records
 
     differences = _build_differences(matched, specs, key_names, equal)
@@ -1201,6 +1249,7 @@ def _stat_rows(
         ("Differing cells", str(s.differing_cells)),
         ("Equal after numeric coercion", str(s.coerced_equal_cells)),
         ("Equal on leaf name", str(s.leaf_equal_cells)),
+        ("Equal on external id", str(s.id_equal_cells)),
         (f"Only in {source_label}", str(s.only_in_source)),
         (f"Only in {target_label}", str(s.only_in_target)),
         (f"Duplicate keys in {source_label}", str(s.duplicate_source_keys)),
@@ -1890,15 +1939,32 @@ def run_compare(  # noqa: C901
             f"'{display_subfields[0].split('/')[0]}/id' for its external id."
         )
 
+    # Odoo-vs-Odoo only: read each relation field's external id alongside its
+    # label, so equality can be decided on identity (see
+    # ``CompareOptions.relation_id_match``). A sub-field like ``country_id/id``
+    # the user already named is left as plain external-id text.
+    relation_id_fields: dict[str, str] = {}
+    if against_connection is not None and options.relation_id_match:
+        for name in field_names:
+            if "/" in name:
+                continue
+            meta = odoo_fields.get(name, {})
+            if _KIND_BY_ODOO_TYPE.get(str(meta.get("type", "")), "text") == "relation":
+                relation_id_fields[name] = f"{name}/id"
+
     if against_connection is not None:
         _source_fields_check(
             against_connection, model, key_names + field_names, odoo_fields
         )
+        # The relation external ids (``field/id``) ride the source read's
+        # read-plus-enrichment path (see :func:`read_source_odoo`, which forces it
+        # read-only). Display sub-fields that cannot ride that path are refused up
+        # front, so the external ids are always safe to request.
         reporter.on_phase("reading source")
         source = read_source_odoo(
             against_connection,
             model,
-            [*key_names, *field_names],
+            [*key_names, *field_names, *relation_id_fields.values()],
             domain=against_domain if against_domain is not None else domain,
             context=against_context if against_context is not None else context,
         )
@@ -1915,8 +1981,10 @@ def run_compare(  # noqa: C901
     # would mint '__export__' ids), and triggers the xml-id enrichment that keeps
     # 'id' an external id rather than the database id a fix file must not carry.
     # Display sub-fields that cannot ride the read path are refused up front, so
-    # '.id' is always safe to add.
+    # '.id' is always safe to add. The relation external ids are xml-id sub-fields
+    # (``.../id``), so they ride along with that same enrichment.
     export_fields = ["id", ".id", *key_names, *field_names]
+    export_fields += list(relation_id_fields.values())
     export_fields = list(dict.fromkeys(export_fields))
     reporter.on_phase("reading target")
     target = _export_frame(
@@ -1930,6 +1998,17 @@ def run_compare(  # noqa: C901
 
     reporter.on_phase("comparing")
     specs = build_field_specs(field_names, odoo_fields)
+    if relation_id_fields:
+        # Attach the external-id column to each relation spec, but only where the
+        # column actually came back on both sides, so a field with no id export
+        # simply falls back to the label.
+        both_cols = set(source.columns) & set(target.columns)
+        specs = [
+            replace(spec, id_field=idf)
+            if (idf := relation_id_fields.get(spec.name)) and idf in both_cols
+            else spec
+            for spec in specs
+        ]
     key_specs = build_field_specs(key_names, odoo_fields)
     result = compare_frames(
         source,
