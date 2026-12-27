@@ -163,12 +163,24 @@ class RPCThreadExport(RpcThread):
         """Format the raw/enriched data to match the requested header."""
         processed_data = []
         for record in raw_data:
-            new_record = {}
+            new_record: dict[str, Any] = {}
             for field in self.header:
                 if field in record:
                     value = record[field]
                     if isinstance(value, (list, tuple)) and value:
-                        new_record[field] = value[1]
+                        # A many2one reads back as [id, display_name]; take the
+                        # name. A many2many/one2many reads back as a list of ids
+                        # ([id1, id2, ...]) — joining them with a comma, as the
+                        # '/.id' branch below does, avoids an IndexError on a
+                        # single id and silently picking the second on two.
+                        if (
+                            len(value) == 2
+                            and isinstance(value[0], int)
+                            and isinstance(value[1], str)
+                        ):
+                            new_record[field] = value[1]
+                        else:
+                            new_record[field] = ",".join(str(v) for v in value)
                     else:
                         new_record[field] = value
                 else:
