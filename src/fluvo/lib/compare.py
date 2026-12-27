@@ -1052,13 +1052,11 @@ def read_source_odoo(
     # ``export_data``: with an ``id`` (e.g. ``--key id``) or a ``field/id`` in the
     # header, ``export_data`` *creates and stores* ``__export__`` ids in the
     # source's ir.model.data, which is usually production. Requesting ``.id``
-    # forces the read path, which enriches any external id read-only; ``.id`` is
-    # a mode lever only and is dropped again. A user-named non-xmlid sub-field
-    # (``field/name``) cannot ride the read path, so there ``.id`` is left off;
-    # ``export_data`` then still only reads, unless an ``id``/``field/id`` is also
-    # present, which is the target side's documented limit as well.
-    mixes_subfields = any("/" in f and not f.endswith("/id") for f in fields)
-    added_id = not mixes_subfields and ".id" not in fields
+    # forces the read path, which enriches any external id read-only; it is a mode
+    # lever only and is dropped again. Display sub-fields that cannot ride the read
+    # path are refused up front by :func:`run_compare`, so the lever is always
+    # safe to add here.
+    added_id = ".id" not in fields
     frame = _export_frame(
         config,
         model,
@@ -1857,6 +1855,24 @@ def run_compare(  # noqa: C901
             f"Model '{model}' has no field(s) {unknown}. Check the spelling, or use "
             "--map to pair the spreadsheet's column with the Odoo field."
         )
+    # A compare only ever reads Odoo. The read path resolves a relation's display
+    # label from the bare field and its external id from ``field/id``; a display
+    # sub-field such as ``country_id/name`` can ride only Odoo's ``export_data``,
+    # which mints and stores ``__export__`` ids in the instance. Refuse it up
+    # front — for the source and the target alike — so no comparison path can
+    # write to either database.
+    display_subfields = [
+        n
+        for n in key_names + field_names
+        if "/" in n and not n.endswith("/id") and not n.endswith("/.id")
+    ]
+    if display_subfields:
+        raise CompareError(
+            f"compare reads Odoo read-only and cannot resolve the relation "
+            f"sub-field(s) {display_subfields} without writing export ids to the "
+            f"instance. Compare the relation field itself for its display label, "
+            f"or '{display_subfields[0].split('/')[0]}/id' for its external id."
+        )
 
     if against_connection is not None:
         _source_fields_check(
@@ -1878,19 +1894,13 @@ def run_compare(  # noqa: C901
     source = apply_company_map(source, company_map or {}, model, odoo_fields)
 
     # 'id' is exported alongside so a fix file can address each record, even when
-    # the user did not ask for it. '.id' goes with it: when a selection or binary
-    # field forces Fluvo's read-based export, a lone 'id' comes back as the
-    # *database* id, and a fix file carrying that would create duplicates rather
-    # than update. Asking for '.id' too triggers the xml-id enrichment, so 'id'
-    # stays an external id in both export modes. It cannot be mixed with
-    # non-xmlid relational sub-fields, so in that case it is left out and
-    # :func:`build_fix_frame` falls back to the database id.
-    export_fields = ["id", *key_names, *field_names]
-    mixes_subfields = any(
-        "/" in f and not f.endswith("/id") for f in key_names + field_names
-    )
-    if not mixes_subfields:
-        export_fields.insert(1, ".id")
+    # the user did not ask for it, and '.id' with it: '.id' forces Fluvo's
+    # read-based export, which never writes to the target (Odoo's 'export_data'
+    # would mint '__export__' ids), and triggers the xml-id enrichment that keeps
+    # 'id' an external id rather than the database id a fix file must not carry.
+    # Display sub-fields that cannot ride the read path are refused up front, so
+    # '.id' is always safe to add.
+    export_fields = ["id", ".id", *key_names, *field_names]
     export_fields = list(dict.fromkeys(export_fields))
     reporter.on_phase("reading target")
     target = _export_frame(

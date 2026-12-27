@@ -186,21 +186,16 @@ def test_read_source_odoo_deduplicates_and_casts_to_text() -> None:
     assert out.dtypes == [pl.String, pl.String]
 
 
-def test_read_source_odoo_omits_the_lever_for_a_named_subfield() -> None:
-    """A non-xmlid sub-field can't ride the read path, so no ``.id`` is added."""
-    frame = pl.DataFrame({"ref": ["A"], "parent_id/name": ["X"]})
-    with patch("fluvo.dataframe.export_dataframe", return_value=frame) as export:
-        read_source_odoo(_SOURCE, "res.partner", ["ref", "parent_id/name"])
-    assert export.call_args.args[2] == ["ref", "parent_id/name"]
+def test_read_source_odoo_always_adds_the_read_path_lever() -> None:
+    """The ``.id`` lever is added unconditionally, so the read is never export_data.
 
-
-def test_read_source_odoo_keeps_a_user_supplied_dot_id_key() -> None:
-    """When ``.id`` is the key it is a real column, not a lever, and is kept."""
-    frame = pl.DataFrame({".id": ["7"], "name": ["Acme"]})
+    Shapes that cannot ride the read path are refused earlier by
+    :func:`run_compare`, so there is no case here where the lever must be left off.
+    """
+    frame = pl.DataFrame({"ref": ["A"], "name": ["Acme"]})
     with patch("fluvo.dataframe.export_dataframe", return_value=frame) as export:
-        out = read_source_odoo(_SOURCE, "res.partner", [".id", "name"])
-    assert export.call_args.args[2] == [".id", "name"]
-    assert ".id" in out.columns
+        read_source_odoo(_SOURCE, "res.partner", ["ref", "name"])
+    assert export.call_args.args[2] == ["ref", "name", ".id"]
 
 
 def test_a_failing_source_export_says_which_side_failed() -> None:
@@ -222,6 +217,121 @@ def test_a_failing_source_export_says_which_side_failed() -> None:
         pytest.raises(CompareError, match="source Odoo: boom"),
     ):
         _run(fields="name")
+
+
+# ---------------------------------------------------------------------------
+# A compare never writes to either instance
+# ---------------------------------------------------------------------------
+
+
+def _rel_fields() -> dict[str, Any]:
+    """The ``fields_get`` stub plus ``id`` and a many2one and many2many relation."""
+    fields = _fields()
+    fields["id"] = {"type": "integer"}
+    fields["country_id"] = {"type": "many2one", "relation": "res.country"}
+    fields["category_id"] = {"type": "many2many", "relation": "res.partner.category"}
+    return fields
+
+
+# Every column any shape below might read, so the stubbed export can serve it.
+_ALL_COLUMNS = pl.DataFrame(
+    {
+        "ref": ["A", "B"],
+        "name": ["Acme", "Beta"],
+        "id": ["x.a", "x.b"],
+        ".id": ["1", "2"],
+        "type": ["contact", "contact"],
+        "country_id": ["NL", "BE"],
+        "country_id/id": ["c.nl", "c.be"],
+        "category_id": ["1,2", "1"],
+        "category_id/id": ["t.v,t.g", "t.v"],
+    }
+)
+
+
+@pytest.mark.parametrize("key", ["id", "ref", "name", "country_id"])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        "name",
+        "country_id",
+        "category_id",
+        "type",
+        "type,country_id",
+        "country_id/id",
+        "category_id/id",
+        "country_id,country_id/id",
+        "id,name",
+    ],
+)
+def test_no_readable_shape_can_reach_export_data(key: str, fields: str) -> None:
+    """Every readable shape forces Fluvo's read path on both sides.
+
+    Odoo's ``export_data`` mints and stores ``__export__`` ids in the instance;
+    Fluvo falls to it only when no ``.id`` lever (and no technical field) forces
+    the read method. The stubbed export fails unless that lever is in the header,
+    so any shape that would reach ``export_data`` — on the source or the target —
+    fails this test.
+    """
+    seen: list[Any] = []
+
+    def _guard(config: Any, model: str, header: list[str], **_: Any) -> pl.DataFrame:
+        seen.append(config)
+        assert ".id" in header, f"{config} would reach export_data: {header}"
+        return _ALL_COLUMNS.select([c for c in _ALL_COLUMNS.columns if c in header])
+
+    def _connect(config: Any) -> MagicMock:
+        connection = MagicMock()
+        connection.get_model.return_value.fields_get.return_value = _rel_fields()
+        return connection
+
+    with (
+        patch("fluvo.lib.compare._connect", side_effect=_connect),
+        patch("fluvo.dataframe.export_dataframe", side_effect=_guard),
+    ):
+        _run(key=key, fields=fields, options=CompareOptions())
+    assert set(seen) == {_SOURCE, _TARGET}  # both sides really were read
+
+
+@pytest.mark.parametrize("key", ["id", "ref"])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        "country_id/name",
+        "category_id/name",
+        "country_id/name,country_id/id",
+        "country_id/name,type",
+    ],
+)
+def test_a_display_subfield_is_refused_rather_than_written(
+    key: str, fields: str
+) -> None:
+    """A display sub-field can ride only ``export_data``, so it is refused up front.
+
+    The read path gives a relation's label from the bare field and its id from
+    ``field/id``; ``country_id/name`` needs ``export_data``, which writes
+    ``__export__`` ids. run_compare refuses it before any read, source and target
+    alike, rather than silently writing to either instance.
+    """
+    frame = _ALL_COLUMNS
+    with (
+        patch("fluvo.lib.compare._connect", side_effect=_mock_connect(_rel_fields())),
+        patch("fluvo.dataframe.export_dataframe", return_value=frame) as export,
+        pytest.raises(CompareError, match="read-only and cannot resolve"),
+    ):
+        _run(key=key, fields=fields)
+    export.assert_not_called()  # refused before either side was read
+
+
+def _mock_connect(fields: dict[str, Any]) -> Any:
+    """A ``_connect`` side effect whose ``fields_get`` returns ``fields``."""
+
+    def _connect(config: Any) -> MagicMock:
+        connection = MagicMock()
+        connection.get_model.return_value.fields_get.return_value = fields
+        return connection
+
+    return _connect
 
 
 # ---------------------------------------------------------------------------

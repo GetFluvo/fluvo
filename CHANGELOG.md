@@ -45,12 +45,17 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Fixed
 
-- **`compare --against-connection` no longer writes external ids into the
-  source.** A compare only reads the source instance, but reading it with an
-  `id` in the header (for example `--key id`) fell to Odoo's `export_data`,
-  which mints and stores an `__export__` id in the source's ir.model.data for
-  every record that has none — a silent write to what is usually production. The
-  source is now always read on the read path, so comparing leaves it untouched.
+- **`compare --against-connection` no longer writes external ids into either
+  instance.** A compare only reads, but reading with an `id` in the header (for
+  example `--key id`) or a `field/id` fell to Odoo's `export_data`, which mints
+  and stores an `__export__` id in the instance's ir.model.data for every record
+  that has none — a silent write to what is usually production. Both the source
+  and the target are now always read on the read path. A relation display
+  sub-field such as `country_id/name`, which can ride only `export_data`, is
+  refused with a clear error rather than written: compare the relation field
+  itself for its label, or `field/id` for its external id. With `--key id`, a
+  source record that has no external id is now reported under "Unkeyed rows in
+  source Odoo" (it cannot be addressed by id) rather than "Only in source".
 - **Exporting a plain many2many or one2many field on the read path no longer
   crashes or drops ids.** When a `selection` or `binary` field (or
   `--technical-names`) switches an export to the read method, a many2many comes

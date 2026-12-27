@@ -178,6 +178,11 @@ than compared against nothing — the two schemas differing is exactly what you 
 trying to find out about. A field whose *type* differs between the instances is
 compared as the target's type, with a warning.
 
+A relation is compared by naming the field itself (`country_id`, on its display
+label) or its external id (`country_id/id`). A display sub-field such as
+`country_id/name` is refused: it can be read only through the write-prone export
+path, and the bare field already gives the label.
+
 ## Then fixing
 
 ```bash
