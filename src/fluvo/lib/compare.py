@@ -181,6 +181,13 @@ class CompareOptions:
             comparison, absorbing float representation noise.
         datetime_granularity: ``second`` (default) or ``date`` to ignore the time
             part of a datetime field.
+        leaf_name_match: When True (default), a relation field whose two sides
+            differ only in the parent path of a hierarchical display name — the
+            leaf after the last ``/`` is the same, e.g. ``Sales`` against
+            ``Management / Sales`` — is treated as equal and counted separately in
+            :attr:`CompareStats.leaf_equal_cells`, not as a difference. A genuine
+            difference in the leaf (``Sales`` against ``Purchase``) is still a
+            difference. Turn it off for a strict, full-label comparison.
     """
 
     locale: Locale = DUTCH
@@ -190,6 +197,7 @@ class CompareOptions:
     case_insensitive: bool = False
     float_decimals: int = 6
     datetime_granularity: str = "second"
+    leaf_name_match: bool = True
 
 
 @dataclass
@@ -203,6 +211,7 @@ class CompareStats:
     differing_records: int = 0
     differing_cells: int = 0
     coerced_equal_cells: int = 0
+    leaf_equal_cells: int = 0
     only_in_source: int = 0
     only_in_target: int = 0
     duplicate_source_keys: int = 0
@@ -605,35 +614,117 @@ def _split_keys(
     )
 
 
+def _leaf(col: str) -> pl.Expr:
+    """The last ``/``-separated segment of a hierarchical display name, trimmed.
+
+    ``"Management / Sales"`` -> ``"sales"`` (already lower-cased upstream when the
+    comparison is case-insensitive). A name with no ``/`` is its own leaf.
+
+    Args:
+        col: The normalised column to read.
+
+    Returns:
+        pl.Expr: The trimmed leaf segment.
+    """
+    return pl.col(col).str.split("/").list.last().str.strip_chars()
+
+
+_PATH_SEP = "\x1f"
+"""Sentinel joining the segments of a canonical path (never occurs in data)."""
+
+
+def _canonical_path(col: str) -> pl.Expr:
+    """A hierarchical name with every segment trimmed and joined by a sentinel.
+
+    ``"EMEA / Management / Sales"`` becomes its three segments trimmed and joined
+    by a sentinel that never occurs in data. The sentinel makes a
+    segment-boundary-aware suffix test possible: one path is a rooted suffix of
+    another exactly when the longer canonical string ends with
+    ``sentinel + shorter``.
+
+    Args:
+        col: The normalised column to read.
+
+    Returns:
+        pl.Expr: The sentinel-joined canonical path.
+    """
+    return (
+        pl.col(col)
+        .str.split("/")
+        .list.eval(pl.element().str.strip_chars())
+        .list.join(_PATH_SEP)
+    )
+
+
 def _equality_exprs(
     specs: list[FieldSpec], options: CompareOptions
-) -> tuple[list[pl.Expr], list[pl.Expr]]:
-    """Build the per-field "equal" and "equal only after numeric coercion" tests.
+) -> tuple[list[pl.Expr], list[pl.Expr], list[pl.Expr]]:
+    """Build the per-field "equal", "coerced-equal" and "leaf-equal" tests.
 
     Args:
         specs: Fields being compared.
         options: Comparison settings.
 
     Returns:
-        tuple[list[pl.Expr], list[pl.Expr]]: ``(equal_exprs, coerced_exprs)``,
-        one entry per field.
+        tuple[list[pl.Expr], list[pl.Expr], list[pl.Expr]]: ``(equal_exprs,
+        coerced_exprs, leaf_exprs)``, one entry per field. ``equal`` already folds
+        in both coercion and leaf-name equality, so a leaf-name match is not a
+        difference; ``coerced`` and ``leaf`` flag *why* a non-exact cell is equal,
+        for the separate statistics.
     """
     equal: list[pl.Expr] = []
     coerced: list[pl.Expr] = []
+    leaf: list[pl.Expr] = []
     for i, spec in enumerate(specs):
         exact = pl.col(f"s_n{i}") == pl.col(f"t_n{i}")
+        this_equal = exact
+        this_coerced: pl.Expr = pl.lit(value=False)
+        this_leaf: pl.Expr = pl.lit(value=False)
         if options.numeric_coercion and spec.kind in _COERCIBLE_KINDS:
             numeric_equal = (
                 pl.col(f"s_m{i}").is_not_null()
                 & pl.col(f"t_m{i}").is_not_null()
                 & (pl.col(f"s_m{i}") == pl.col(f"t_m{i}"))
             )
-            equal.append(exact | numeric_equal)
-            coerced.append(~exact & numeric_equal)
-        else:
-            equal.append(exact)
-            coerced.append(pl.lit(value=False))
-    return equal, coerced
+            this_equal = this_equal | numeric_equal
+            this_coerced = ~exact & numeric_equal
+        if options.leaf_name_match and spec.kind == "relation":
+            # ``relation`` is also in _COERCIBLE_KINDS, so the numeric branch
+            # above may have run for this field too. A cell can never be counted
+            # in both ``coerced`` and ``leaf``: a numeric match needs the whole
+            # value to parse as a float (so no ``/``), and a slash-free value's
+            # leaf is the whole string, making ``~exact & leaf_equal`` false.
+            #
+            # Only single relations: a many2many arrives as a comma-separated list
+            # of labels, where a leaf split would be meaningless. A many2one whose
+            # label legitimately contains a comma is conservatively treated as a
+            # list and left to the exact comparison — a missed leaf match, never a
+            # false equal.
+            single = ~pl.col(f"s_n{i}").str.contains(",", literal=True) & ~pl.col(
+                f"t_n{i}"
+            ).str.contains(",", literal=True)
+            # One label is a *rooted suffix* of the other: a bare ``Sales`` matches
+            # ``Management / Sales``, and ``Management / Sales`` matches
+            # ``EMEA / Management / Sales``. Two full paths that merely share a last
+            # segment (``INV/.../00001`` vs ``BILL/.../00001``, ``WH/Stock`` vs
+            # ``WH2/Stock``, ``Europe / Sales`` vs ``Asia / Sales``) are NOT equal.
+            # The sentinel prefix forces the suffix to land on a segment boundary;
+            # the ``==`` arm rescues the same path written with different spacing.
+            canon_s = _canonical_path(f"s_n{i}")
+            canon_t = _canonical_path(f"t_n{i}")
+            sep = pl.lit(_PATH_SEP)
+            rooted_suffix = (
+                (canon_s == canon_t)
+                | canon_t.str.ends_with(sep + canon_s)
+                | canon_s.str.ends_with(sep + canon_t)
+            )
+            leaf_equal = single & rooted_suffix & (_leaf(f"s_n{i}") != "")
+            this_leaf = ~exact & leaf_equal
+            this_equal = this_equal | leaf_equal
+        equal.append(this_equal)
+        coerced.append(this_coerced)
+        leaf.append(this_leaf)
+    return equal, coerced, leaf
 
 
 def _build_differences(
@@ -753,7 +844,7 @@ def compare_frames(
         pl.col("s_row").is_not_null() & pl.col("t_row").is_not_null()
     )
 
-    equal, coerced = _equality_exprs(specs, options)
+    equal, coerced, leaf = _equality_exprs(specs, options)
     stats = CompareStats(
         source_rows=source.height,
         target_rows=target.height,
@@ -770,10 +861,12 @@ def compare_frames(
             pl.any_horizontal([~e for e in equal]).alias("__differs"),
             pl.sum_horizontal([(~e).cast(pl.Int64) for e in equal]).alias("__cells"),
             pl.sum_horizontal([c.cast(pl.Int64) for c in coerced]).alias("__coerced"),
+            pl.sum_horizontal([lf.cast(pl.Int64) for lf in leaf]).alias("__leaf"),
         )
         stats.differing_records = int(flags["__differs"].sum())
         stats.differing_cells = int(flags["__cells"].sum())
         stats.coerced_equal_cells = int(flags["__coerced"].sum())
+        stats.leaf_equal_cells = int(flags["__leaf"].sum())
     stats.identical_records = stats.matched_records - stats.differing_records
 
     differences = _build_differences(matched, specs, key_names, equal)
@@ -1094,6 +1187,7 @@ def _stat_rows(
         ("Differing records", str(s.differing_records)),
         ("Differing cells", str(s.differing_cells)),
         ("Equal after numeric coercion", str(s.coerced_equal_cells)),
+        ("Equal on leaf name", str(s.leaf_equal_cells)),
         (f"Only in {source_label}", str(s.only_in_source)),
         (f"Only in {target_label}", str(s.only_in_target)),
         (f"Duplicate keys in {source_label}", str(s.duplicate_source_keys)),

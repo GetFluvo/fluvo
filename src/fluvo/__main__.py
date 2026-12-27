@@ -3123,6 +3123,15 @@ def _literal_option(raw: str | None, option: str, expected: type) -> Any:
     help="Ignore case when comparing text and relation values.",
 )
 @click.option(
+    "--leaf-name-match/--no-leaf-name-match",
+    default=True,
+    show_default=True,
+    help="For a relation field, treat a hierarchical display name that differs "
+    "only in its parent path as equal (counted as 'Equal on leaf name'), e.g. "
+    "'Sales' against 'Management / Sales'. Turn it off for a strict, full-label "
+    "comparison.",
+)
+@click.option(
     "--float-decimals",
     default=6,
     show_default=True,
@@ -3247,6 +3256,7 @@ def compare_cmd(**kwargs: Any) -> None:
         case_insensitive=kwargs["case_insensitive"],
         float_decimals=kwargs["float_decimals"],
         datetime_granularity=kwargs["datetime_granularity"].lower(),
+        leaf_name_match=kwargs["leaf_name_match"],
     )
 
     try:

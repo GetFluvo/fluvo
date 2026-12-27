@@ -14,6 +14,16 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   the figure to compare across models when planning a cut-over window; batching
   knobs tune a non-constraint on server-bound heavy models, so the real number
   is where the time goes.
+- **`compare` matches relation fields when one path is a rooted suffix of the
+  other.** A many2one reduced to a hierarchical display name read as a difference
+  when the same record sat under a shorter or differently-rooted path on the two
+  sides (`Sales` against `Management / Sales`, or `Management / Sales` against
+  `EMEA / Management / Sales`). Such cells are now treated as equal and counted
+  separately as `Equal on leaf name`. Two full paths that merely share a last
+  segment (`INV/2024/00001` against `BILL/2024/00001`, `WH/Stock` against
+  `WH2/Stock`) are still a difference, as is a genuine change in the leaf (`Sales`
+  against `Purchase`). `--no-leaf-name-match` restores the strict, full-label
+  comparison.
 
 ## [0.2.1] — 2026-12-26
 
