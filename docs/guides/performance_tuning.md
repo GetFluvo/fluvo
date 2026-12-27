@@ -117,6 +117,26 @@ fluvo import --worker 12 --protocol jsonrpc ...
 Setting `--worker` too high can exhaust your database connection pool, causing "too many connections" errors. Start with a lower value and increase gradually while monitoring server performance.
 ```
 
+### Guarding against too many workers
+
+Fluvo helps catch an oversized `--worker` two ways:
+
+- **Declare the server's capacity once.** Add a `server_workers` line to the `[Connection]` section of the connection file (it is a Fluvo hint and is ignored when opening the connection):
+
+  ```ini
+  [Connection]
+  hostname = odoo.example.com
+  server_workers = 4
+  ```
+
+  A named connection-registry entry can carry the same hint as a `server_workers` key, and a `--protocol` override keeps reading it from the underlying file.
+
+  When `--worker` is higher than `server_workers`, Fluvo warns before the run starts, so you can lower it rather than discovering the problem in the fail file. (A `--fail` retry uses a single connection, so it never raises this warning.)
+
+- **Watch the run.** If an import with more than one worker hits repeated connection or server-overload errors (timeouts, refused connections, "too many connections", 5xx), Fluvo ends with a one-line warning naming `--worker` as the likely cause. Those rows are retried and, where they still fail, written to the fail file — the warning just stops the cause from being a mystery.
+
+A registry reload on the server mid-request (`dictionary changed size during iteration`, typically a concurrent module install) is treated as a transient error and retried, not failed.
+
 ## Solving Concurrent Updates with `--groupby`
 
 The `--groupby` option is a powerful feature designed to solve the "race condition" problem that occurs during high-performance, multi-worker imports.

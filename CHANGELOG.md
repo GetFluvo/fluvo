@@ -24,6 +24,18 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   `WH2/Stock`) are still a difference, as is a genuine change in the leaf (`Sales`
   against `Purchase`). `--no-leaf-name-match` restores the strict, full-label
   comparison.
+- **`--worker` guard.** Declare the Odoo server's worker count with a
+  `server_workers` line in the connection's `[Connection]` section (or as a
+  `server_workers` key on a named registry connection) and Fluvo warns before a
+  run when `--worker` is higher; a `--protocol` override still reads the hint
+  from the underlying file. During a run, repeated connection/overload errors
+  (client read-timeouts, refused connections, "too many connections", 5xx) with
+  more than one worker end with a one-line warning naming `--worker` as the
+  likely cause instead of leaving it to the fail file; database-lock timeouts,
+  which are contention rather than worker pressure, are not counted. A `--fail`
+  retry uses a single connection, so it never raises either warning. A server
+  registry reload mid-request (`dictionary changed size during iteration`) is
+  already retried as a transient error.
 
 ### Fixed
 

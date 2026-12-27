@@ -159,6 +159,17 @@ class TestResolveConnection:
         assert config["_env_name"] == "prod"  # fail-file dir follows the key
         assert "password_env" not in config  # the reference name is not leaked
 
+    def test_inline_entry_carries_the_server_workers_hint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`server_workers` is an allowed inline key and reaches the config (#H7)."""
+        monkeypatch.setenv("FLUVO_TEST_PROD_PW", "s3cret")
+        text = _INLINE_ENTRY + "server_workers = 4\n"
+        path = _write(tmp_path, text)
+        config = registry.resolve_connection("prod", path)
+        assert isinstance(config, dict)
+        assert config["server_workers"] == 4
+
     def test_unset_secret_env_raises_connect_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

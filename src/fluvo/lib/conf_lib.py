@@ -152,6 +152,48 @@ def _read_config_file(config_file: str) -> dict[str, Any]:
     return dict(config["Connection"])
 
 
+def get_server_workers(config: str | dict[str, Any]) -> int | None:
+    """Read the optional ``server_workers`` hint from a connection config.
+
+    This is a Fluvo-only hint (how many worker processes the Odoo server runs),
+    not an odoolib connection parameter, so it is ignored when opening the
+    connection; it lets the importer warn when ``--worker`` is set higher than
+    the server can serve. It lives in the ``[Connection]`` section of a config
+    file, or as a key of an inline config dict.
+
+    Args:
+        config: The connection config file path, or a resolved config dict.
+
+    Returns:
+        int | None: The positive worker count, or None when the hint is absent,
+        empty or not a positive integer (a bad value is ignored, not fatal).
+    """
+    try:
+        if isinstance(config, dict):
+            raw = config.get("server_workers")
+            # A --protocol override wraps the path as {"_config_file": path,
+            # "protocol": ...} without copying the hint, so fall back to the file.
+            if raw in (None, "") and config.get("_config_file"):
+                return get_server_workers(str(config["_config_file"]))
+        else:
+            section = configparser.ConfigParser()
+            if not section.read(config):
+                return None
+            raw = section["Connection"].get("server_workers")
+    except (configparser.Error, KeyError):
+        return None
+    if raw in (None, ""):
+        return None
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        log.warning(
+            f"Ignoring non-integer 'server_workers' in the connection: {raw!r}."
+        )
+        return None
+    return value if value > 0 else None
+
+
 def get_connection_from_config(config_file: str | dict[str, Any]) -> Any:
     """Reads a config file and returns an Odoo connection.
 

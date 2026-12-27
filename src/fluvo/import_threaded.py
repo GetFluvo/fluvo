@@ -234,6 +234,32 @@ def _record_counts(
 # Default maximum batch size in bytes (5MB)
 DEFAULT_MAX_BATCH_BYTES = 5 * 1024 * 1024
 
+# --worker guard, part 2 (#H7): transient-error patterns that specifically point
+# at more client workers than the Odoo server can serve — timeouts, refused/aborted
+# connections, pool exhaustion. The 5xx/overload and reset/closed/broken-pipe
+# patterns are already caught as "server overload" at the batch handler, so they
+# need not be repeated here; DB contention (deadlock/serialize) has a different
+# cause and is deliberately excluded.
+# Transient error patterns that point specifically at connection/worker pressure
+# (too many client workers for the server), as opposed to database contention or
+# a one-off server hiccup. Bare "timeout"/"timed out"/"read timeout" are left out
+# on purpose: a client read-timeout is counted in its own handler, while a DB
+# "lock wait timeout" matches "timeout" yet is contention, not worker pressure, so
+# counting it here would misattribute the cause.
+_WORKER_PRESSURE_PATTERNS = frozenset(
+    {
+        "connection refused",
+        "connection aborted",
+        "network unreachable",
+        "name resolution failed",
+        "remotedisconnected",
+        "connectionerror",
+        "connection pool",
+        "too many connections",
+        "poolerror",
+    }
+)
+
 
 def _estimate_payload_size(data: Any) -> int:
     """Estimate the size in bytes of data when serialized for RPC.
@@ -2164,6 +2190,10 @@ def _execute_load_batch(  # noqa: C901
     # the rows into record-by-record isolation — correct, but otherwise invisible
     # until you read the log. Counted here and surfaced in the run summary.
     fallback_records = 0
+    # --worker guard, part 2 (#H7): connection/overload pressure events seen while
+    # loading this batch. Aggregated across batches like fallback_records and
+    # surfaced so the importer can name --worker as the likely cause.
+    connection_errors = 0
     chunk_size = len(lines_to_process)
 
     # Track retry attempts for serialization errors to prevent infinite retries
@@ -2565,6 +2595,11 @@ def _execute_load_batch(  # noqa: C901
                     f"{batch_number}; recording them to the fail file (server commit "
                     "status unknown, re-run to reconcile)."
                 )
+                # --worker guard, part 2 (#H7): a client read-timeout is the main
+                # symptom of too many client workers saturating the server, and it
+                # is handled here (before the general tally below), so it must be
+                # counted here too or the guard never fires on its own signal.
+                connection_errors += 1
                 for line in valid_chunk:
                     aggregated_failed_lines.append(
                         [
@@ -2639,6 +2674,13 @@ def _execute_load_batch(  # noqa: C901
                 "server closed connection",
             )
             is_server_overload = error_pattern in server_error_patterns
+
+            # --worker guard, part 2 (#H7): tally the connection/overload pressure
+            # events that point at too many client workers for the server.
+            if is_transient and (
+                is_server_overload or error_pattern in _WORKER_PRESSURE_PATTERNS
+            ):
+                connection_errors += 1
 
             if is_server_overload:
                 # Adaptive throttling with exponential backoff.
@@ -2764,6 +2806,7 @@ def _execute_load_batch(  # noqa: C901
         "failed_lines": aggregated_failed_lines,
         "success": True,
         "fallback_records": fallback_records,
+        "connection_errors": connection_errors,
     }
 
 
@@ -3080,6 +3123,7 @@ def _run_threaded_pass(  # noqa: C901
         "failed_writes": [],
         "successful_writes": 0,
         "fallback_records": 0,
+        "connection_errors": 0,
     }
     consecutive_failures = 0
     successful_batches = 0
@@ -3117,6 +3161,7 @@ def _run_threaded_pass(  # noqa: C901
                 aggregated["failed_writes"].extend(result.get("failed_writes", []))
                 aggregated["successful_writes"] += result.get("successful_writes", 0)
                 aggregated["fallback_records"] += result.get("fallback_records", 0)
+                aggregated["connection_errors"] += result.get("connection_errors", 0)
                 failed_lines = result.get("failed_lines", [])
                 if failed_lines:
                     aggregated["failed_lines"].extend(failed_lines)
@@ -3360,6 +3405,7 @@ def _orchestrate_streaming_pass_1(  # noqa: C901
     combined_id_map: dict[str, int] = {}
     combined_failed_lines: list[list[Any]] = []
     combined_fallback_records = 0
+    combined_connection_errors = 0
     aborted = False
     header: list[str] | None = None
     unique_id_field_index: int | None = None
@@ -3430,6 +3476,7 @@ def _orchestrate_streaming_pass_1(  # noqa: C901
                     if result:
                         combined_id_map.update(result.get("id_map", {}))
                         combined_fallback_records += result.get("fallback_records", 0)
+                        combined_connection_errors += result.get("connection_errors", 0)
                         batch_failed = result.get("failed_lines", [])
                         combined_failed_lines.extend(batch_failed)
                         # Persist failures to the fail file so streamed rows that
@@ -3461,6 +3508,7 @@ def _orchestrate_streaming_pass_1(  # noqa: C901
         "id_map": combined_id_map,
         "failed_lines": combined_failed_lines,
         "fallback_records": combined_fallback_records,
+        "connection_errors": combined_connection_errors,
     }
 
 
@@ -4320,6 +4368,7 @@ def import_data(  # noqa: C901
         "updated_relations": updates_made,
         "id_map": id_map,
         "fallback_records": pass_1_results.get("fallback_records", 0),
+        "connection_errors": pass_1_results.get("connection_errors", 0),
     }
     if line_rows:
         stats["line_rows"] = line_rows

@@ -603,6 +603,163 @@ def test_run_import_sort_strategy(
     assert mock_import_data.call_args.kwargs["file_csv"] == str(sorted_file)
 
 
+def _run_import_basic(tmp_path: Path, config: str, worker: int) -> None:
+    """Drive run_import's success path with everything downstream mocked."""
+    source_file = tmp_path / "source.csv"
+    source_file.touch()
+    run_import(
+        config=config,
+        filename=str(source_file),
+        model="res.partner",
+        deferred_fields=None,
+        auto_defer=False,
+        unique_id_field=None,
+        no_preflight_checks=False,
+        headless=True,
+        worker=worker,
+        batch_size=100,
+        skip=0,
+        fail=False,
+        separator=";",
+        ignore=None,
+        context={},
+        encoding="utf-8",
+        o2m=False,
+        groupby=None,
+    )
+
+
+@patch("fluvo.importer.import_threaded.import_data")
+@patch("fluvo.importer._run_preflight_checks", return_value=True)
+def test_run_import_warns_when_worker_exceeds_server_workers(
+    mock_preflight: MagicMock,
+    mock_import_data: MagicMock,
+    tmp_path: Path,
+    caplog: Any,
+) -> None:
+    """A connection declaring server_workers warns before a higher --worker run."""
+    conf = tmp_path / "prod.conf"
+    conf.write_text("[Connection]\nhostname = h\nserver_workers = 2\n")
+    mock_import_data.return_value = (True, {"total_records": 1})
+
+    with caplog.at_level("WARNING"):
+        _run_import_basic(tmp_path, str(conf), worker=8)
+    assert any(
+        "server runs 2 worker" in r.message and "--worker" in r.message
+        for r in caplog.records
+    )
+
+
+@patch("fluvo.importer.import_threaded.import_data")
+@patch("fluvo.importer._run_preflight_checks", return_value=True)
+def test_run_import_no_worker_warning_within_server_capacity(
+    mock_preflight: MagicMock,
+    mock_import_data: MagicMock,
+    tmp_path: Path,
+    caplog: Any,
+) -> None:
+    """No pre-run warning when --worker is within the declared server capacity."""
+    conf = tmp_path / "prod.conf"
+    conf.write_text("[Connection]\nhostname = h\nserver_workers = 8\n")
+    mock_import_data.return_value = (True, {"total_records": 1})
+
+    with caplog.at_level("WARNING"):
+        _run_import_basic(tmp_path, str(conf), worker=4)
+    assert not any("server_workers" in r.message for r in caplog.records)
+
+
+@patch("fluvo.importer.import_threaded.import_data")
+@patch("fluvo.importer._run_preflight_checks", return_value=True)
+def test_run_import_warns_on_repeated_connection_errors(
+    mock_preflight: MagicMock,
+    mock_import_data: MagicMock,
+    tmp_path: Path,
+    caplog: Any,
+) -> None:
+    """Repeated connection/overload errors with >1 worker name --worker as cause."""
+    mock_import_data.return_value = (
+        True,
+        {"total_records": 100, "connection_errors": 9},
+    )
+    with caplog.at_level("WARNING"):
+        _run_import_basic(tmp_path, "dummy.conf", worker=4)
+    assert any(
+        "--worker" in r.message and "connection/overload" in r.message
+        for r in caplog.records
+    )
+
+
+@patch("fluvo.importer.import_threaded.import_data")
+@patch("fluvo.importer._run_preflight_checks", return_value=True)
+def test_run_import_no_connection_warning_for_a_single_worker(
+    mock_preflight: MagicMock,
+    mock_import_data: MagicMock,
+    tmp_path: Path,
+    caplog: Any,
+) -> None:
+    """A single-worker run never blames --worker, however many blips occur."""
+    mock_import_data.return_value = (
+        True,
+        {"total_records": 100, "connection_errors": 50},
+    )
+    with caplog.at_level("WARNING"):
+        _run_import_basic(tmp_path, "dummy.conf", worker=1)
+    assert not any("connection/overload" in r.message for r in caplog.records)
+
+
+@patch("fluvo.importer.import_threaded.import_data")
+@patch("fluvo.importer._run_preflight_checks", return_value=True)
+def test_fail_mode_never_blames_worker_count(
+    mock_preflight: MagicMock,
+    mock_import_data: MagicMock,
+    tmp_path: Path,
+    caplog: Any,
+) -> None:
+    """--fail forces one connection, so neither guard may blame --worker (#H7)."""
+    source = tmp_path / "source.csv"
+    source.write_text("id;name\n1;x\n")
+    fail_file = tmp_path / "source_res_partner_fail.csv"
+    fail_file.write_text("id;name;_ERROR_REASON\n1;x;boom\n")
+    mock_import_data.return_value = (
+        True,
+        {"total_records": 1, "connection_errors": 50},
+    )
+
+    with caplog.at_level("WARNING"):
+        run_import(
+            config={"server_workers": 2},
+            filename=str(source),
+            model="res.partner",
+            deferred_fields=None,
+            auto_defer=False,
+            unique_id_field=None,
+            no_preflight_checks=False,
+            headless=True,
+            worker=8,
+            batch_size=100,
+            skip=0,
+            fail=True,
+            separator=";",
+            ignore=None,
+            context={},
+            encoding="utf-8",
+            o2m=False,
+            groupby=None,
+        )
+    assert not any("server runs 2 worker" in r.message for r in caplog.records)
+    assert not any("connection/overload" in r.message for r in caplog.records)
+
+
+def test_worker_pressure_patterns_are_all_transient() -> None:
+    """Counting hinges on these being TRANSIENT; guard against a reclassification."""
+    from fluvo.import_threaded import _WORKER_PRESSURE_PATTERNS
+    from fluvo.lib import retry as retry_lib
+
+    for pattern in _WORKER_PRESSURE_PATTERNS:
+        category, _ = retry_lib.categorize_error(f"RPC error: {pattern} occurred")
+        assert category == retry_lib.ErrorCategory.TRANSIENT, pattern
+
+
 @patch("fluvo.importer.import_threaded.import_data")
 @patch("fluvo.importer._run_preflight_checks", return_value=True)
 def test_run_import_summary_reports_throughput(

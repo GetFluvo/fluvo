@@ -66,7 +66,7 @@ PYPROJECT_FILENAME = "pyproject.toml"
 
 # Keys an inline entry may carry. A secret is referenced by *_env (the name of an
 # environment variable), never inlined.
-_INLINE_OPTIONAL = {"port", "protocol", "user_agent"}
+_INLINE_OPTIONAL = {"port", "protocol", "user_agent", "server_workers"}
 _INLINE_REQUIRED = {"hostname", "database", "login"}
 _SECRET_ENV_KEYS = {"password_env", "api_key_env"}
 # An argv list that prints the secret: one fetch per connection, for runs that

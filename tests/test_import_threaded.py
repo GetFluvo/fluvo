@@ -214,6 +214,47 @@ class TestExecuteLoadBatch:
             "Reducing chunk size to 1."
         )
 
+    def test_client_read_timeout_is_counted_as_a_connection_error(self) -> None:
+        """A client read-timeout must tally as worker pressure (#H7), not vanish.
+
+        The read-timeout branch records the rows to the fail file and ``continue``s
+        before the general tally, so it has to count there itself; otherwise the
+        --worker guard never fires on its own main symptom.
+        """
+        mock_model = MagicMock()
+        mock_model.load.side_effect = Exception("Read timed out. (read timeout=60)")
+        thread_state = {
+            "model": mock_model,
+            "progress": MagicMock(),
+            "unique_id_field_index": 0,
+            "ignore_list": [],
+        }
+        result = _execute_load_batch(
+            thread_state, [["rec1", "A"], ["rec2", "B"]], ["id", "name"], 1
+        )
+        assert result["connection_errors"] == 1
+        # The rows are not silently lost; they land in the fail file for reconcile.
+        assert len(result["failed_lines"]) == 2
+
+    def test_a_database_lock_timeout_is_not_counted_as_worker_pressure(self) -> None:
+        """A DB lock-wait timeout is contention, not too many workers (#H7)."""
+        mock_model = MagicMock()
+        mock_model.load.side_effect = Exception(
+            "Lock wait timeout exceeded; try restarting transaction"
+        )
+        thread_state = {
+            "model": mock_model,
+            "progress": MagicMock(),
+            "unique_id_field_index": 0,
+            "ignore_list": [],
+        }
+        with patch("fluvo.import_threaded._create_batch_individually") as fallback:
+            fallback.return_value = {"id_map": {}, "failed_lines": []}
+            result = _execute_load_batch(
+                thread_state, [["rec1", "A"]], ["id", "name"], 1
+            )
+        assert result["connection_errors"] == 0
+
     @patch("fluvo.import_threaded.time.sleep")
     @patch("fluvo.import_threaded._create_batch_individually")
     def test_batch_scales_down_on_gateway_error(

@@ -9,7 +9,53 @@ from fluvo.lib.conf_lib import (
     _read_config_file,
     get_connection_from_config,
     get_connection_from_dict,
+    get_server_workers,
 )
+
+
+# --- Tests for the optional server_workers hint (#H7) ---
+def test_get_server_workers_from_file(tmp_path: Path) -> None:
+    """The hint is read from the [Connection] section of a config file."""
+    conf = tmp_path / "prod.conf"
+    conf.write_text("[Connection]\nhostname = h\nserver_workers = 4\n")
+    assert get_server_workers(str(conf)) == 4
+
+
+def test_get_server_workers_from_dict() -> None:
+    """The hint is read from an inline config dict."""
+    assert get_server_workers({"hostname": "h", "server_workers": "6"}) == 6
+    assert get_server_workers({"hostname": "h", "server_workers": 2}) == 2
+
+
+def test_get_server_workers_absent_is_none(tmp_path: Path) -> None:
+    """No hint (or no file) yields None rather than a default."""
+    conf = tmp_path / "prod.conf"
+    conf.write_text("[Connection]\nhostname = h\n")
+    assert get_server_workers(str(conf)) is None
+    assert get_server_workers({"hostname": "h"}) is None
+    assert get_server_workers(str(tmp_path / "missing.conf")) is None
+
+
+def test_get_server_workers_bad_value_is_none() -> None:
+    """A non-positive or non-integer value is ignored, not fatal."""
+    assert get_server_workers({"server_workers": "lots"}) is None
+    assert get_server_workers({"server_workers": "0"}) is None
+    assert get_server_workers({"server_workers": "-3"}) is None
+
+
+def test_get_server_workers_reads_the_file_behind_a_protocol_override(
+    tmp_path: Path,
+) -> None:
+    """A --protocol wrapper is {"_config_file": path, "protocol": ...} (#H7).
+
+    The hint still lives in the file, so the pre-run guard must not go silent
+    just because the CLI wrapped the path to carry a protocol override.
+    """
+    conf = tmp_path / "prod.conf"
+    conf.write_text("[Connection]\nhostname = h\nserver_workers = 3\n")
+    assert get_server_workers({"_config_file": str(conf), "protocol": "jsonrpc"}) == 3
+    # An inline value still wins over the file when both are present.
+    assert get_server_workers({"_config_file": str(conf), "server_workers": 9}) == 9
 
 
 # --- Tests for file-based configuration ---
