@@ -902,12 +902,31 @@ def _build_differences(
         hits = matched.filter(~equal[i])
         if hits.is_empty():
             continue
+        source_value: pl.Expr = pl.col(f"s_r{i}")
+        target_value: pl.Expr = pl.col(f"t_r{i}")
+        if spec.id_field is not None:
+            # A relation can differ on identity while its labels read the same
+            # (two distinct records both shown as "Sales"). Reported as the bare
+            # labels that is a baffling "Sales -> Sales"; so where the labels match
+            # and an external id is present, show the id that actually differs.
+            same_label = pl.col(f"s_r{i}") == pl.col(f"t_r{i}")
+            s_id, t_id = pl.col(f"s_x{i}"), pl.col(f"t_x{i}")
+            source_value = (
+                pl.when(same_label & (s_id.fill_null("") != ""))
+                .then(pl.col(f"s_r{i}") + pl.lit(" [") + s_id + pl.lit("]"))
+                .otherwise(pl.col(f"s_r{i}"))
+            )
+            target_value = (
+                pl.when(same_label & (t_id.fill_null("") != ""))
+                .then(pl.col(f"t_r{i}") + pl.lit(" [") + t_id + pl.lit("]"))
+                .otherwise(pl.col(f"t_r{i}"))
+            )
         parts.append(
             hits.select(
                 *[pl.col(f"s_k{j}").alias(name) for j, name in enumerate(key_names)],
                 pl.lit(spec.name).alias("field"),
-                pl.col(f"s_r{i}").alias("source_value"),
-                pl.col(f"t_r{i}").alias("target_value"),
+                source_value.alias("source_value"),
+                target_value.alias("target_value"),
                 pl.col(f"s_n{i}").alias("source_normalised"),
                 pl.col(f"t_n{i}").alias("target_normalised"),
                 pl.col("t_row").alias("target_row"),
@@ -1591,6 +1610,38 @@ def _create_xmlid(model: str, key_values: list[str]) -> str:
     return f"__import__.fluvo_{model.replace('.', '_')}_{slug}_{digest}"
 
 
+def _fixable_relation_ids(
+    written: pl.DataFrame, specs: list[FieldSpec]
+) -> dict[str, str]:
+    """Which relation fields the fix writes by external id, mapped name -> id col.
+
+    A relation compared on its external id is written as ``field/id`` (the
+    source's stable xmlid) rather than its label: an id-only difference (same
+    label, different record) cannot be closed by writing the label back — Odoo
+    would match the label to the target's own record and change nothing. But an
+    empty ``field/id`` would *clear* the relation, so a field is written by id
+    only when every row the fix writes carries a real xmlid for it (not blank, not
+    a synthetic ``__export__``/``__import__`` id); otherwise the label is kept and
+    that field's id-only differences stay open for review.
+
+    Args:
+        written: The source rows the fix will write (updates and creates).
+        specs: The compared field specs.
+
+    Returns:
+        dict[str, str]: For each field written by id, its name mapped to its
+        ``field/id`` column; fields kept on the label are absent.
+    """
+    id_for: dict[str, str] = {}
+    for s in specs:
+        if s.id_field and s.id_field in written.columns and written.height:
+            col = written[s.id_field].cast(pl.String, strict=False).fill_null("")
+            real = (col != "") & ~col.str.contains(r"__export__\.|__import__\.")
+            if bool(real.all()):
+                id_for[s.name] = s.id_field
+    return id_for
+
+
 def build_fix_frame(
     result: CompareResult,
     target: pl.DataFrame,
@@ -1620,6 +1671,10 @@ def build_fix_frame(
       since a new record needs them.
     * A source database id is never written: ``.id``-style columns are dropped,
       because an id from one database means nothing in another.
+    * A relation compared on its external id is written as ``field/id`` (the
+      source's xmlid), not its label, so an id-only difference actually updates on
+      import — but only when every written row has a real xmlid for it, since an
+      empty ``field/id`` would clear the relation. Otherwise the label is kept.
 
     ``_ACTION`` says which kind each row is; ``_APPLY`` (default ``1``) lets a
     reviewer switch a row off. ``fluvo import`` honours and drops both.
@@ -1658,7 +1713,29 @@ def build_fix_frame(
     specs = [f for f in fields if not f.name.endswith("/.id") and f.name != ".id"]
     key_names = [k for k in key if not k.endswith("/.id") and k != ".id"]
     key_specs = {s.name: s for s in fields}
-    value_cols = list(dict.fromkeys(key_names + [s.name for s in specs]))
+
+    rows = (
+        result.differences.select("target_row", "source_row").unique(
+            subset=["target_row"], keep="first", maintain_order=True
+        )
+        if not result.differences.is_empty()
+        else None
+    )
+    src_rows = rows["source_row"].to_list() if rows is not None else []
+
+    written_parts = [source[src_rows]] if src_rows else []
+    if include_creates and result.only_in_source.height:
+        written_parts.append(result.only_in_source)
+    written = (
+        pl.concat(written_parts, how="vertical_relaxed")
+        if written_parts
+        else source.head(0)
+    )
+    id_for = _fixable_relation_ids(written, specs)
+
+    value_cols = list(
+        dict.fromkeys(key_names + [id_for.get(s.name, s.name) for s in specs])
+    )
 
     def values() -> list[pl.Expr]:
         out = []
@@ -1668,11 +1745,7 @@ def build_fix_frame(
         return out
 
     parts: list[pl.DataFrame] = []
-    if not result.differences.is_empty():
-        rows = result.differences.select("target_row", "source_row").unique(
-            subset=["target_row"], keep="first", maintain_order=True
-        )
-        src_rows = rows["source_row"].to_list()
+    if rows is not None:
         tgt_rows = rows["target_row"].to_list()
         addr = _address_rows(target[tgt_rows], column, both)
         upd = source[src_rows].select(values())
