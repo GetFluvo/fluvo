@@ -1047,14 +1047,27 @@ def read_source_odoo(
     Returns:
         pl.DataFrame: All columns as ``String``.
     """
-    return _export_frame(
+    fields = list(dict.fromkeys(fields))
+    # A compare only reads the source, so it must never fall to Odoo's
+    # ``export_data``: with an ``id`` (e.g. ``--key id``) or a ``field/id`` in the
+    # header, ``export_data`` *creates and stores* ``__export__`` ids in the
+    # source's ir.model.data, which is usually production. Requesting ``.id``
+    # forces the read path, which enriches any external id read-only; it is a mode
+    # lever only and is dropped again. Display sub-fields that cannot ride the read
+    # path are refused up front by :func:`run_compare`, so the lever is always
+    # safe to add here.
+    added_id = ".id" not in fields
+    frame = _export_frame(
         config,
         model,
-        list(dict.fromkeys(fields)),
+        [*fields, ".id"] if added_id else fields,
         domain=domain,
         context=context,
         side="source Odoo",
     )
+    if added_id and ".id" in frame.columns:
+        frame = frame.drop(".id")
+    return frame
 
 
 def apply_company_map(
@@ -1842,6 +1855,40 @@ def run_compare(  # noqa: C901
             f"Model '{model}' has no field(s) {unknown}. Check the spelling, or use "
             "--map to pair the spreadsheet's column with the Odoo field."
         )
+    # A compare only ever reads Odoo. The read path resolves a relation's display
+    # label from the bare field and its external id from ``field/id``; anything
+    # else about a relation can ride only Odoo's ``export_data``, which mints and
+    # stores ``__export__`` ids in the instance. Refuse those shapes up front — for
+    # a file source, a source connection and the target alike — so no comparison
+    # path can write to either database. ``requested`` is de-duplicated so a column
+    # used as both a key and a field is named once, not twice, in the error.
+    requested = list(dict.fromkeys(key_names + field_names))
+    # A nested path such as ``parent_id/country_id/id`` would otherwise be read
+    # silently as the one-step ``parent_id/id`` — a wrong answer, not a write — so
+    # refuse it rather than compare the wrong column.
+    nested_subfields = [n for n in requested if n.count("/") >= 2]
+    if nested_subfields:
+        raise CompareError(
+            f"compare reads Odoo read-only and cannot resolve the nested relation "
+            f"path(s) {nested_subfields}: only a single-step external id such as "
+            f"'{nested_subfields[0].split('/')[0]}/id' can be read without writing "
+            f"to the instance. Compare the top-level relation field instead."
+        )
+    # A display sub-field such as ``country_id/name`` (and, for a many2many, the
+    # bare field only yields database ids — ``field/id`` yields the external ids).
+    display_subfields = [
+        n
+        for n in requested
+        if "/" in n and not n.endswith("/id") and not n.endswith("/.id")
+    ]
+    if display_subfields:
+        raise CompareError(
+            f"compare reads Odoo read-only and cannot resolve the relation "
+            f"sub-field(s) {display_subfields} without writing export ids to the "
+            f"instance. Compare the relation field itself (a many2one shows its "
+            f"display label; a many2many shows its members' database ids), or "
+            f"'{display_subfields[0].split('/')[0]}/id' for its external id."
+        )
 
     if against_connection is not None:
         _source_fields_check(
@@ -1863,19 +1910,13 @@ def run_compare(  # noqa: C901
     source = apply_company_map(source, company_map or {}, model, odoo_fields)
 
     # 'id' is exported alongside so a fix file can address each record, even when
-    # the user did not ask for it. '.id' goes with it: when a selection or binary
-    # field forces Fluvo's read-based export, a lone 'id' comes back as the
-    # *database* id, and a fix file carrying that would create duplicates rather
-    # than update. Asking for '.id' too triggers the xml-id enrichment, so 'id'
-    # stays an external id in both export modes. It cannot be mixed with
-    # non-xmlid relational sub-fields, so in that case it is left out and
-    # :func:`build_fix_frame` falls back to the database id.
-    export_fields = ["id", *key_names, *field_names]
-    mixes_subfields = any(
-        "/" in f and not f.endswith("/id") for f in key_names + field_names
-    )
-    if not mixes_subfields:
-        export_fields.insert(1, ".id")
+    # the user did not ask for it, and '.id' with it: '.id' forces Fluvo's
+    # read-based export, which never writes to the target (Odoo's 'export_data'
+    # would mint '__export__' ids), and triggers the xml-id enrichment that keeps
+    # 'id' an external id rather than the database id a fix file must not carry.
+    # Display sub-fields that cannot ride the read path are refused up front, so
+    # '.id' is always safe to add.
+    export_fields = ["id", ".id", *key_names, *field_names]
     export_fields = list(dict.fromkeys(export_fields))
     reporter.on_phase("reading target")
     target = _export_frame(

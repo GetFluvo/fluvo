@@ -123,6 +123,87 @@ def test_two_live_instances_report_only_the_real_drift(
     assert result.stats.identical_records == len(_SHARED) - 1
 
 
+def _all_export_ids(rpc_side: Any) -> int:
+    """Count every ``__export__`` ir.model.data row — a compare must mint none."""
+    return A.count(rpc_side, "ir.model.data", [["module", "=", "__export__"]])
+
+
+def test_a_compare_mints_no_export_ids_in_the_source(
+    conn_config_source: dict[str, Any],
+    conn_config: dict[str, Any],
+    rpc_source: Any,
+    rpc: Any,
+) -> None:
+    """A compare only reads, so it must never write ids into either instance.
+
+    Odoo's ``export_data`` mints and stores an ``__export__`` id in ir.model.data
+    for every exported record that has none — a silent write to what is usually
+    production. With ``--key id`` the records are matched on that external id,
+    which is exactly where ``export_data`` would be reached, on the source and the
+    target alike. Both reads are forced onto the read path instead, so neither
+    instance's ir.model.data row count moves.
+    """
+    orphans = ["o2o_orphan_1", "o2o_orphan_2", "o2o_orphan_3"]
+    for rpc_side in (rpc_source, rpc):
+        partner = rpc_side.get_model(MODEL)
+        for ref in orphans:
+            # A direct create, unlike a load, leaves the record without an xml-id.
+            partner.create({"name": f"{PREFIX} {ref}", "ref": ref})
+
+    before_src = _all_export_ids(rpc_source)
+    before_tgt = _all_export_ids(rpc)
+    run_compare(
+        config=conn_config,
+        model=MODEL,
+        file=None,
+        key="id",
+        against_connection=conn_config_source,
+        fields="name",
+        domain=[["ref", "in", orphans]],
+        options=CompareOptions(locale=DUTCH, date_order="dmy"),
+        fmt="table",
+    )
+    assert _all_export_ids(rpc_source) == before_src, "the source was written to"
+    assert _all_export_ids(rpc) == before_tgt, "the target was written to"
+
+
+def test_comparing_a_relation_id_mints_no_ids_for_the_related_records(
+    conn_config_source: dict[str, Any],
+    conn_config: dict[str, Any],
+    rpc_source: Any,
+    rpc: Any,
+) -> None:
+    """A ``field/id`` compare must not mint ids for the *related* records either.
+
+    Reading ``category_id/id`` with ``export_data`` would mint an ``__export__``
+    id for every related tag that has none — here a tag created directly on the
+    source, with no xml-id. The read path enriches external ids read-only, so the
+    tag is left without one rather than written.
+    """
+    tags = rpc_source.get_model("res.partner.category")
+    tag = tags.create({"name": f"{PREFIX} idtag"})
+    rpc_source.get_model(MODEL).create(
+        {"name": f"{PREFIX} 0040", "ref": "0040", "category_id": [(6, 0, [tag])]}
+    )
+    rpc.get_model(MODEL).create({"name": f"{PREFIX} 0040", "ref": "0040"})
+
+    before_src = _all_export_ids(rpc_source)
+    before_tgt = _all_export_ids(rpc)
+    run_compare(
+        config=conn_config,
+        model=MODEL,
+        file=None,
+        key="ref",
+        against_connection=conn_config_source,
+        fields="category_id/id",
+        domain=[["ref", "=", "0040"]],
+        options=CompareOptions(locale=DUTCH, date_order="dmy"),
+        fmt="table",
+    )
+    assert _all_export_ids(rpc_source) == before_src, "a related id was minted"
+    assert _all_export_ids(rpc) == before_tgt, "a related id was minted in the target"
+
+
 def test_a_fix_file_from_the_source_instance_closes_the_difference(
     conn_config_source: dict[str, Any],
     conn_config: dict[str, Any],

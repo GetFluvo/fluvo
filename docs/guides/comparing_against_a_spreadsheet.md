@@ -178,6 +178,15 @@ than compared against nothing — the two schemas differing is exactly what you 
 trying to find out about. A field whose *type* differs between the instances is
 compared as the target's type, with a warning.
 
+A relation is compared by naming the field itself or its external id
+(`country_id/id`). The bare field reads differently by kind: a many2one shows its
+display label (`country_id`), a many2many shows its members' database ids — so
+for a many2many, compare `tag_ids/id` to match on identity across instances. A
+display sub-field such as `country_id/name`, and a nested path such as
+`parent_id/country_id/id`, are refused: they can be read only through the
+write-prone export path (a nested path would otherwise be read silently as the
+wrong, one-step column), and `field/id` already gives a stable identity.
+
 ## Then fixing
 
 ```bash
