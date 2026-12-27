@@ -1037,7 +1037,10 @@ def apply_column_map(df: pl.DataFrame, mapping: dict[str, str]) -> pl.DataFrame:
         pl.DataFrame: The renamed frame.
 
     Raises:
-        CompareError: If a mapped column is not present.
+        CompareError: If a mapped column is not present, if two columns are
+            mapped to one field, or if a target field collides with a column the
+            file already has (both of which would make ``rename`` fail with an
+            opaque ``polars`` ``DuplicateError``).
     """
     missing = [c for c in mapping if c not in df.columns]
     if missing:
@@ -1045,6 +1048,31 @@ def apply_column_map(df: pl.DataFrame, mapping: dict[str, str]) -> pl.DataFrame:
             f"--map refers to column(s) {missing}, which the file does not have. "
             f"It has: {sorted(df.columns)}."
         )
+
+    # Two sources mapped to one field: rename would create duplicate columns.
+    by_target: dict[str, list[str]] = {}
+    for source, target in mapping.items():
+        by_target.setdefault(target, []).append(source)
+    collisions = {t: s for t, s in by_target.items() if len(s) > 1}
+    if collisions:
+        target, sources = next(iter(collisions.items()))
+        quoted = ", ".join(f"'{s}'" for s in sources)
+        raise CompareError(
+            f"--map points two columns ({quoted}) at the same field '{target}'. "
+            f"Map only one column to each field."
+        )
+
+    # A target field that is already a column the file keeps (i.e. not itself
+    # renamed away) would collide with it after the rename.
+    renamed_away = set(mapping)
+    for source, target in mapping.items():
+        if target != source and target in df.columns and target not in renamed_away:
+            raise CompareError(
+                f"--map would produce two columns called '{target}' "
+                f"('{target}' and '{source}'). Drop one of them from the file, "
+                f"or map only one column to each field."
+            )
+
     return df.rename(mapping)
 
 

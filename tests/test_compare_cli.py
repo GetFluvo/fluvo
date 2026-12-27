@@ -150,6 +150,38 @@ def test_malformed_map_is_rejected(tmp_path: Path) -> None:
     assert "Sheet Column=odoo_field" in invocation.output
 
 
+def test_map_onto_an_existing_column_exits_one_with_a_panel(tmp_path: Path) -> None:
+    """A --map clash is a CompareError panel + exit 1, not a polars traceback.
+
+    run_compare is left unstubbed on purpose: apply_column_map runs before the
+    Odoo connection, so the real clash is reached without a live server.
+    """
+    connection = tmp_path / "connection.conf"
+    connection.write_text("[Connection]\n", encoding="utf-8")
+    source = tmp_path / "rows.csv"
+    source.write_text("ref;name;Customer name\nA1;Acme;Acme\n", encoding="utf-8")
+    runner = CliRunner()
+    invocation = runner.invoke(
+        __main__.cli,
+        [
+            "compare",
+            "--connection-file",
+            str(connection),
+            "--model",
+            "res.partner",
+            "--file",
+            str(source),
+            "--key",
+            "ref",
+            "--map",
+            "Customer name=name",
+        ],
+    )
+    assert invocation.exit_code == 1, invocation.output
+    assert "two columns called 'name'" in invocation.output
+    assert "Traceback" not in invocation.output
+
+
 def test_malformed_domain_is_rejected(tmp_path: Path) -> None:
     """A domain that is not a list literal fails before any connection is made."""
     invocation, run_compare = _invoke(tmp_path, "--domain", "not-a-domain")
