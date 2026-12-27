@@ -8,6 +8,7 @@ for import operations, distinguishing between:
 """
 
 import random
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -78,15 +79,16 @@ TRANSIENT_ERROR_PATTERNS = [
     "connection aborted",
     "remotedisconnected",
     "connectionerror",
-    # Server overload
-    "502",
-    "503",
-    "504",
+    # Server overload. The bare gateway status codes (502/503/504) are matched
+    # by ``_HTTP_OVERLOAD_RE`` below, not as substrings: a substring "503" also
+    # lives inside ids and amounts ("account 150300"), which misread a permanent
+    # data error as a transient and triggered a chunk-halving retry storm.
     "bad gateway",
     "service unavailable",
     "gateway timeout",
     "server busy",
     "too many requests",
+    "too many clients",
     "rate limit",
     # Server crash / empty response (common with single worker)
     "jsondecode",
@@ -176,6 +178,12 @@ RECOVERABLE_ERROR_PATTERNS = [
 ]
 
 
+#: Matches a 502/503/504 gateway status code only when it is not embedded in a
+#: longer number, so an id or amount such as ``account 150300`` (which contains
+#: "503") is never read as a server-overload transient.
+_HTTP_OVERLOAD_RE = re.compile(r"(?<!\d)(50[234])(?!\d)")
+
+
 def categorize_error(error: str) -> tuple[ErrorCategory, str]:
     """Categorize an error message into transient, permanent, or recoverable.
 
@@ -191,6 +199,12 @@ def categorize_error(error: str) -> tuple[ErrorCategory, str]:
     for pattern in TRANSIENT_ERROR_PATTERNS:
         if pattern in error_lower:
             return ErrorCategory.TRANSIENT, pattern
+
+    # A bare gateway status code (502/503/504) with no accompanying text, matched
+    # on a digit boundary so it is a real status and not part of a longer number.
+    code = _HTTP_OVERLOAD_RE.search(error_lower)
+    if code:
+        return ErrorCategory.TRANSIENT, code.group(1)
 
     # Check recoverable patterns
     for pattern in RECOVERABLE_ERROR_PATTERNS:

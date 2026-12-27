@@ -7,6 +7,7 @@ data into an Odoo instance.
 import ast
 import concurrent.futures
 import csv
+import re
 import sys
 import time
 import traceback
@@ -234,31 +235,76 @@ def _record_counts(
 # Default maximum batch size in bytes (5MB)
 DEFAULT_MAX_BATCH_BYTES = 5 * 1024 * 1024
 
-# --worker guard, part 2 (#H7): transient-error patterns that specifically point
-# at more client workers than the Odoo server can serve — timeouts, refused/aborted
-# connections, pool exhaustion. The 5xx/overload and reset/closed/broken-pipe
-# patterns are already caught as "server overload" at the batch handler, so they
-# need not be repeated here; DB contention (deadlock/serialize) has a different
-# cause and is deliberately excluded.
-# Transient error patterns that point specifically at connection/worker pressure
-# (too many client workers for the server), as opposed to database contention or
-# a one-off server hiccup. Bare "timeout"/"timed out"/"read timeout" are left out
-# on purpose: a client read-timeout is counted in its own handler, while a DB
-# "lock wait timeout" matches "timeout" yet is contention, not worker pressure, so
-# counting it here would misattribute the cause.
-_WORKER_PRESSURE_PATTERNS = frozenset(
-    {
-        "connection refused",
-        "connection aborted",
-        "network unreachable",
-        "name resolution failed",
-        "remotedisconnected",
-        "connectionerror",
-        "connection pool",
-        "too many connections",
-        "poolerror",
-    }
+# --worker guard, part 2 (#H7): signals that the Odoo server cannot serve the
+# client workers asked of it — the connection is refused, dropped, timed out, the
+# server's worker/connection pool is exhausted, or it replies with a 5xx/overload
+# status. These are counted (once per batch) so the importer can name ``--worker``
+# as the likely cause of a run that struggled.
+_WORKER_PRESSURE_SUBSTRINGS = (
+    # the client cannot reach, or loses, a server worker
+    "connection refused",
+    "connection aborted",
+    "connection reset",
+    "connection closed",
+    "server closed connection",
+    "broken pipe",
+    "remotedisconnected",
+    "connectionerror",
+    "network unreachable",
+    "name resolution failed",
+    # the server has no worker / connection to give
+    "too many connections",
+    "too many clients",
+    "connection pool",
+    "poolerror",
+    # the server replies overloaded
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "server busy",
+    "too many requests",
+    "internal server error",
+    # a client-side network timeout establishing or using the connection
+    "connection timed out",
+    "connect timeout",
+    "read operation timed out",
+    "read timed out",
+    "read timeout",
+    "[errno 110]",
 )
+# Database contention wears the same words ("lock wait timeout", "statement
+# timeout") but has a different cause than too many workers, so it is never
+# counted as worker pressure.
+_DB_CONTENTION_SUBSTRINGS = (
+    "lock wait timeout",
+    "statement timeout",
+    "could not serialize",
+    "concurrent update",
+    "deadlock",
+    "database is locked",
+)
+#: Matches a 502/503/504 gateway code on a digit boundary (see retry._HTTP…).
+_HTTP_OVERLOAD_RE = re.compile(r"(?<!\d)50[234](?!\d)")
+
+
+def _is_worker_pressure(error_str_lower: str) -> bool:
+    """True when an error points at too many client workers for the server.
+
+    Covers refused/dropped connections, exhausted server worker/connection pools,
+    client-side connect/read timeouts, and 5xx/overload replies — but never
+    database contention, which only looks similar.
+
+    Args:
+        error_str_lower: The lower-cased error message.
+
+    Returns:
+        bool: Whether to count this as a worker-pressure event.
+    """
+    if any(s in error_str_lower for s in _DB_CONTENTION_SUBSTRINGS):
+        return False
+    if any(s in error_str_lower for s in _WORKER_PRESSURE_SUBSTRINGS):
+        return True
+    return bool(_HTTP_OVERLOAD_RE.search(error_str_lower))
 
 
 def _estimate_payload_size(data: Any) -> int:
@@ -2192,8 +2238,11 @@ def _execute_load_batch(  # noqa: C901
     fallback_records = 0
     # --worker guard, part 2 (#H7): connection/overload pressure events seen while
     # loading this batch. Aggregated across batches like fallback_records and
-    # surfaced so the importer can name --worker as the likely cause.
+    # surfaced so the importer can name --worker as the likely cause. Counted as
+    # one event per batch, however many times the batch is retried, so a single
+    # struggling batch cannot on its own trip the guard's threshold.
     connection_errors = 0
+    pressure_counted = False
     chunk_size = len(lines_to_process)
 
     # Track retry attempts for serialization errors to prevent infinite retries
@@ -2576,6 +2625,18 @@ def _execute_load_batch(  # noqa: C901
             # Use retry module to categorize the error
             error_category, error_pattern = retry_lib.categorize_error(error_str)
 
+            # --worker guard, part 2 (#H7): count one worker/connection-pressure
+            # event per batch, no matter how many retries the batch takes. The
+            # client read-timeout handled below counts here too, even when its
+            # message is empty, because it is itself a pressure signal.
+            if not pressure_counted and (
+                _is_worker_pressure(error_str_lower)
+                or "timed out" == error_str_lower.strip()
+                or type(e).__name__ == "ReadTimeout"
+            ):
+                connection_errors += 1
+                pressure_counted = True
+
             # SPECIAL CASE: Client-side timeouts for local processing
             # These should be IGNORED entirely to allow long server processing
             if (
@@ -2595,11 +2656,8 @@ def _execute_load_batch(  # noqa: C901
                     f"{batch_number}; recording them to the fail file (server commit "
                     "status unknown, re-run to reconcile)."
                 )
-                # --worker guard, part 2 (#H7): a client read-timeout is the main
-                # symptom of too many client workers saturating the server, and it
-                # is handled here (before the general tally below), so it must be
-                # counted here too or the guard never fires on its own signal.
-                connection_errors += 1
+                # The pressure tally for this read-timeout was already taken once
+                # at the top of the handler (#H7).
                 for line in valid_chunk:
                     aggregated_failed_lines.append(
                         [
@@ -2675,12 +2733,8 @@ def _execute_load_batch(  # noqa: C901
             )
             is_server_overload = error_pattern in server_error_patterns
 
-            # --worker guard, part 2 (#H7): tally the connection/overload pressure
-            # events that point at too many client workers for the server.
-            if is_transient and (
-                is_server_overload or error_pattern in _WORKER_PRESSURE_PATTERNS
-            ):
-                connection_errors += 1
+            # The worker-pressure tally (#H7) is taken once per batch at the top
+            # of this handler, not here, so a batch retried many times counts once.
 
             if is_server_overload:
                 # Adaptive throttling with exponential backoff.

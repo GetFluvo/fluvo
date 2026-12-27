@@ -750,14 +750,34 @@ def test_fail_mode_never_blames_worker_count(
     assert not any("connection/overload" in r.message for r in caplog.records)
 
 
-def test_worker_pressure_patterns_are_all_transient() -> None:
-    """Counting hinges on these being TRANSIENT; guard against a reclassification."""
-    from fluvo.import_threaded import _WORKER_PRESSURE_PATTERNS
-    from fluvo.lib import retry as retry_lib
+def test_is_worker_pressure_separates_pressure_from_contention() -> None:
+    """Connection/overload counts as pressure; DB contention never does."""
+    from fluvo.import_threaded import _is_worker_pressure
 
-    for pattern in _WORKER_PRESSURE_PATTERNS:
-        category, _ = retry_lib.categorize_error(f"RPC error: {pattern} occurred")
-        assert category == retry_lib.ErrorCategory.TRANSIENT, pattern
+    pressure = [
+        "[errno 111] connection refused",
+        "503 service unavailable",
+        "502 bad gateway",
+        "504 gateway timeout",
+        "[errno 110] connection timed out",
+        "connection to x timed out. (connect timeout=60)",
+        "the read operation timed out",
+        "fatal: sorry, too many clients already",
+        "poolerror: the connection pool is full",
+        "too many connections",
+    ]
+    for msg in pressure:
+        assert _is_worker_pressure(msg), msg
+
+    not_pressure = [
+        "lock wait timeout exceeded; try restarting transaction",
+        "canceling statement due to statement timeout",
+        "could not serialize access due to concurrent update",
+        "invalid value for account 150300 on journal",  # "503" is inside 150300
+        "dictionary changed size during iteration",
+    ]
+    for msg in not_pressure:
+        assert not _is_worker_pressure(msg), msg
 
 
 @patch("fluvo.importer.import_threaded.import_data")

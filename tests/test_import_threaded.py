@@ -255,6 +255,50 @@ class TestExecuteLoadBatch:
             )
         assert result["connection_errors"] == 0
 
+    def test_one_struggling_batch_counts_as_a_single_pressure_event(self) -> None:
+        """A batch retried many times against the same 503 counts once, not per try.
+
+        The guard compares the tally to ``max(3, --worker)``; counting each retry
+        attempt would let a single bad batch trip it on its own.
+        """
+        mock_model = MagicMock()
+        mock_model.load.side_effect = Exception("503 Service Unavailable")
+        thread_state = {
+            "model": mock_model,
+            "progress": MagicMock(),
+            "unique_id_field_index": 0,
+            "ignore_list": [],
+        }
+        with (
+            patch("fluvo.import_threaded.time.sleep"),
+            patch("fluvo.import_threaded._create_batch_individually") as fallback,
+        ):
+            fallback.return_value = {"id_map": {}, "failed_lines": []}
+            result = _execute_load_batch(
+                thread_state, [[f"r{i}", "A"] for i in range(8)], ["id", "name"], 1
+            )
+        assert mock_model.load.call_count > 1, "the batch should have been retried"
+        assert result["connection_errors"] == 1
+
+    def test_a_status_code_inside_an_amount_is_not_pressure(self) -> None:
+        """An "Invalid value … 150300" error (503 inside a number) is not pressure."""
+        mock_model = MagicMock()
+        mock_model.load.side_effect = Exception(
+            "Invalid value for account 150300 on journal"
+        )
+        thread_state = {
+            "model": mock_model,
+            "progress": MagicMock(),
+            "unique_id_field_index": 0,
+            "ignore_list": [],
+        }
+        with patch("fluvo.import_threaded._create_batch_individually") as fallback:
+            fallback.return_value = {"id_map": {}, "failed_lines": []}
+            result = _execute_load_batch(
+                thread_state, [["rec1", "A"]], ["id", "name"], 1
+            )
+        assert result["connection_errors"] == 0
+
     @patch("fluvo.import_threaded.time.sleep")
     @patch("fluvo.import_threaded._create_batch_individually")
     def test_batch_scales_down_on_gateway_error(
@@ -287,12 +331,12 @@ class TestExecuteLoadBatch:
         # Note: the server overload message has jitter in the delay, so check prefix
         calls = [str(c) for c in mock_progress.console.print.call_args_list]
         assert any(
-            "Server overload detected (502). Backing off for" in c
+            "Server overload detected (bad gateway). Backing off for" in c
             and "(attempt 1)" in c
             for c in calls
         ), f"Server overload message not found in: {calls}"
         mock_progress.console.print.assert_any_call(
-            "[yellow]WARN:[/] Batch 1 hit transient error (502). "
+            "[yellow]WARN:[/] Batch 1 hit transient error (bad gateway). "
             "Reducing chunk size to 2."
         )
 
