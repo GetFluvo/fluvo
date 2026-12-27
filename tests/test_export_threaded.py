@@ -128,6 +128,61 @@ class TestRPCThreadExport:
         # context) is honoured on the technical/read path (#282).
         mock_model.read.assert_called_once_with([1], ["id"], context={})
 
+    def test_read_mode_formats_a_plain_many2many_as_joined_ids(self) -> None:
+        """A plain many2many read as a list of ids must not be read as [id, name]."""
+        mock_model = MagicMock()
+        mock_connection = MagicMock()
+        mock_model.read.return_value = [{"id": 1, "tag_ids": [10, 20]}]
+        fields_info = {
+            "tag_ids": {"type": "many2many", "relation": "res.partner.category"}
+        }
+        thread = RPCThreadExport(
+            1,
+            mock_connection,
+            mock_model,
+            ["tag_ids"],
+            fields_info,
+            technical_names=True,
+        )
+        records, _ = thread._execute_batch([1], 1)
+        assert records == [{"tag_ids": "10,20"}]
+
+    def test_read_mode_handles_a_single_element_many2many(self) -> None:
+        """A one-element many2many list must not raise IndexError on value[1]."""
+        mock_model = MagicMock()
+        mock_connection = MagicMock()
+        mock_model.read.return_value = [{"id": 1, "tag_ids": [10]}]
+        fields_info = {
+            "tag_ids": {"type": "many2many", "relation": "res.partner.category"}
+        }
+        thread = RPCThreadExport(
+            1,
+            mock_connection,
+            mock_model,
+            ["tag_ids"],
+            fields_info,
+            technical_names=True,
+        )
+        records, _ = thread._execute_batch([1], 1)
+        assert records == [{"tag_ids": "10"}]
+
+    def test_read_mode_still_reads_a_many2one_as_its_display_name(self) -> None:
+        """The many2one [id, name] shape keeps resolving to the name."""
+        mock_model = MagicMock()
+        mock_connection = MagicMock()
+        mock_model.read.return_value = [{"id": 1, "country_id": [166, "Netherlands"]}]
+        fields_info = {"country_id": {"type": "many2one", "relation": "res.country"}}
+        thread = RPCThreadExport(
+            1,
+            mock_connection,
+            mock_model,
+            ["country_id"],
+            fields_info,
+            technical_names=True,
+        )
+        records, _ = thread._execute_batch([1], 1)
+        assert records == [{"country_id": "Netherlands"}]
+
     def test_execute_batch_export_data(self: "TestRPCThreadExport") -> None:
         """Tests that model.export_data is called when use read method is False."""
         mock_model = MagicMock()

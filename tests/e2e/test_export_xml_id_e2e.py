@@ -87,3 +87,45 @@ def test_an_export_carrying_a_selection_field_round_trips_without_duplicating(
         "the re-import did not address the existing records: "
         f"{sorted(after - before)} created, {sorted(before - after)} orphaned"
     )
+
+
+_M2M_REF = f"{PREFIX}-m2m"
+_M2M_DOMAIN = [["ref", "=", _M2M_REF], ["active", "in", [True, False]]]
+
+
+def test_a_read_mode_export_handles_a_plain_many2many_field(
+    conn_config: dict[str, Any], rpc: Any, tmp_path: Path
+) -> None:
+    """A plain many2many in a read-path export must not crash or lose ids.
+
+    A selection field forces the read path, where a many2many comes back as a
+    list of database ids. The old formatter read every list as a many2one
+    ``[id, name]`` pair: a single tag raised ``IndexError`` and two tags silently
+    kept only the second id. Export a partner carrying two tags and assert both
+    survive as a comma-separated value.
+    """
+    categories = rpc.get_model("res.partner.category")
+    tag_a = categories.create({"name": f"{PREFIX} tag A"})
+    tag_b = categories.create({"name": f"{PREFIX} tag B"})
+    partners = rpc.get_model(MODEL)
+    partners.create(
+        {
+            "name": f"{PREFIX} tagged",
+            "ref": _M2M_REF,
+            "category_id": [(6, 0, [tag_a, tag_b])],
+        }
+    )
+
+    # A selection field in the header forces the read path; category_id is a
+    # plain many2many with no '/id' enrichment.
+    exported = export_dataframe(
+        conn_config,
+        MODEL,
+        ["ref", "name", _SELECTION_FIELD, "category_id"],
+        domain=_M2M_DOMAIN,
+    )
+    assert exported.height == 1
+    value = str(exported["category_id"][0])
+    ids = [part for part in value.split(",") if part]
+    assert len(ids) == 2, f"both tags must survive the read-path export: {value!r}"
+    assert {int(i) for i in ids} == {tag_a, tag_b}

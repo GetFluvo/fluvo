@@ -25,6 +25,17 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   against `Purchase`). `--no-leaf-name-match` restores the strict, full-label
   comparison.
 
+### Fixed
+
+- **Exporting a plain many2many or one2many field on the read path no longer
+  crashes or drops ids.** When a `selection` or `binary` field (or
+  `--technical-names`) switches an export to the read method, a many2many comes
+  back as a list of database ids. The formatter read every list as a many2one
+  `[id, name]` pair: a record with a single related id raised `IndexError` and
+  failed the whole batch, and a record with two kept only the second id. Such a
+  field is now emitted as a comma-separated list of its ids, matching the
+  `field/.id` behaviour.
+
 ## [0.2.1] — 2026-12-26
 
 A performance release for the second import pass: files whose rows point at
