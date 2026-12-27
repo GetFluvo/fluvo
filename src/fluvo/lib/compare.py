@@ -1856,22 +1856,38 @@ def run_compare(  # noqa: C901
             "--map to pair the spreadsheet's column with the Odoo field."
         )
     # A compare only ever reads Odoo. The read path resolves a relation's display
-    # label from the bare field and its external id from ``field/id``; a display
-    # sub-field such as ``country_id/name`` can ride only Odoo's ``export_data``,
-    # which mints and stores ``__export__`` ids in the instance. Refuse it up
-    # front — for the source and the target alike — so no comparison path can
-    # write to either database.
+    # label from the bare field and its external id from ``field/id``; anything
+    # else about a relation can ride only Odoo's ``export_data``, which mints and
+    # stores ``__export__`` ids in the instance. Refuse those shapes up front — for
+    # a file source, a source connection and the target alike — so no comparison
+    # path can write to either database. ``requested`` is de-duplicated so a column
+    # used as both a key and a field is named once, not twice, in the error.
+    requested = list(dict.fromkeys(key_names + field_names))
+    # A nested path such as ``parent_id/country_id/id`` would otherwise be read
+    # silently as the one-step ``parent_id/id`` — a wrong answer, not a write — so
+    # refuse it rather than compare the wrong column.
+    nested_subfields = [n for n in requested if n.count("/") >= 2]
+    if nested_subfields:
+        raise CompareError(
+            f"compare reads Odoo read-only and cannot resolve the nested relation "
+            f"path(s) {nested_subfields}: only a single-step external id such as "
+            f"'{nested_subfields[0].split('/')[0]}/id' can be read without writing "
+            f"to the instance. Compare the top-level relation field instead."
+        )
+    # A display sub-field such as ``country_id/name`` (and, for a many2many, the
+    # bare field only yields database ids — ``field/id`` yields the external ids).
     display_subfields = [
         n
-        for n in key_names + field_names
+        for n in requested
         if "/" in n and not n.endswith("/id") and not n.endswith("/.id")
     ]
     if display_subfields:
         raise CompareError(
             f"compare reads Odoo read-only and cannot resolve the relation "
             f"sub-field(s) {display_subfields} without writing export ids to the "
-            f"instance. Compare the relation field itself for its display label, "
-            f"or '{display_subfields[0].split('/')[0]}/id' for its external id."
+            f"instance. Compare the relation field itself (a many2one shows its "
+            f"display label; a many2many shows its members' database ids), or "
+            f"'{display_subfields[0].split('/')[0]}/id' for its external id."
         )
 
     if against_connection is not None:

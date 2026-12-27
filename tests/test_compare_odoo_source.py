@@ -230,6 +230,7 @@ def _rel_fields() -> dict[str, Any]:
     fields["id"] = {"type": "integer"}
     fields["country_id"] = {"type": "many2one", "relation": "res.country"}
     fields["category_id"] = {"type": "many2many", "relation": "res.partner.category"}
+    fields["parent_id"] = {"type": "many2one", "relation": "res.partner"}
     return fields
 
 
@@ -321,6 +322,45 @@ def test_a_display_subfield_is_refused_rather_than_written(
     ):
         _run(key=key, fields=fields)
     export.assert_not_called()  # refused before either side was read
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        "parent_id/country_id/id",
+        "parent_id/country_id/.id",
+        "parent_id/country_id/name",
+    ],
+)
+def test_a_nested_relation_path_is_refused_not_read_as_the_wrong_column(
+    fields: str,
+) -> None:
+    """A two-step path would be read as the one-step ``parent_id/id`` — refuse it.
+
+    ``parent_id/country_id/id`` is neither the parent's id nor the country's: the
+    read path cannot follow the chain, and silently reading it as ``parent_id/id``
+    answers a different question. It is refused before any read rather than
+    returning a wrong comparison.
+    """
+    with (
+        patch("fluvo.lib.compare._connect", side_effect=_mock_connect(_rel_fields())),
+        patch("fluvo.dataframe.export_dataframe", return_value=_ALL_COLUMNS) as export,
+        pytest.raises(CompareError, match="nested relation path"),
+    ):
+        _run(key="ref", fields=fields)
+    export.assert_not_called()
+
+
+def test_a_subfield_used_as_both_key_and_field_is_named_once_in_the_error() -> None:
+    """A column given as both the key and a field must not be listed twice."""
+    with (
+        patch("fluvo.lib.compare._connect", side_effect=_mock_connect(_rel_fields())),
+        patch("fluvo.dataframe.export_dataframe", return_value=_ALL_COLUMNS),
+        pytest.raises(CompareError) as excinfo,
+    ):
+        _run(key="country_id/name", fields="country_id/name")
+    message = str(excinfo.value)
+    assert message.count("country_id/name") == 1
 
 
 def _mock_connect(fields: dict[str, Any]) -> Any:
