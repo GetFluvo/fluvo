@@ -200,6 +200,43 @@ def test_relation_with_a_different_leaf_still_differs() -> None:
     assert result.stats.leaf_equal_cells == 0
 
 
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ("INV/2024/00001", "BILL/2024/00001"),  # different root, same number
+        ("INV/2024/00001", "INV/2025/00001"),  # same root, different middle
+        ("WH/Stock", "WH2/Stock"),  # sibling warehouses
+        ("WH/IN/00007", "WH/OUT/00007"),  # different operation type
+        ("Europe / Sales", "Asia / Sales"),  # different region, same team name
+        ("km/h", "m/h"),  # units that merely share a denominator
+        ("1/2", "3/2"),  # fractions that share a denominator
+    ],
+)
+def test_two_full_paths_sharing_only_the_leaf_still_differ(
+    left: str, right: str
+) -> None:
+    """A shared last segment is not enough; the path must be a rooted suffix."""
+    spec = FieldSpec("categ_id", "relation")
+    result = _one(left, right, spec)
+    assert result.stats.differing_cells == 1
+    assert result.stats.leaf_equal_cells == 0
+
+
+def test_leaf_name_match_rescues_a_deeper_rooted_path() -> None:
+    """A deeper path whose tail is the shorter one is the same node."""
+    spec = FieldSpec("categ_id", "relation")
+    result = _one("Management / Sales", "EMEA / Management / Sales", spec)
+    assert result.stats.differing_cells == 0
+    assert result.stats.leaf_equal_cells == 1
+
+
+def test_leaf_name_match_rescues_the_same_path_with_different_spacing() -> None:
+    """``A / B`` and ``A/B`` are one path written two ways."""
+    spec = FieldSpec("categ_id", "relation")
+    result = _one("Management / Sales", "Management/Sales", spec)
+    assert result.stats.differing_cells == 0
+
+
 def test_leaf_name_match_can_be_turned_off_for_a_strict_comparison() -> None:
     """With the option off, the full label must match."""
     spec = FieldSpec("categ_id", "relation")

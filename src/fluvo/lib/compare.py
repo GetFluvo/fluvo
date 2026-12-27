@@ -629,6 +629,33 @@ def _leaf(col: str) -> pl.Expr:
     return pl.col(col).str.split("/").list.last().str.strip_chars()
 
 
+_PATH_SEP = "\x1f"
+"""Sentinel joining the segments of a canonical path (never occurs in data)."""
+
+
+def _canonical_path(col: str) -> pl.Expr:
+    """A hierarchical name with every segment trimmed and joined by a sentinel.
+
+    ``"EMEA / Management / Sales"`` becomes its three segments trimmed and joined
+    by a sentinel that never occurs in data. The sentinel makes a
+    segment-boundary-aware suffix test possible: one path is a rooted suffix of
+    another exactly when the longer canonical string ends with
+    ``sentinel + shorter``.
+
+    Args:
+        col: The normalised column to read.
+
+    Returns:
+        pl.Expr: The sentinel-joined canonical path.
+    """
+    return (
+        pl.col(col)
+        .str.split("/")
+        .list.eval(pl.element().str.strip_chars())
+        .list.join(_PATH_SEP)
+    )
+
+
 def _equality_exprs(
     specs: list[FieldSpec], options: CompareOptions
 ) -> tuple[list[pl.Expr], list[pl.Expr], list[pl.Expr]]:
@@ -676,11 +703,22 @@ def _equality_exprs(
             single = ~pl.col(f"s_n{i}").str.contains(",", literal=True) & ~pl.col(
                 f"t_n{i}"
             ).str.contains(",", literal=True)
-            leaf_equal = (
-                single
-                & (_leaf(f"s_n{i}") == _leaf(f"t_n{i}"))
-                & (_leaf(f"s_n{i}") != "")
+            # One label is a *rooted suffix* of the other: a bare ``Sales`` matches
+            # ``Management / Sales``, and ``Management / Sales`` matches
+            # ``EMEA / Management / Sales``. Two full paths that merely share a last
+            # segment (``INV/.../00001`` vs ``BILL/.../00001``, ``WH/Stock`` vs
+            # ``WH2/Stock``, ``Europe / Sales`` vs ``Asia / Sales``) are NOT equal.
+            # The sentinel prefix forces the suffix to land on a segment boundary;
+            # the ``==`` arm rescues the same path written with different spacing.
+            canon_s = _canonical_path(f"s_n{i}")
+            canon_t = _canonical_path(f"t_n{i}")
+            sep = pl.lit(_PATH_SEP)
+            rooted_suffix = (
+                (canon_s == canon_t)
+                | canon_t.str.ends_with(sep + canon_s)
+                | canon_s.str.ends_with(sep + canon_t)
             )
+            leaf_equal = single & rooted_suffix & (_leaf(f"s_n{i}") != "")
             this_leaf = ~exact & leaf_equal
             this_equal = this_equal | leaf_equal
         equal.append(this_equal)
