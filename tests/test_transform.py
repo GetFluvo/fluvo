@@ -330,7 +330,9 @@ def test_v9_extract_attribute_value_data_malformed_mapping() -> None:
     processor = ProductProcessorV9(mapping={}, dataframe=df)
     malformed_mapping: dict[str, Callable[..., Any]] = {
         "name": mapper.val("col1"),
-        "attribute_id/id": lambda line, state=None: "some_id",
+        "attribute_id/id": cast(
+            "Callable[..., Any]", lambda line, state=None: "some_id"
+        ),
     }
     result = processor._extract_attribute_value_data(malformed_mapping, ["col1"])
     assert not result.is_empty()

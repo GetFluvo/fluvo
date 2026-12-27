@@ -98,7 +98,10 @@ class _Connection:
 
 
 def _account_context(conn: _Connection) -> dict[str, Any]:
-    return next(c["context"] for c in conn.calls if c["model"] == "account.account")
+    context: dict[str, Any] = next(
+        c["context"] for c in conn.calls if c["model"] == "account.account"
+    )
+    return context
 
 
 def test_account_read_is_pinned_to_the_target_company_context() -> None:
