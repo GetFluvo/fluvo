@@ -54,6 +54,16 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   field is now emitted as a comma-separated list of its ids, matching the
   `field/.id` behaviour.
 
+### Changed
+
+- **The import fail file is named after the input file, not the model**
+  (`<input stem>_fail.csv`). Two import steps on the same model from different
+  files in one directory used to write to the same `<model>_fail.csv`, so the
+  second step's failures overwrote the first step's. A file that follows the
+  usual convention (`res_partner.csv`) keeps the name `res_partner_fail.csv`, so
+  projects and `--fail` retries that use convention names are unaffected; only
+  input files named differently from the model get a different fail-file name.
+
 ## [0.2.1] — 2026-12-26
 
 A performance release for the second import pass: files whose rows point at

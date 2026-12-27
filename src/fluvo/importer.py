@@ -74,20 +74,32 @@ def _infer_model_from_filename(filename: str) -> str | None:
     return None
 
 
-def _get_fail_filename(model: str, is_fail_run: bool = False) -> str:
-    """Generates a standardized filename for failed records.
+def _get_fail_filename(filename: str, model: str) -> str:
+    """Generate the fail-file name for an import step, named after its input.
+
+    The fail file is named after the *input file* (``<stem>_fail.csv``), not the
+    model, so two steps importing the same model from different files in one
+    directory no longer overwrite each other's failures. A file that follows the
+    usual convention (``res_partner.csv`` for ``res.partner``) still produces
+    ``res_partner_fail.csv``, so existing projects are unchanged. The name is
+    stable across runs — it overwrites rather than accumulating timestamped
+    copies (#182) — and idempotent if ``--file`` is pointed at the fail file
+    itself.
 
     Args:
-        model (str): The Odoo model name being imported.
-        is_fail_run (bool): Unused, kept for API compatibility.
-            The fail file is always the same name so it gets overwritten
-            instead of accumulating timestamped copies (#182).
+        filename: The source file being imported.
+        model: The target Odoo model, used only as a fallback when the input
+            filename has no usable stem.
 
     Returns:
-        str: The generated filename for the fail file.
+        str: The fail-file name, e.g. ``partners_a_fail.csv``.
     """
-    model_filename = model.replace(".", "_")
-    return f"{model_filename}_fail.csv"
+    stem = Path(filename).stem
+    # Idempotent: pointing --file at the fail file must not double the suffix.
+    stem = re.sub(r"_fail$", "", stem)
+    if not stem:
+        stem = model.replace(".", "_")
+    return f"{stem}_fail.csv"
 
 
 def _get_env_from_config(
@@ -151,7 +163,7 @@ def expected_fail_file(config: str | dict[str, Any], model: str, filename: str) 
         env_output_dir = input_file_dir / env_name
     else:
         env_output_dir = input_file_dir
-    return str(env_output_dir / _get_fail_filename(model, False))
+    return str(env_output_dir / _get_fail_filename(filename, model))
 
 
 def _rm_temp(path: str | None) -> None:
@@ -758,7 +770,7 @@ def run_import(  # noqa: C901
 
     if fail:
         # Look for fail file in environment-specific directory
-        fail_path = env_output_dir / _get_fail_filename(model, False)
+        fail_path = env_output_dir / _get_fail_filename(filename, model)
         # Quote-aware record count: error messages with hard newlines in the
         # QUOTE_ALL fail file must not inflate the "records to retry" number.
         record_count = _count_csv_records(str(fail_path), separator, encoding)
@@ -912,7 +924,7 @@ def run_import(  # noqa: C901
     if env_name and not env_output_dir.exists():
         env_output_dir.mkdir(parents=True, exist_ok=True)
         log.info(f"Created environment directory: {env_output_dir}")
-    fail_output_file = str(env_output_dir / _get_fail_filename(model, fail))
+    fail_output_file = str(env_output_dir / _get_fail_filename(filename, model))
 
     if fail:
         log.info("Single-record batching enabled for this import strategy.")

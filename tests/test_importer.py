@@ -11,6 +11,7 @@ from fluvo.importer import (
     _get_env_from_config,
     _get_fail_filename,
     _infer_model_from_filename,
+    expected_fail_file,
     run_import,
     run_import_for_migration,
 )
@@ -33,16 +34,49 @@ class TestFilenameUtils:
         assert _infer_model_from_filename("res_partner_fail.csv") == "res.partner"
         assert _infer_model_from_filename("res_users_123.csv") == "res.users"
 
-    def test_get_fail_filename_recovery_mode(self) -> None:
-        """Tests that _get_fail_filename returns same name regardless of mode (#182).
+    def test_get_fail_filename_follows_the_convention(self) -> None:
+        """A file named after the model keeps the historical name (#182)."""
+        assert (
+            _get_fail_filename("res_partner.csv", "res.partner")
+            == "res_partner_fail.csv"
+        )
+        # Directory and absolute paths are stripped to the stem.
+        assert (
+            _get_fail_filename("/data/prod/res_partner.csv", "res.partner")
+            == "res_partner_fail.csv"
+        )
 
-        The fail file is always the same name so it gets overwritten instead of
-        accumulating timestamped copies.
-        """
-        filename = _get_fail_filename("res.partner", is_fail_run=True)
-        assert filename == "res_partner_fail.csv"
-        # Verify same result regardless of is_fail_run flag
-        assert _get_fail_filename("res.partner", False) == filename
+    def test_get_fail_filename_is_named_after_the_input_file(self) -> None:
+        """Two files into one model get distinct fail files (no overwrite)."""
+        assert (
+            _get_fail_filename("partners_a.csv", "res.partner") == "partners_a_fail.csv"
+        )
+        assert (
+            _get_fail_filename("partners_b.csv", "res.partner") == "partners_b_fail.csv"
+        )
+
+    def test_get_fail_filename_is_idempotent_on_the_fail_file(self) -> None:
+        """Pointing --file at the fail file must not double the _fail suffix."""
+        assert (
+            _get_fail_filename("partners_a_fail.csv", "res.partner")
+            == "partners_a_fail.csv"
+        )
+
+    def test_get_fail_filename_falls_back_to_the_model(self) -> None:
+        """With no usable stem, the model name still yields a fail file."""
+        assert _get_fail_filename("", "res.partner") == "res_partner_fail.csv"
+
+    def test_expected_fail_file_is_distinct_per_input(self, tmp_path: Path) -> None:
+        """Two steps on one model report two fail-file paths, not one shared one."""
+        a = tmp_path / "partners_a.csv"
+        b = tmp_path / "partners_b.csv"
+        a.touch()
+        b.touch()
+        path_a = expected_fail_file({}, "res.partner", str(a))
+        path_b = expected_fail_file({}, "res.partner", str(b))
+        assert path_a != path_b
+        assert Path(path_a).name == "partners_a_fail.csv"
+        assert Path(path_b).name == "partners_b_fail.csv"
 
 
 class TestEnvFromConfig:
@@ -528,7 +562,8 @@ def test_run_import_fail_mode(
     # Create fail file in environment-specific folder (uat from uat_connection.conf)
     env_dir = tmp_path / "uat"
     env_dir.mkdir(parents=True)
-    fail_file = env_dir / "res_partner_fail.csv"
+    # The fail file is named after the input file (source.csv -> source_fail.csv).
+    fail_file = env_dir / "source_fail.csv"
     fail_file.write_text("id,name\n1,test")
     mock_import_data.return_value = (True, {"total_records": 1})
 
@@ -881,7 +916,7 @@ def test_run_import_fail_mode_runs_strategies(
     # Fail file in the environment-specific folder (test from test_connection.conf).
     env_dir = tmp_path / "test"
     env_dir.mkdir(parents=True)
-    fail_file = env_dir / "res_partner_fail.csv"
+    fail_file = env_dir / "source_fail.csv"
     fail_file.write_text("id,name,tag_ids,_ERROR_REASON\n1,test,t1,boom\n")
 
     def preflight_side_effect(*_args: Any, **kwargs: Any) -> bool:
@@ -1182,7 +1217,7 @@ class TestImporterEdgeCases:
 
         env_dir = tmp_path / "test"
         env_dir.mkdir(parents=True)
-        fail_file = env_dir / "res_partner_fail.csv"
+        fail_file = env_dir / "source_fail.csv"
         fail_file.write_text("id;name;_ERROR_REASON\n1;test;error\n")
 
         mock_preflight.return_value = True
