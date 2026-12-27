@@ -65,7 +65,12 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   (`people.csv` into `res.users` → `people_res_users_fail.csv`), so neither two
   files into one model nor one file into two models can collide. When `--fail`
   does not find that file but a pre-upgrade `<model>_fail.csv` is present, it
-  retries that one and prints a warning rather than reporting nothing to do.
+  retries that one and prints a warning rather than reporting nothing to do — but
+  only when the step's own fail file is absent, so a clean run's header-only file
+  (or a later step) never pulls in a sibling step's `<model>_fail.csv`. A `--fail`
+  retry rewrites its file in place only when that file is genuinely one of Fluvo's
+  fail files (it carries an `_ERROR_REASON` column); a user's own data that merely
+  ends in `_fail.csv` is read, never overwritten.
 
 ## [0.2.1] — 2026-12-26
 

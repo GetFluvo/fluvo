@@ -89,15 +89,30 @@ class TestFilenameUtils:
     def test_expected_fail_file_of_a_retry_step_is_the_fail_file_itself(
         self, tmp_path: Path
     ) -> None:
-        """A --fail step pointed at a fail file rewrites it, not ``..._fail_fail``."""
+        """A --fail step pointed at a real fail file rewrites it, not ``_fail_fail``."""
         fail_input = tmp_path / "people_fail.csv"
-        fail_input.touch()
+        fail_input.write_text("id,name,_ERROR_REASON\n1,Acme,boom\n")
         normal = expected_fail_file({}, "res.partner", str(fail_input))
         retry = expected_fail_file({}, "res.partner", str(fail_input), fail=True)
         assert Path(retry).name == "people_fail.csv"
         assert Path(retry) == fail_input.resolve()
         # A normal step on the same (genuinely named) input keeps them distinct.
         assert Path(normal).name == "people_fail_res_partner_fail.csv"
+
+    def test_expected_fail_file_leaves_user_data_named_fail_untouched(
+        self, tmp_path: Path
+    ) -> None:
+        """A user's data that only *looks* like a fail file is never rewritten.
+
+        ``audit_fail.csv`` with no ``_ERROR_REASON`` column is genuine input; a
+        --fail retry must not overwrite it, so its path is a distinct per-input
+        fail file, not the file itself.
+        """
+        data = tmp_path / "audit_fail.csv"
+        data.write_text("id,name\n1,Acme\n")
+        retry = expected_fail_file({}, "x.audit", str(data), fail=True)
+        assert Path(retry) != data.resolve()
+        assert Path(retry).name == "audit_fail_x_audit_fail.csv"
 
 
 class TestEnvFromConfig:
@@ -236,6 +251,52 @@ class TestFailFilePath:
         assert mock_import_data.called, "the legacy fail file should have been retried"
         assert Path(mock_import_data.call_args.kwargs["file_csv"]) == legacy.resolve()
         assert any("earlier version" in r.message for r in caplog.records)
+
+    @patch("fluvo.importer.import_threaded.import_data")
+    @patch("fluvo.importer._run_preflight_checks", return_value=True)
+    def test_fail_mode_does_not_steal_a_sibling_steps_legacy_named_file(
+        self,
+        mock_preflight: MagicMock,
+        mock_import_data: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """An existing own fail file means "this step ran", so never pull a sibling's.
+
+        A clean run leaves a header-only ``enrich_res_partner_fail.csv``. Retrying
+        ``--fail --file enrich.csv`` must retry that (nothing to do), not the
+        ``res_partner_fail.csv`` another step wrote — whose name merely matches the
+        legacy pattern.
+        """
+        enrich = tmp_path / "enrich.csv"
+        enrich.write_text("id;name\n1;Test\n")
+        own = tmp_path / "enrich_res_partner_fail.csv"
+        own.write_text("id;name;_ERROR_REASON\n")  # header only: a clean prior run
+        sibling = tmp_path / "res_partner_fail.csv"
+        sibling.write_text("id;name;_ERROR_REASON\nx;Test;boom\n")
+
+        result = run_import(
+            config={},
+            filename=str(enrich),
+            model="res.partner",
+            deferred_fields=None,
+            auto_defer=False,
+            unique_id_field=None,
+            no_preflight_checks=False,
+            headless=True,
+            worker=1,
+            batch_size=10,
+            skip=0,
+            fail=True,
+            separator=";",
+            ignore=None,
+            context={},
+            encoding="utf-8",
+            o2m=False,
+            groupby=None,
+        )
+
+        assert result == {}, "a header-only own fail file means nothing to retry"
+        assert not mock_import_data.called, "the sibling's fail file was stolen"
 
     @patch("fluvo.importer.import_threaded.import_data")
     @patch("fluvo.importer._run_preflight_checks")

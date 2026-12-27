@@ -433,7 +433,15 @@ a file named differently from its model gets the model appended, e.g.
 
 When `--fail` cannot find that file but a `*_fail.csv` from an older Fluvo (which
 named fail files after the model alone) is present, it retries that file and
-prints a warning, so a pre-upgrade fail file is never silently skipped.
+prints a warning, so a pre-upgrade fail file is never silently skipped. That
+fallback only applies when the step's own fail file is absent: a clean run leaves
+a header-only fail file, so an existing one means "this step ran, nothing to
+retry" and never pulls in another step's `<model>_fail.csv`.
+
+A `--fail` retry rewrites its fail file in place as it winnows the failures. It
+does so only for a genuine Fluvo fail file — one that carries an `_ERROR_REASON`
+column. Pointing `--fail` at your own data that merely ends in `_fail.csv` reads
+it but never overwrites it; any new failures go to that input's own fail file.
 
 ### Example: Importing to Multiple Environments
 

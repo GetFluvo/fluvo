@@ -809,6 +809,8 @@ def _step_fail_file(command: str, with_: dict[str, Any]) -> str | None:
             with_["model"],
             with_["filename"],
             fail=bool(with_.get("fail")),
+            separator=with_.get("separator", ","),
+            encoding=with_.get("encoding", "utf-8"),
         )
     if command == "post" and with_.get("file"):
         from .lib.actions.move_poster import post_fail_file_for

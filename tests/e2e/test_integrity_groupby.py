@@ -119,8 +119,9 @@ def test_auto_groupby_parallel_import_is_clean(
 
     assert result is not None, "auto-groupby import returned no id-map (failed)"
     A.assert_db_count(rpc, "res.partner", G.name_domain(prefix), scale)
-    # The fail file is named after the input file (autogrp.csv -> autogrp_fail.csv).
-    fail_path = Path(tmp_path) / "autogrp_fail.csv"
+    # The fail file is keyed on the input file and model (autogrp.csv +
+    # res.partner -> autogrp_res_partner_fail.csv).
+    fail_path = Path(tmp_path) / importer._get_fail_filename(csv_path, "res.partner")
     if fail_path.exists():
         text = fail_path.read_text().lower()
         assert "concurrent update" not in text, "auto-groupby didn't prevent contention"

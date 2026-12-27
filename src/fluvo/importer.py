@@ -86,6 +86,36 @@ def _is_fail_file(filename: str) -> bool:
     return Path(filename).name.endswith("_fail.csv")
 
 
+def _is_real_fail_file(
+    filename: str, separator: str = ",", encoding: str = "utf-8"
+) -> bool:
+    """True only when the path is one of Fluvo's own fail files.
+
+    A ``--fail`` retry rewrites the file it retries in place, so it must be sure
+    the file really is a fail file and not a user's data that merely happens to
+    end in ``_fail.csv`` (``audit_fail.csv``). Fluvo's fail files always carry an
+    ``_ERROR_REASON`` column; a genuine input does not, and retrying it in place
+    would overwrite it. The name test (:func:`_is_fail_file`) is kept as a cheap
+    pre-check so a non-fail-named file is never even opened.
+
+    Args:
+        filename: The path to test.
+        separator: The CSV delimiter to read the header with.
+        encoding: The text encoding to read the header with.
+
+    Returns:
+        bool: Whether the file is a fail file Fluvo may rewrite in place.
+    """
+    if not _is_fail_file(filename):
+        return False
+    try:
+        with open(filename, newline="", encoding=encoding) as handle:
+            header = next(csv.reader(handle, delimiter=separator), [])
+    except (OSError, UnicodeDecodeError):
+        return False
+    return "_ERROR_REASON" in header
+
+
 def _legacy_fail_filename(model: str) -> str:
     """The model-based fail-file name Fluvo wrote before it keyed on the input.
 
@@ -171,26 +201,34 @@ def _get_env_from_config(
 
 
 def expected_fail_file(
-    config: str | dict[str, Any], model: str, filename: str, *, fail: bool = False
+    config: str | dict[str, Any],
+    model: str,
+    filename: str,
+    *,
+    fail: bool = False,
+    separator: str = ",",
+    encoding: str = "utf-8",
 ) -> str:
     """Return the fail-file path an import step would write.
 
     Mirrors the path logic in :func:`run_import` exactly, so the flow runner can
     report where a step's failed rows landed without guessing. A ``--fail`` retry
-    step that already points ``--file`` at a fail file rewrites that same file,
-    so its name must not be computed a second time (which is what made a failing
-    retry step read as ``ok`` in a flow summary).
+    step that already points ``--file`` at a genuine fail file rewrites that same
+    file, so its name must not be computed a second time (which is what made a
+    failing retry step read as ``ok`` in a flow summary).
 
     Args:
         config: Connection config path or dict (used to derive the env directory).
         model: The target Odoo model.
         filename: The source CSV path.
         fail: Whether this is a ``--fail`` retry step.
+        separator: The CSV delimiter, used to tell a real fail file from data.
+        encoding: The text encoding, used to tell a real fail file from data.
 
     Returns:
         str: The absolute path of the fail file this import would write.
     """
-    if fail and _is_fail_file(filename):
+    if fail and _is_real_fail_file(filename, separator, encoding):
         return str(Path(filename).resolve())
     env_name = _get_env_from_config(config)
     input_file_dir = Path(filename).resolve().parent
@@ -812,15 +850,21 @@ def run_import(  # noqa: C901
 
     if fail:
         # Resolve which file --fail should retry:
-        #  - if --file already points at a fail file, retry that file in place;
+        #  - if --file already points at one of Fluvo's own fail files (it ends
+        #    in ``_fail.csv`` *and* carries an ``_ERROR_REASON`` column), retry
+        #    that file in place; a user's data that merely ends in ``_fail.csv``
+        #    is never rewritten, which would destroy it;
         #  - otherwise look for the input's fail file in the env directory, and
-        #    fall back (with a warning) to the pre-upgrade ``<model>_fail.csv``
-        #    so a fail file from an older Fluvo is never silently ignored.
-        if _is_fail_file(original_filename):
+        #    only when that file does not exist fall back (with a warning) to the
+        #    pre-upgrade ``<model>_fail.csv`` so a fail file from an older Fluvo is
+        #    never silently ignored. A clean run leaves a header-only fail file,
+        #    so an existing (even empty) own file means "this step ran, nothing to
+        #    retry" and must not pull in a sibling step's ``<model>_fail.csv``.
+        if _is_real_fail_file(original_filename, separator, encoding):
             fail_path = Path(original_filename).resolve()
         else:
             fail_path = env_output_dir / _get_fail_filename(original_filename, model)
-            if _count_csv_records(str(fail_path), separator, encoding) < 1:
+            if not fail_path.exists():
                 legacy_path = env_output_dir / _legacy_fail_filename(model)
                 if legacy_path != fail_path and (
                     _count_csv_records(str(legacy_path), separator, encoding) >= 1
