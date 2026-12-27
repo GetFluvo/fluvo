@@ -196,7 +196,10 @@ against `Operations / Sales`), or after a rename, is counted equal — reported 
 share a display name are a difference even though the labels match. Where either
 side's record has no external id, the comparison falls back to the display label
 (and the leaf-name match above), and only there do identical labels stay equal.
-For a strict, label-only comparison:
+A many2many is matched on the *set* of its members' external ids, so a different
+ordering or different raw database ids do not read as a difference, and a
+synthetic `__export__` id (left by a past export) counts as no id. For a strict,
+label-only comparison:
 
 ```bash
 --no-relation-id-match

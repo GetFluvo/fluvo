@@ -284,3 +284,62 @@ def test_a_fix_file_from_the_source_instance_closes_the_difference(
         A.assert_db_count(rpc, MODEL, _domain(_SOURCE_ONLY), len(_SOURCE_ONLY))
     finally:
         fixes.unlink(missing_ok=True)
+
+
+_TAG_MODEL = "res.partner.category"
+
+
+def _seed_tagged_partner(config: dict[str, Any], *, filler: bool) -> None:
+    """Seed two tags (by xml-id) and a partner that carries both.
+
+    ``filler`` loads a throwaway tag first, so the two shared tags land on
+    different database ids than they do on the other instance — the condition a
+    cross-instance many2many comparison must survive.
+    """
+    tag_ids = (["o2o_tag_filler"] if filler else []) + ["o2o_tag_vip", "o2o_tag_b2b"]
+    tags = pl.DataFrame({"id": tag_ids, "name": [f"{PREFIX} tag {t}" for t in tag_ids]})
+    ok, stats = load_dataframe(tags, config, _TAG_MODEL)
+    assert ok, f"seeding tags failed: {stats}"
+    partner = pl.DataFrame(
+        {
+            "id": [f"{PREFIX}_0030"],
+            "name": [f"{PREFIX} partner 0030"],
+            "ref": ["0030"],
+            # Odoo's load reads a many2many as a comma-separated list of xml-ids.
+            "category_id/id": ["o2o_tag_vip,o2o_tag_b2b"],
+        }
+    )
+    ok, stats = load_dataframe(partner, config, MODEL)
+    assert ok, f"seeding the tagged partner failed: {stats}"
+
+
+def test_a_many2many_matches_on_its_members_not_their_database_ids(
+    conn_config_source: dict[str, Any],
+    conn_config: dict[str, Any],
+    rpc_source: Any,
+    rpc: Any,
+) -> None:
+    """The same tags on two instances are equal though their db ids differ.
+
+    A many2many comes back from each instance as its own raw database ids, which
+    never line up across a migration. Compared on the set of the members' external
+    ids, the two sides are equal; the filler tag on one side forces the ids apart
+    so a database-id comparison would wrongly report a difference.
+    """
+    _seed_tagged_partner(conn_config_source, filler=False)
+    _seed_tagged_partner(conn_config, filler=True)
+
+    result = run_compare(
+        config=conn_config,
+        model=MODEL,
+        file=None,
+        key="ref",
+        against_connection=conn_config_source,
+        fields="category_id",
+        domain=[["ref", "=", "0030"]],
+        options=CompareOptions(locale=DUTCH, date_order="dmy"),
+        fmt="table",
+    )
+    assert result.stats.matched_records == 1
+    assert result.stats.differing_cells == 0
+    assert result.stats.id_equal_cells == 1

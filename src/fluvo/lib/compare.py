@@ -198,11 +198,15 @@ class CompareOptions:
             instances, a relation field is decided on the record's external id
             where **both** sides carry one — so the same record read under a
             different parent path, or after a rename, is equal, and two different
-            records that share a display name are not. Cells rescued this way are
-            counted in :attr:`CompareStats.id_equal_cells`. Where either side has
-            no external id, the comparison falls back to the display label (and
-            :attr:`leaf_name_match`). Identical labels stay equal regardless, so
-            this never manufactures a difference out of a missing id.
+            records that share a display name are a difference even though the
+            labels match. A many2many is matched on the *set* of its members'
+            external ids, so order and raw database ids do not matter; a synthetic
+            ``__export__`` id (which names a record by database id, not stable
+            identity) counts as no id. Cells rescued by an id match are counted in
+            :attr:`CompareStats.id_equal_cells`. Where a side then has no real
+            external id, the comparison falls back to the display label (and
+            :attr:`leaf_name_match`), and only there do identical labels stay
+            equal.
     """
 
     locale: Locale = DUTCH
@@ -659,6 +663,39 @@ def _leaf(col: str) -> pl.Expr:
 _PATH_SEP = "\x1f"
 """Sentinel joining the segments of a canonical path (never occurs in data)."""
 
+_EXPORT_ID_PREFIX = "__export__."
+"""Prefix of the synthetic ids Odoo's ``export_data`` mints; not stable identity."""
+
+
+def _id_multiset(col: str) -> pl.Expr:
+    """Canonicalise an external-id cell to a sorted, de-duplicated set of real ids.
+
+    A many2many arrives as a comma-joined list of external ids; a many2one is a
+    single id. Splitting, dropping blanks and the synthetic ``__export__`` ids
+    (which name a record by its database id, not stable identity across two
+    instances), de-duplicating and sorting yields a set on which order and
+    raw database-id differences no longer matter: two sides are equal when their
+    real external ids match, and a lone many2one is simply a one-element set.
+
+    Args:
+        col: The external-id column to read.
+
+    Returns:
+        pl.Expr: The sorted, de-duplicated list of real external ids.
+    """
+    element = pl.element().str.strip_chars()
+    return (
+        pl.col(col)
+        .str.split(",")
+        .list.eval(
+            element.filter(
+                (element != "") & ~element.str.starts_with(_EXPORT_ID_PREFIX)
+            )
+        )
+        .list.unique()
+        .list.sort()
+    )
+
 
 def _canonical_path(col: str) -> pl.Expr:
     """A hierarchical name with every segment trimmed and joined by a sentinel.
@@ -752,9 +789,15 @@ def _equality_exprs(
                 # different parent path or after a rename (``this_id``); differing
                 # ids make the cell a difference even when the labels match, so a
                 # shared display name can no longer equate two different records.
-                # Where either side has no id, fall back to the label (and leaf).
-                both_id = single & (pl.col(f"s_x{i}") != "") & (pl.col(f"t_x{i}") != "")
-                id_equal = pl.col(f"s_x{i}") == pl.col(f"t_x{i}")
+                # Ids are compared as a set (see :func:`_id_multiset`), so a
+                # many2many matches on its members regardless of order or raw
+                # database ids, and a synthetic ``__export__`` id counts as no id.
+                # Where a side then has no real id, fall back to the label/leaf —
+                # which is also where a many2one label with a comma lands.
+                s_ids = _id_multiset(f"s_x{i}")
+                t_ids = _id_multiset(f"t_x{i}")
+                both_id = (s_ids.list.len() > 0) & (t_ids.list.len() > 0)
+                id_equal = s_ids.list.join(_PATH_SEP) == t_ids.list.join(_PATH_SEP)
                 label_equal = this_equal | leaf_equal
                 this_equal = pl.when(both_id).then(id_equal).otherwise(label_equal)
                 this_id = both_id & ~exact & id_equal
@@ -762,10 +805,13 @@ def _equality_exprs(
             else:
                 this_equal = this_equal | leaf_equal
                 this_leaf = ~exact & leaf_equal
-        # Each "why equal" flag counts only cells the comparison actually equates.
-        this_coerced = this_coerced & this_equal
-        this_leaf = this_leaf & this_equal
+        # Each "why equal" flag counts only cells the comparison equates, and at
+        # most one of the three: external id takes precedence over leaf name, and
+        # leaf over numeric coercion, so a cell equal on its id is not also tallied
+        # as a coincidental numeric or leaf match.
         this_id = this_id & this_equal
+        this_leaf = this_leaf & this_equal & ~this_id
+        this_coerced = this_coerced & this_equal & ~this_id & ~this_leaf
         equal.append(this_equal)
         coerced.append(this_coerced)
         leaf.append(this_leaf)
@@ -867,6 +913,17 @@ def compare_frames(
     specs = [FieldSpec(f) if isinstance(f, str) else f for f in fields]
     ks = key_specs or [FieldSpec(name) for name in key_names]
 
+    # An external-id column is optional: a relation falls back to its label where
+    # the id is missing. Drop the ``id_field`` from any spec whose column is not
+    # on both frames, so a partial id export cannot crash the preparation.
+    both_cols = set(source.columns) & set(target.columns)
+    specs = [
+        replace(spec, id_field=None)
+        if spec.id_field is not None and spec.id_field not in both_cols
+        else spec
+        for spec in specs
+    ]
+
     needed = key_names + [s.name for s in specs]
     _require_columns(source, needed, "source")
     _require_columns(target, needed, "target")
@@ -918,14 +975,21 @@ def compare_frames(
     stats.identical_records = stats.matched_records - stats.differing_records
 
     differences = _build_differences(matched, specs, key_names, equal)
+    # The external-id columns are a comparison lever, not user-facing data, so
+    # keep them out of the reported row sets and the JSON.
+    id_cols = [s.id_field for s in specs if s.id_field is not None]
+
+    def _shown(df: pl.DataFrame, rows: list[int]) -> pl.DataFrame:
+        return df[rows].drop(id_cols, strict=False)
+
     return CompareResult(
         differences=differences,
-        only_in_source=source[only_source],
-        only_in_target=target[only_target],
-        duplicate_source_keys=source[src_dup],
-        duplicate_target_keys=target[tgt_dup],
-        unkeyed_source=source[src_unkeyed],
-        unkeyed_target=target[tgt_unkeyed],
+        only_in_source=_shown(source, only_source),
+        only_in_target=_shown(target, only_target),
+        duplicate_source_keys=_shown(source, src_dup),
+        duplicate_target_keys=_shown(target, tgt_dup),
+        unkeyed_source=_shown(source, src_unkeyed),
+        unkeyed_target=_shown(target, tgt_unkeyed),
         stats=stats,
     )
 

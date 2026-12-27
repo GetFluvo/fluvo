@@ -127,12 +127,20 @@ class RPCThreadExport(RpcThread):
                 [("model", "=", relation_model), ("res_id", "in", list(related_ids))],
                 ["res_id", "module", "name"],
             )
-            # Build mapping - for records with multiple XML IDs, keep the first one
+            # Build the mapping. search_read order is not guaranteed, so when a
+            # record carries more than one xml-id, prefer a real one over the
+            # synthetic ``__export__`` id a past export may have left behind;
+            # otherwise keep the first seen.
             db_id_to_xml_id: dict[int, str] = {}
             for item in xml_id_data:
                 res_id = item["res_id"]
-                if res_id not in db_id_to_xml_id:
-                    db_id_to_xml_id[res_id] = f"{item['module']}.{item['name']}"
+                candidate = f"{item['module']}.{item['name']}"
+                existing = db_id_to_xml_id.get(res_id)
+                if existing is None or (
+                    existing.startswith("__export__.")
+                    and not candidate.startswith("__export__.")
+                ):
+                    db_id_to_xml_id[res_id] = candidate
 
             # Assign XML IDs to records
             for record in raw_data:

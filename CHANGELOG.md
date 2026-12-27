@@ -72,7 +72,13 @@ the summary panel.
   have one, so the same record under a different parent or after a rename is
   equal (counted as `Equal on external id`). Where both sides carry an id and the
   ids differ, the cell is a difference even if the labels match; where either
-  side has no id, it falls back to the label (and leaf) comparison.
+  side has no id, it falls back to the label (and leaf) comparison. A many2many
+  is matched on the *set* of its members' external ids, so a different ordering
+  or different raw database ids across the two instances are not a difference,
+  and different tags that merely share database ids are not a false equal. A
+  synthetic `__export__` id — which names a record by its database id, not a
+  stable identity — counts as no id, so it never turns two matching labels into a
+  difference, and a real id is preferred over it when a record carries both.
   `--no-relation-id-match` keeps the label-only comparison.
 
 ### Fixed

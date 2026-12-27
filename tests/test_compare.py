@@ -351,6 +351,96 @@ def test_relation_exact_label_with_ids_is_not_counted_as_id_match() -> None:
     assert result.stats.id_equal_cells == 0
 
 
+def test_relation_synthetic_export_id_counts_as_no_id() -> None:
+    """A source ``__export__`` id is not identity: identical labels stay equal.
+
+    ``export_data`` mints an ``__export__`` id that names a record by its database
+    id, so it must never make two matching labels read as different records.
+    """
+    spec = FieldSpec("categ_id", "relation")
+    result = _one_with_ids(
+        "Sales",
+        "Sales",
+        "__export__.product_category_5_ab12cd34",
+        "mig.c_sales",
+        spec,
+    )
+    assert result.stats.differing_cells == 0
+    assert result.stats.id_equal_cells == 0  # decided on the label, not the id
+
+
+def test_relation_prefers_a_real_id_over_a_synthetic_one() -> None:
+    """With a real id alongside the ``__export__`` one, the real id decides."""
+    spec = FieldSpec("categ_id", "relation")
+    result = _one_with_ids(
+        "Sales",
+        "Revenue",  # renamed, so only the id can rescue it
+        "__export__.product_category_5_ab12cd34,mig.c_sales",
+        "mig.c_sales",
+        spec,
+    )
+    assert result.stats.differing_cells == 0
+    assert result.stats.id_equal_cells == 1
+
+
+def test_many2many_matches_on_the_set_of_external_ids() -> None:
+    """Same tags in a different order / with different db ids are equal."""
+    spec = FieldSpec("tag_ids", "relation")
+    result = _one_with_ids(
+        "3,4",
+        "8,9",  # the read path shows raw db ids, which differ across instances
+        "mig.t_vip,mig.t_b2b",
+        "mig.t_b2b,mig.t_vip",
+        spec,
+    )
+    assert result.stats.differing_cells == 0
+    assert result.stats.id_equal_cells == 1
+
+
+def test_many2many_with_different_tags_sharing_db_ids_is_a_difference() -> None:
+    """Different tags that happen to share raw db ids are not a false equal."""
+    spec = FieldSpec("tag_ids", "relation")
+    result = _one_with_ids(
+        "3,4",
+        "3,4",  # same db ids on both sides …
+        "mig.t_vip,mig.t_b2b",
+        "mig.t_other,mig.t_other2",  # … but different records
+        spec,
+    )
+    assert result.stats.differing_cells == 1
+    assert result.stats.id_equal_cells == 0
+
+
+def test_relation_id_field_absent_on_a_frame_falls_back_to_label() -> None:
+    """A spec id_field missing from a frame must not crash compare_frames."""
+    spec = replace(FieldSpec("categ_id", "relation"), id_field="categ_id/id")
+    source = pl.DataFrame(
+        {"k": ["1"], "categ_id": ["Sales"], "categ_id/id": ["base.cat_sales"]}
+    )
+    target = pl.DataFrame({"k": ["1"], "categ_id": ["Sales"]})  # no id column
+    result = compare_frames(source, target, key="k", fields=[spec])
+    assert result.stats.differing_cells == 0
+
+
+def test_external_id_column_is_kept_out_of_the_reported_rows() -> None:
+    """The ``field/id`` lever must not leak into only-in / duplicate row sets."""
+    spec = replace(FieldSpec("categ_id", "relation"), id_field="categ_id/id")
+    source = pl.DataFrame(
+        {
+            "k": ["1", "2"],
+            "categ_id": ["Sales", "Only here"],
+            "categ_id/id": ["base.cat_sales", "base.cat_x"],
+        }
+    )
+    target = pl.DataFrame(
+        {"k": ["1"], "categ_id": ["Sales"], "categ_id/id": ["base.cat_sales"]}
+    )
+    result = compare_frames(source, target, key="k", fields=[spec])
+    assert result.stats.only_in_source == 1
+    assert "categ_id/id" not in result.only_in_source.columns
+    assert "categ_id" in result.only_in_source.columns
+
+
 def test_relation_id_match_can_be_turned_off() -> None:
     """With the option off, a renamed record (same id) is a difference again."""
     spec = FieldSpec("categ_id", "relation")
