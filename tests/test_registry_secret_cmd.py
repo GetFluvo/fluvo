@@ -60,13 +60,14 @@ def test_fail_file_env_hint_does_not_run_the_secret_cmd(tmp_path: Path) -> None:
 
 def test_fail_file_env_hint_returns_the_file_for_a_file_entry(tmp_path: Path) -> None:
     """A ``file =`` entry hint is the file path, so the env follows its stem."""
-    (tmp_path / "legacy.conf").write_text("[Connection]\nhostname = h\n")
+    conf = tmp_path / "legacy.conf"
+    conf.write_text("[Connection]\nhostname = h\n")
     reg = tmp_path / "reg.toml"
-    reg.write_text(
-        f'schema = 1\n[connections.legacy]\nfile = "{tmp_path / "legacy.conf"}"\n'
-    )
+    # A TOML *literal* (single-quoted) string: a Windows path's backslashes are
+    # not escape sequences there, so the registry parses on every OS.
+    reg.write_text(f"schema = 1\n[connections.legacy]\nfile = '{conf}'\n")
     hint = registry.fail_file_env_hint("legacy", str(reg))
-    assert hint == str(tmp_path / "legacy.conf")
+    assert hint == str(conf)
 
 
 def test_api_key_cmd_stdout_is_trimmed_and_used(tmp_path: Path) -> None:

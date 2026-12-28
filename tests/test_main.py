@@ -3767,11 +3767,12 @@ class TestStepFailFileConnectionResolution:
         self, tmp_path: Path
     ) -> None:
         """A registry ``file =`` entry names its env from the file's stem."""
-        (tmp_path / "legacy.conf").write_text("[Connection]\nhostname = h\n")
+        conf = tmp_path / "legacy.conf"
+        conf.write_text("[Connection]\nhostname = h\n")
         reg = tmp_path / "reg.toml"
-        reg.write_text(
-            f'schema = 1\n\n[connections.legacy]\nfile = "{tmp_path / "legacy.conf"}"\n'
-        )
+        # TOML literal (single-quoted) string: a Windows path's backslashes are
+        # not escape sequences there, so the registry parses on every OS.
+        reg.write_text(f"schema = 1\n\n[connections.legacy]\nfile = '{conf}'\n")
         src = tmp_path / "res_partner.csv"
         src.write_text("id;name\n")
         with_ = {
