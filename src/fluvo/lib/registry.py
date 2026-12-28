@@ -345,6 +345,33 @@ def resolve_connection(key: str, registry_path: str) -> str | dict[str, Any]:
     return _resolve_inline(key, entry)
 
 
+def fail_file_env_hint(key: str, registry_path: str) -> str | dict[str, Any]:
+    """Name the fail-file environment for a key without resolving its secret.
+
+    :func:`resolve_connection` resolves an inline entry's secret (running a
+    ``*_cmd`` or requiring a ``*_env``). Naming the fail-file directory must not
+    trigger that side effect, so this returns only what the directory needs: the
+    connection file's path for a ``file =`` entry (the env follows its stem, as a
+    real run does), or ``{"_env_name": key}`` for an inline entry (the env is the
+    key). Any problem reading the registry falls back to the key.
+
+    Args:
+        key: The connection key given with ``connection:`` in a flow step.
+        registry_path: The registry file to read.
+
+    Returns:
+        str | dict[str, Any]: A connection-file path, or ``{"_env_name": key}``.
+    """
+    try:
+        connections = _registry_connections(registry_path)
+        entry = connections.get(key)
+    except (InputError, OSError):
+        return {"_env_name": key}
+    if isinstance(entry, dict) and set(entry) == {"file"}:
+        return str(entry["file"])
+    return {"_env_name": key}
+
+
 def _registry_connections(registry_path: str) -> dict[str, Any]:
     """The validated ``connections`` table of a registry.
 

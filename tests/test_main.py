@@ -3731,24 +3731,55 @@ class TestStepFailFileConnectionResolution:
         path = __main__._step_fail_file("import", with_)
         assert path == str(tmp_path / "staging" / "res_partner_fail.csv")
 
-    @patch("fluvo.__main__._resolve_registry_key")
     def test_registry_connection_env_locates_the_fail_file(
-        self, mock_resolve: MagicMock, tmp_path: Path
+        self, tmp_path: Path
     ) -> None:
-        """A registry-keyed connection resolves to the same env directory.
+        """A registry-keyed connection names its env directory from the key.
 
-        Without resolving ``connection:`` this returned the bare input directory,
-        so a step whose fail file lives under the env subfolder read as ``ok``.
+        Without this the lookup returned the bare input directory, so a step
+        whose fail file lives under the env subfolder read as ``ok`` (#390).
         """
-        mock_resolve.return_value = {"_env_name": "staging"}
+        reg = tmp_path / "reg.toml"
+        reg.write_text(
+            "schema = 1\n\n"
+            "[connections.staging]\n"
+            'hostname = "s.example.com"\n'
+            'database = "s"\n'
+            'login = "l"\n'
+            # If the secret were resolved just to name a directory, this argv
+            # would run and exit non-zero, raising — the test would not get a
+            # clean path back. It must never run (HQ review).
+            'password_cmd = ["sh", "-c", "exit 7"]\n'
+        )
         src = tmp_path / "res_partner.csv"
         src.write_text("id;name\n")
         with_ = {
             "model": "res.partner",
             "filename": str(src),
             "connection": "staging",
+            "registry": str(reg),
             "separator": ";",
         }
         path = __main__._step_fail_file("import", with_)
         assert path == str(tmp_path / "staging" / "res_partner_fail.csv")
-        mock_resolve.assert_called_once_with("staging", None)
+
+    def test_registry_file_entry_env_follows_the_file_stem(
+        self, tmp_path: Path
+    ) -> None:
+        """A registry ``file =`` entry names its env from the file's stem."""
+        (tmp_path / "legacy.conf").write_text("[Connection]\nhostname = h\n")
+        reg = tmp_path / "reg.toml"
+        reg.write_text(
+            f'schema = 1\n\n[connections.legacy]\nfile = "{tmp_path / "legacy.conf"}"\n'
+        )
+        src = tmp_path / "res_partner.csv"
+        src.write_text("id;name\n")
+        with_ = {
+            "model": "res.partner",
+            "filename": str(src),
+            "connection": "legacy",
+            "registry": str(reg),
+            "separator": ";",
+        }
+        path = __main__._step_fail_file("import", with_)
+        assert path == str(tmp_path / "legacy" / "res_partner_fail.csv")

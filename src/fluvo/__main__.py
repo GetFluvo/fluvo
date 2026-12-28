@@ -791,6 +791,34 @@ def _invoke_step_command(command: str, with_: dict[str, Any]) -> StepOutcome:
     return StepOutcome(ok=ok, fail_file=fail_file, fail_rows=fail_rows, error=error)
 
 
+def _fail_file_config_hint(
+    connection: str | None, connection_file: str | None, registry: str | None
+) -> str | dict[str, Any]:
+    """Return just enough config to name a step's fail-file directory (#390).
+
+    Never resolves a connection's secret: an inline registry entry's ``*_cmd``
+    would run, or its ``*_env`` would be required, merely to name a directory.
+
+    Args:
+        connection: The step's ``connection:`` registry key, if any.
+        connection_file: The step's ``connection_file:`` path, if any.
+        registry: The step's ``registry:`` path, if any.
+
+    Returns:
+        str | dict[str, Any]: A path (env follows its stem) or ``_env_name`` hint.
+    """
+    if connection:
+        from .lib import registry as registry_lib
+
+        registry_path = registry_lib.discover_registry(registry)
+        if not registry_path:
+            return {"_env_name": connection}
+        return registry_lib.fail_file_env_hint(connection, registry_path)
+    if connection_file:
+        return connection_file
+    return ""
+
+
 def _step_fail_file(command: str, with_: dict[str, Any]) -> str | None:
     """Return the fail-file path a step would write, or None if not applicable.
 
@@ -804,21 +832,23 @@ def _step_fail_file(command: str, with_: dict[str, Any]) -> str | None:
     """
     # `filename` is the --file flag's param name (reading "file" missed it, #402).
     if command == "import" and with_.get("model") and with_.get("filename"):
-        # Resolve the connection the same way the command does, so the fail-file
-        # directory matches where the import actually wrote it. A step that gives
-        # `connection:` (a registry key) rather than `connection_file:` resolves
-        # to a config whose `_env_name` puts the fail file under an env subfolder;
-        # reading `connection_file` alone saw an empty path, found no env, and
-        # looked in the wrong directory — so a failing registry-keyed step could
-        # be reported `ok` (#390).
-        config = _resolve_config(
+        # Name the fail-file directory the same way the import does, so a failing
+        # step is not reported `ok`. A step that gives `connection:` (a registry
+        # key) rather than `connection_file:` lands the fail file under an env
+        # subfolder named after the key; reading `connection_file` alone saw an
+        # empty path, found no env, and looked in the wrong directory (#390).
+        #
+        # Only the env NAME is needed — never the resolved connection: resolving
+        # an inline registry entry would run its secret `*_cmd` or require a
+        # `*_env` just to name a directory (HQ review). `fail_file_env_hint`
+        # derives the env without that side effect.
+        config = _fail_file_config_hint(
             with_.get("connection"),
             with_.get("connection_file"),
             with_.get("registry"),
-            required=False,
         )
         return expected_fail_file(
-            config if config is not None else "",
+            config,
             with_["model"],
             with_["filename"],
             fail=bool(with_.get("fail")),
