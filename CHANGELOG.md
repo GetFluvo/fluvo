@@ -43,6 +43,15 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   xml-ids resolves to one deterministically (a real id over `__export__`, then
   the smallest), so two instances that share an id settle on the same one.
   `--no-relation-id-match` keeps the label-only comparison.
+- **`fluvo review` turns a fail file into a reviewable `review/` directory** —
+  one grouped summary plus the detail rows per owner bucket, with a
+  `buckets.json` manifest. A partial import's fail file mixes several
+  populations, each needing a different decision by a different person, and at
+  tens of thousands of rows it is too large to read; the grouped summary is one
+  row per distinct problem, so a bucket still fits on one screen, while the
+  detail file keeps every row for the fix pass. The report is read-only (it
+  never writes back to Odoo) and deterministic (re-running reproduces the same
+  group ids), so the artifacts diff cleanly across runs. ([#299])
 
 ## [0.2.2] — 2026-12-27
 
@@ -335,6 +344,7 @@ support — alongside the data-safety breaking changes below.
 [#409]: https://github.com/GetFluvo/fluvo/issues/409
 [#415]: https://github.com/GetFluvo/fluvo/issues/415
 [#416]: https://github.com/GetFluvo/fluvo/issues/416
+[#299]: https://github.com/GetFluvo/fluvo/issues/299
 [#428]: https://github.com/GetFluvo/fluvo/issues/428
 [#429]: https://github.com/GetFluvo/fluvo/issues/429
 [#430]: https://github.com/GetFluvo/fluvo/issues/430

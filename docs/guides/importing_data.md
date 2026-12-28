@@ -52,6 +52,52 @@ This powerful check allows you to "fail fast" with a clear error message, rather
 !!! note "Now Automatic"
     This behavior is now the default and runs automatically. The old `--verify-fields` flag has been removed and is no longer necessary.
 
+## Understanding the fail file
+
+When an import is only partially successful, the records that could not be
+written are collected in a `<model>_fail.csv` file, alongside the reason each
+one failed (`_ERROR_REASON`) and the bucket that owns the decision
+(`_FLUVO_BUCKET`). The bucket sorts each failure by *who decides* what to do
+about it, not by what is technically wrong:
+
+* **`fluvo_fixable`** — the source value was damaged before Fluvo saw it
+  (scientific notation, a lost leading zero); Fluvo can propose the correction.
+* **`client_decision`** — nothing is technically wrong, but a person must choose
+  (a posted entry that cannot be re-imported, a record missing a business
+  prerequisite).
+* **`blocked_missing_data`** — blocked on reference data that does not exist yet
+  (an unresolved external id, a missing category or parent).
+* **`unclassified`** — not yet recognised; the honest default. The taxonomy
+  grows as real reasons are seen, never by guessing.
+
+A `--fail` re-import ignores both meta columns, so you can feed the fail file
+straight back in once you have addressed the failures.
+
+### Making the fail file reviewable: `fluvo review`
+
+A fail file with tens of thousands of rows is not something a person can read,
+and mixing the buckets above makes it unusable as a client-facing artifact. The
+`review` command turns a finished fail file into a `review/` directory that
+splits each bucket into **two artifacts**:
+
+* a **grouped summary** (`<bucket>.summary.csv`) — one row per distinct problem
+  (failures that share a normalised reason), with a count and a representative
+  reason, so a bucket of thousands of rows fits on one screen; and
+* the **detail rows** (`<bucket>.detail.csv`) — every failed row of that bucket,
+  with all the original columns, for the fix pass.
+
+A `buckets.json` manifest names each bucket, its decision owner, and its row and
+group counts.
+
+```bash
+fluvo review res_partner_fail.csv
+# writes ./review/ next to the fail file; pass --out to choose another directory
+```
+
+The report is **read-only** — it only reads the fail file and writes nothing
+back to Odoo — and **deterministic**: re-running the same migration reproduces
+the same group ids, so the summaries diff cleanly across runs.
+
 ## The "Upsert" Strategy: How External IDs Work
 
 A core feature of `fluvo` is its ability to safely handle both creating new records and updating existing ones in a single process. This is often called an "upsert" (update or insert) operation, and it is the default behavior of the tool.
