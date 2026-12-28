@@ -29,6 +29,16 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   the smallest), so two instances that share an id settle on the same one.
   `--no-relation-id-match` keeps the label-only comparison.
 
+### Fixed
+
+- **`import` no longer rejects the standard Odoo `.id` column.** Odoo's `load()`
+  accepts `.id` (update a record by its database id) and `<field>/.id` (a related
+  record's database id) beside the external-id columns `id` and `<field>/id`, and
+  the guide already documents `.id`, but preflight flagged both as invalid
+  fields, so a valid Odoo load file could not be imported. Preflight now treats
+  `.id` and `<field>/.id` as the reserved addressing columns they are; a genuinely
+  unknown column still fails.
+
 ## [0.2.2] — 2026-12-27
 
 A correctness release for `compare` — it no longer writes to the Odoo instances

@@ -754,6 +754,27 @@ def _base_field_name(column: str) -> str:
     return column.split("/", 1)[0].split("@", 1)[0]
 
 
+def _is_addressing_column(column: str) -> bool:
+    """Whether a column addresses a record by database id rather than naming a field.
+
+    Odoo's ``load()`` accepts ``.id`` (the record's database id) and
+    ``<field>/.id`` (a related record's database id) alongside the external-id
+    columns ``id`` and ``<field>/id``. No field named ``.id`` exists on any
+    model, so these must be recognised as the reserved addressing columns they
+    are rather than validated against the model's fields. A ``<field>/.id`` is
+    addressing only when ``<field>`` is a real relational field, which the
+    base-name check still confirms; ``.id`` on its own is always valid.
+
+    Args:
+        column: The source CSV column name.
+
+    Returns:
+        bool: True for the bare ``.id`` column (``<field>/.id`` is left to the
+        base-name check, which accepts it when the field exists).
+    """
+    return column == ".id"
+
+
 def _validate_header(  # noqa: C901
     csv_header: list[str], odoo_fields: dict[str, Any], model: str
 ) -> bool:
@@ -762,7 +783,8 @@ def _validate_header(  # noqa: C901
     missing_fields = [
         field
         for field in csv_header
-        if (_base_field_name(field) not in odoo_field_names) or (field.endswith("/.id"))
+        if not _is_addressing_column(field)
+        and _base_field_name(field) not in odoo_field_names
     ]
 
     if missing_fields:

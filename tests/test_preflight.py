@@ -1728,3 +1728,57 @@ class TestFieldsCacheSelfHeal:
 
         assert ok is True  # the field that exists was not rejected
         mock_show_error_panel.assert_not_called()  # no "not a valid field" panel
+
+
+class TestValidateHeaderAddressingColumns:
+    """`_validate_header` accepts the Odoo database-id addressing columns (#gap2).
+
+    Odoo's ``load()`` accepts ``.id`` (update by database id) and ``<field>/.id``
+    (a related record's database id) next to the external-id columns ``id`` and
+    ``<field>/id``. Preflight used to reject both; it now treats them as the
+    reserved addressing columns they are.
+    """
+
+    FIELDS: ClassVar[dict[str, Any]] = {
+        "id": {"type": "integer"},
+        "name": {"type": "char"},
+        "parent_id": {"type": "many2one", "relation": "res.partner"},
+    }
+
+    @patch("fluvo.lib.preflight._show_error_panel")
+    def test_bare_dot_id_is_accepted(self, mock_panel: MagicMock) -> None:
+        """A ``.id`` column is a valid record-addressing column, not a field."""
+        ok = preflight._validate_header(
+            ["id", ".id", "name"], dict(self.FIELDS), "res.partner"
+        )
+        assert ok is True
+        mock_panel.assert_not_called()
+
+    @patch("fluvo.lib.preflight._show_error_panel")
+    def test_relational_dot_id_is_accepted(self, mock_panel: MagicMock) -> None:
+        """A ``<field>/.id`` on a real relational field is accepted."""
+        ok = preflight._validate_header(
+            ["id", "parent_id/.id"], dict(self.FIELDS), "res.partner"
+        )
+        assert ok is True
+        mock_panel.assert_not_called()
+
+    @patch("fluvo.lib.preflight._show_error_panel")
+    def test_an_unknown_field_is_still_rejected(self, mock_panel: MagicMock) -> None:
+        """A column that is neither a field nor an addressing column still fails."""
+        ok = preflight._validate_header(
+            ["id", "bogus"], dict(self.FIELDS), "res.partner"
+        )
+        assert ok is False
+        mock_panel.assert_called_once()
+
+    @patch("fluvo.lib.preflight._show_error_panel")
+    def test_dot_id_on_an_unknown_field_is_still_rejected(
+        self, mock_panel: MagicMock
+    ) -> None:
+        """``<unknown>/.id`` is rejected because the base field does not exist."""
+        ok = preflight._validate_header(
+            ["id", "bogus/.id"], dict(self.FIELDS), "res.partner"
+        )
+        assert ok is False
+        mock_panel.assert_called_once()
