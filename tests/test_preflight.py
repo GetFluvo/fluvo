@@ -1782,3 +1782,56 @@ class TestValidateHeaderAddressingColumns:
         )
         assert ok is False
         mock_panel.assert_called_once()
+
+    @patch("fluvo.lib.preflight._show_error_panel")
+    def test_id_suffix_on_a_scalar_field_is_rejected(
+        self, mock_panel: MagicMock
+    ) -> None:
+        """``name/.id`` is rejected: a relational suffix needs a relational field.
+
+        Otherwise a foreign database id in a ``<scalar>/.id`` column would sail
+        through and link to whatever record happens to hold that id.
+        """
+        ok = preflight._validate_header(
+            ["id", "name/.id"], dict(self.FIELDS), "res.partner"
+        )
+        assert ok is False
+        message = mock_panel.call_args[0][1]
+        assert "name/.id" in message and "not a relation" in message
+
+    @patch("fluvo.lib.preflight._show_error_panel")
+    def test_external_id_suffix_on_a_scalar_field_is_rejected(
+        self, mock_panel: MagicMock
+    ) -> None:
+        """``name/id`` is likewise rejected on a scalar field."""
+        ok = preflight._validate_header(
+            ["id", "name/id"], dict(self.FIELDS), "res.partner"
+        )
+        assert ok is False
+        mock_panel.assert_called_once()
+
+    @patch("fluvo.lib.preflight.log")
+    @patch("fluvo.lib.preflight._show_error_panel")
+    def test_db_id_columns_warn_about_this_database(
+        self, mock_panel: MagicMock, mock_log: MagicMock
+    ) -> None:
+        """A ``.id`` / ``<field>/.id`` column warns that ids are this-database only."""
+        ok = preflight._validate_header(
+            ["id", ".id", "parent_id/.id"], dict(self.FIELDS), "res.partner"
+        )
+        assert ok is True
+        warned = " ".join(str(c.args[0]) for c in mock_log.warning.call_args_list)
+        assert "THIS database" in warned
+
+    @patch("fluvo.lib.preflight.log")
+    @patch("fluvo.lib.preflight._show_error_panel")
+    def test_external_id_columns_do_not_warn(
+        self, mock_panel: MagicMock, mock_log: MagicMock
+    ) -> None:
+        """An external-id ``<field>/id`` column carries no database-id warning."""
+        ok = preflight._validate_header(
+            ["id", "parent_id/id"], dict(self.FIELDS), "res.partner"
+        )
+        assert ok is True
+        warned = " ".join(str(c.args[0]) for c in mock_log.warning.call_args_list)
+        assert "THIS database" not in warned

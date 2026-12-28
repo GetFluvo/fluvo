@@ -754,25 +754,52 @@ def _base_field_name(column: str) -> str:
     return column.split("/", 1)[0].split("@", 1)[0]
 
 
-def _is_addressing_column(column: str) -> bool:
-    """Whether a column addresses a record by database id rather than naming a field.
+#: Odoo field types a ``<field>/id`` / ``<field>/.id`` suffix can address.
+_RELATIONAL_TYPES = {"many2one", "one2many", "many2many"}
 
-    Odoo's ``load()`` accepts ``.id`` (the record's database id) and
-    ``<field>/.id`` (a related record's database id) alongside the external-id
-    columns ``id`` and ``<field>/id``. No field named ``.id`` exists on any
-    model, so these must be recognised as the reserved addressing columns they
-    are rather than validated against the model's fields. A ``<field>/.id`` is
-    addressing only when ``<field>`` is a real relational field, which the
-    base-name check still confirms; ``.id`` on its own is always valid.
+
+def _is_addressing_column(column: str) -> bool:
+    """Whether a column addresses a record by its own database id.
+
+    Odoo's ``load()`` accepts ``.id`` — the record's own database id — alongside
+    the external-id column ``id``. No field named ``.id`` exists on any model, so
+    the bare ``.id`` must be recognised as the reserved addressing column it is
+    rather than validated against the model's fields. A ``<field>/.id`` is not
+    handled here: its ``<field>`` is validated, and required to be relational, in
+    :func:`_validate_header`.
 
     Args:
         column: The source CSV column name.
 
     Returns:
-        bool: True for the bare ``.id`` column (``<field>/.id`` is left to the
-        base-name check, which accepts it when the field exists).
+        bool: True only for the bare ``.id`` column.
     """
     return column == ".id"
+
+
+def _relational_suffix_error(column: str, odoo_fields: dict[str, Any]) -> bool:
+    """Whether a ``/id`` / ``/.id`` column names a non-relational base field.
+
+    A suffix such as ``/id`` or ``/.id`` addresses a *related* record, so it is
+    meaningful only on a relational field. On a scalar field it is nonsense —
+    and a ``<scalar>/.id`` carrying a foreign database id would otherwise sail
+    through and link to whatever record happens to hold that id.
+
+    Args:
+        column: The source CSV column name.
+        odoo_fields: ``fields_get`` metadata for the target model.
+
+    Returns:
+        bool: True when the column has a relational suffix but its base field
+        exists and is not relational.
+    """
+    if "/" not in column:
+        return False
+    base = _base_field_name(column)
+    info = odoo_fields.get(base)
+    if info is None:
+        return False  # a missing base field is reported separately
+    return info.get("type") not in _RELATIONAL_TYPES
 
 
 def _validate_header(  # noqa: C901
@@ -786,17 +813,40 @@ def _validate_header(  # noqa: C901
         if not _is_addressing_column(field)
         and _base_field_name(field) not in odoo_field_names
     ]
+    non_relational_suffix = [
+        field for field in csv_header if _relational_suffix_error(field, odoo_fields)
+    ]
 
-    if missing_fields:
+    if missing_fields or non_relational_suffix:
         error_message = "The following columns do not exist on the Odoo model:\n"
         for field in missing_fields:
             error_message += f"  - '{field}' is not a valid field on model '{model}'\n"
-        error_message += (
-            "\nIf a field does exist in Odoo, the module providing it is not "
-            "installed on this database."
-        )
+        for field in non_relational_suffix:
+            base = _base_field_name(field)
+            error_message += (
+                f"  - '{field}' uses a relational id suffix, but '{base}' is a "
+                f"'{odoo_fields[base].get('type')}' field, not a relation\n"
+            )
+        if missing_fields:
+            error_message += (
+                "\nIf a field does exist in Odoo, the module providing it is not "
+                "installed on this database."
+            )
         _show_error_panel("Invalid Fields Found", error_message)
         return False
+
+    # A `.id` / `<field>/.id` column carries a raw database id, which is only
+    # meaningful on THIS database. Say so once, so a file carrying ids minted on
+    # another instance is not trusted to address the right records here.
+    db_id_columns = [f for f in csv_header if f == ".id" or f.endswith("/.id")]
+    if db_id_columns:
+        log.warning(
+            "Column(s) %s address records by raw database id (`.id`). A database "
+            "id is only valid on THIS database; ids exported from another "
+            "instance will point at different records here. Use the external id "
+            "(`id` / `<field>/id`) to move records between databases.",
+            ", ".join(repr(c) for c in db_id_columns),
+        )
 
     # Check for readonly fields that will be silently ignored
     readonly_fields = []
