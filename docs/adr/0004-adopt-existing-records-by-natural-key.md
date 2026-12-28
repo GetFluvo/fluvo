@@ -2,7 +2,34 @@
 
 ## Status
 
-Proposed. Not implemented.
+Accepted. First increment implemented — see **Implementation status** below.
+
+## Implementation status
+
+The first increment ships the mechanism as a standalone `fluvo adopt` step
+rather than folding `--adopt-by` into the `import` preflight. This keeps the
+write-side feature off the main load path while the behaviour settles:
+
+```text
+fluvo adopt --connection-file t.conf --model res.partner --file partners.csv \
+    --adopt-by vat --dry-run
+fluvo adopt --connection-file t.conf --model res.partner --file partners.csv \
+    --adopt-by vat
+fluvo import --connection-file t.conf --file partners.csv --model res.partner
+```
+
+`adopt` computes the plan, refuses an external id under an installed module's
+name before writing anything (§7), writes one `ir.model.data` row per adopted
+record, and writes an adoption log and a fail file next to the input. `--dry-run`
+reports the per-bucket counts and writes nothing (§8). The `res.partner`
+parent-filter (§3 pitfall), the adopt-a-target-at-most-once rule (§5), the empty
+-key policy (`--adopt-empty-key`, §5), and the company scope (§4) are all in.
+
+Deferred to a follow-up increment: relational key columns (`field/id`, §3
+"compare by record" — rejected for now with a clear message), `--adopt-by`/`adopt_by`
+folded into the `import` command and its preflight ordering (§6), and the
+reading-strategy measurement in the open point (the increment reads only the
+keys present in the file, bounded by the file's footprint).
 
 ## Context
 
