@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted. First increment implemented — see **Implementation status** below.
+Proposed. A first increment is implemented behind a standalone command — see
+**Implementation status** below — but acceptance of the decision is still open.
 
 ## Implementation status
 
