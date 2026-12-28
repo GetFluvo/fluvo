@@ -84,6 +84,18 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   left failed rows could be reported `ok` (#390). The fail-file lookup now
   resolves the connection exactly as the command does, for both forms.
 
+### Added
+
+- **`export --allow-export-xmlids`, and a warning when `export` would write to the
+  instance it reads.** Exporting `id` or `<field>/id` via Odoo's `export_data`
+  mints an `__export__` external id in `ir.model.data` for every record that has
+  none — a write on the instance being read, which on a migration source is
+  usually a production database (the same cause fixed for `compare` in #474).
+  `export` now warns before running when `id`/`<field>/id` is requested on that
+  path, pointing to `.id` / `<field>/.id` (which read the database id without
+  writing); `--allow-export-xmlids` acknowledges the write and silences the
+  warning.
+
 ## [0.2.2] — 2026-12-27
 
 A correctness release for `compare` — it no longer writes to the Odoo instances

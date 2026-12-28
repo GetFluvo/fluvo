@@ -817,6 +817,7 @@ def _determine_export_strategy(
     model: str,
     header: list[str],
     technical_names: bool,
+    allow_export_xmlids: bool = False,
 ) -> tuple[
     Any | None,
     Any | None,
@@ -904,6 +905,23 @@ def _determine_export_strategy(
         log.info("Exporting using 'read' method for raw database values.")
     else:
         log.info("Exporting using 'export_data' method for human-readable values.")
+        # The export_data path is the only one that writes: Odoo mints an
+        # ``__export__`` external id in ir.model.data for every record that has
+        # none, for each ``id`` / ``<field>/id`` column. On a migration source —
+        # usually a production database you are only meant to read — that is an
+        # unintended write (the same cause #474 fixed for ``compare``). Warn
+        # before the export runs; ``.id`` / ``<field>/.id`` read the database id
+        # without writing, and ``--allow-export-xmlids`` silences this.
+        mints = [f for f in header if f == "id" or f.endswith("/id")]
+        if mints and not allow_export_xmlids:
+            log.warning(
+                "Exporting %s with the 'export_data' method can create "
+                "__export__ external ids in ir.model.data for records that have "
+                "none — a write on the instance being read. Use '.id' / "
+                "'<field>/.id' to read the database id without writing, or pass "
+                "--allow-export-xmlids to silence this warning.",
+                ", ".join(repr(f) for f in mints),
+            )
 
     if force_read_method and not is_hybrid:
         invalid_fields = [f for f in header if "/" in f and not f.endswith("/.id")]
@@ -992,12 +1010,16 @@ def export_data(  # noqa: D417
     streaming: bool = False,
     resume_session: str | None = None,
     sanitize_newlines: str | None = None,
+    allow_export_xmlids: bool = False,
 ) -> tuple[bool, str | None, int, pl.DataFrame | None]:
     """Exports data from an Odoo model, with support for resumable sessions.
 
     Args:
         sanitize_newlines: If provided, replace newlines in text fields with this
             string (e.g., " | "). Prevents CSV corruption from embedded newlines.
+        allow_export_xmlids: Acknowledge that exporting ``id`` / ``<field>/id``
+            via the ``export_data`` method may mint ``__export__`` external ids on
+            the instance being read, silencing the warning about that write.
     """
     session_id = resume_session or cache.generate_session_id(model, domain, header)
     session_dir = cache.get_session_dir(session_id)
@@ -1011,7 +1033,9 @@ def export_data(  # noqa: D417
         force_read_method,
         is_hybrid,
         enrich_main_xml_id,
-    ) = _determine_export_strategy(config, model, header, technical_names)
+    ) = _determine_export_strategy(
+        config, model, header, technical_names, allow_export_xmlids
+    )
     if not connection or not model_obj or not fields_info:
         return False, session_id, 0, None
 

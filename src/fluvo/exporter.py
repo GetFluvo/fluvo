@@ -277,10 +277,14 @@ def run_export(  # noqa: C901, D417
     languages: str | None = None,
     since: str | None = None,
     since_field: str = "write_date",
+    allow_export_xmlids: bool = False,
 ) -> None:
     """Orchestrates the data export process.
 
     Args:
+        allow_export_xmlids: Acknowledge that exporting ``id`` / ``<field>/id``
+            via the ``export_data`` method may mint ``__export__`` external ids on
+            the source, silencing the warning about that write.
         sanitize_newlines: If provided, replace embedded newlines in text fields
             with this string (e.g., " | "). Prevents CSV corruption.
         languages: If provided, comma-separated language codes to export
@@ -457,6 +461,7 @@ def run_export(  # noqa: C901, D417
             streaming=False,
             resume_session=resume_session,
             sanitize_newlines=sanitize_newlines,
+            allow_export_xmlids=allow_export_xmlids,
         )
         if not ok or frame is None:
             _show_error_panel(
@@ -495,6 +500,7 @@ def run_export(  # noqa: C901, D417
         streaming=streaming,
         resume_session=resume_session,
         sanitize_newlines=sanitize_newlines,
+        allow_export_xmlids=allow_export_xmlids,
     )
 
     if success:

@@ -1577,3 +1577,58 @@ def test_create_new_session_writes_ids(tmp_path: Path) -> None:
     assert _json.loads((tmp_path / "all_ids.json").read_text()) == [10, 20, 30]
     assert (tmp_path / "completed_ids.txt").exists()
     model.search.assert_called_once()
+
+
+class TestExportXmlIdMintWarning:
+    """Exporting `id`/`<field>/id` warns about minting on the source (#gap3).
+
+    The `export_data` method writes an `__export__` external id into
+    ir.model.data for every record that has none — a write on the instance being
+    read. The strategy step warns before the export runs, unless the caller
+    acknowledges it with ``--allow-export-xmlids``.
+    """
+
+    @patch("fluvo.export_threaded.log")
+    def test_warns_when_exporting_id_via_export_data(
+        self, mock_log: MagicMock, mock_conf_lib: MagicMock
+    ) -> None:
+        """A bare `id` on the export_data path warns about minting."""
+        _determine_export_strategy("dummy.conf", "res.partner", ["id", "name"], False)
+        warnings = " ".join(str(c.args[0]) for c in mock_log.warning.call_args_list)
+        assert "__export__" in warnings
+
+    @patch("fluvo.export_threaded.log")
+    def test_allow_flag_silences_the_warning(
+        self, mock_log: MagicMock, mock_conf_lib: MagicMock
+    ) -> None:
+        """--allow-export-xmlids (the last arg) acknowledges and silences it."""
+        _determine_export_strategy(
+            "dummy.conf", "res.partner", ["id", "name"], False, True
+        )
+        warnings = " ".join(str(c.args[0]) for c in mock_log.warning.call_args_list)
+        assert "__export__" not in warnings
+
+    @patch("fluvo.export_threaded.log")
+    def test_no_warning_on_the_read_path(
+        self, mock_log: MagicMock, mock_conf_lib: MagicMock
+    ) -> None:
+        """`.id` reads the database id (read path), so nothing is minted."""
+        _determine_export_strategy("dummy.conf", "res.partner", [".id", "name"], False)
+        warnings = " ".join(str(c.args[0]) for c in mock_log.warning.call_args_list)
+        assert "__export__" not in warnings
+
+    @patch("fluvo.export_threaded.log")
+    def test_warns_for_a_relation_field_id(
+        self, mock_log: MagicMock, mock_conf_lib: MagicMock
+    ) -> None:
+        """A `<field>/id` relation column on the export_data path also warns."""
+        mock_conf_lib.return_value.get_model.return_value.fields_get.return_value = {
+            "id": {"type": "integer"},
+            "name": {"type": "char"},
+            "parent_id": {"type": "many2one", "relation": "res.partner"},
+        }
+        _determine_export_strategy(
+            "dummy.conf", "res.partner", ["name", "parent_id/id"], False
+        )
+        warnings = " ".join(str(c.args[0]) for c in mock_log.warning.call_args_list)
+        assert "__export__" in warnings
