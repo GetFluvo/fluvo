@@ -24,6 +24,15 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   hold, a many2one keeps its label, but a many2many is left out of the fix for
   review — its value column holds raw source database ids that mean nothing in
   the target.
+- **Declarative `mapping:` ergonomics: bare-string shorthand, `substitute`
+  `table:` alias, and `on_missing: default`.** A column may now be written as a
+  bare source-column name (`name: Name`) as shorthand for `name: {copy: Name}`.
+  A `substitute` accepts its lookup under `table:` as an alias of `map:`, and a
+  new `on_missing: default` policy (with a `default:` value) substitutes that
+  value for any value not in the table. The deliberately-deferred primitives
+  `relation`, `py` and `write` are now rejected with a message that names them
+  as not-yet-supported and why, instead of a generic "unknown primitive".
+
 - **`compare` decides relation fields on the external id between two Odoo
   instances.** With `--against-connection`, a relation field is read with its
   external id alongside its label and compared on the id wherever both sides
