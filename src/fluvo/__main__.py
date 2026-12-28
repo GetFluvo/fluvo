@@ -804,8 +804,21 @@ def _step_fail_file(command: str, with_: dict[str, Any]) -> str | None:
     """
     # `filename` is the --file flag's param name (reading "file" missed it, #402).
     if command == "import" and with_.get("model") and with_.get("filename"):
+        # Resolve the connection the same way the command does, so the fail-file
+        # directory matches where the import actually wrote it. A step that gives
+        # `connection:` (a registry key) rather than `connection_file:` resolves
+        # to a config whose `_env_name` puts the fail file under an env subfolder;
+        # reading `connection_file` alone saw an empty path, found no env, and
+        # looked in the wrong directory — so a failing registry-keyed step could
+        # be reported `ok` (#390).
+        config = _resolve_config(
+            with_.get("connection"),
+            with_.get("connection_file"),
+            with_.get("registry"),
+            required=False,
+        )
         return expected_fail_file(
-            with_.get("connection_file", ""),
+            config if config is not None else "",
             with_["model"],
             with_["filename"],
             fail=bool(with_.get("fail")),
