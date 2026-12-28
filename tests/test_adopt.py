@@ -113,6 +113,23 @@ class TestPlanAdoption:
         assert plan.to_adopt == {}
         assert "mig.p1" in plan.decisions[0].reason
 
+    def test_a_row_with_no_external_id_is_never_adopted(self) -> None:
+        """An empty id can only create: there is nothing to point at the match."""
+        rows = [{"id": "", "name": "x", "vat": "NL01"}]
+        plan = adopt.plan_adoption(rows, ["vat"], _index(NL01=[7]), {})
+        assert plan.decisions[0].bucket == CREATE
+        assert plan.to_adopt == {}
+
+    def test_two_empty_id_rows_do_not_collide(self) -> None:
+        """Two blank-id rows both create and never share an empty to_adopt key."""
+        rows = [
+            {"id": "", "name": "a", "vat": "NL01"},
+            {"id": "", "name": "b", "vat": "NL02"},
+        ]
+        plan = adopt.plan_adoption(rows, ["vat"], _index(NL01=[7], NL02=[8]), {})
+        assert [d.bucket for d in plan.decisions] == [CREATE, CREATE]
+        assert plan.to_adopt == {}
+
     def test_composite_key(self) -> None:
         """A composite key matches on the full tuple."""
         rows = [{"id": "mig.s1", "code": "A", "company_id": "1"}]
@@ -259,7 +276,7 @@ class FakeConnection:
 def conn() -> FakeConnection:
     """A fake connection with the models adoption touches."""
     c = FakeConnection()
-    c.fields["res.partner"] = {"id", "vat", "parent_id", "company_id"}
+    c.fields["res.partner"] = {"id", "vat", "parent_id", "company_id", "active"}
     c.fields["ir.model.data"] = {"module", "name", "model", "res_id"}
     c.fields["ir.module.module"] = {"name", "state"}
     c.fields["res.company"] = {"id"}
@@ -287,6 +304,15 @@ class TestBuildTargetIndex:
         assert ("NL01",) in index  # shared
         assert ("NL03",) in index  # own company
         assert ("NL02",) not in index  # other company
+
+    def test_archived_records_are_matched(self, conn: FakeConnection) -> None:
+        """An archived record still occupies its key and is a candidate (§3)."""
+        archived = conn.add(
+            "res.partner", vat="NL01", parent_id=False, company_id=False, active=False
+        )
+        rows = [{"id": "mig.p1", "vat": "NL01"}]
+        index, _ = adopt.build_target_index(conn, "res.partner", ["vat"], rows, None)
+        assert index[("NL01",)] == [adopt.TargetRecord(archived, frozenset())]
 
     def test_known_ids_are_read(self, conn: FakeConnection) -> None:
         """A file id the target already holds is returned with its db id."""

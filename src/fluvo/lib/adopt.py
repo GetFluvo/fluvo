@@ -207,6 +207,14 @@ def plan_adoption(  # noqa: C901
         key = _key_of(row, key_cols)
         candidates = target_index.get(key, [])
 
+        if ext_id == "":
+            # A row with no external id has nothing to adopt with: there is no id
+            # to point at the matched record, and two such rows would collide on
+            # the empty key in ``to_adopt``. It can only create (the blank-id
+            # behaviour the import already has), never adopt.
+            decisions.append(RowDecision(i, ext_id, key, CREATE))
+            continue
+
         if any(v == "" for v in key):
             bucket = CREATE if empty_key_policy == "create" else EMPTY_KEY
             reason = "" if bucket == CREATE else "empty value in a key column"
@@ -352,7 +360,7 @@ def build_target_index(
         already holds.
     """
     model_obj = connection.get_model(model)
-    fields_meta = model_obj.fields_get([*key_cols, "company_id"], ["type"])
+    fields_meta = model_obj.fields_get([*key_cols, "company_id", "active"], ["type"])
     company_aware = "company_id" in fields_meta
 
     first = key_cols[0]
@@ -361,6 +369,12 @@ def build_target_index(
     )
 
     base_domain: list[Any] = []
+    # An archived record still occupies its key (ADR 0004 §3). Odoo's search
+    # hides ``active = False`` records by default, which would make an archived
+    # match invisible and turn the row into a duplicate-creating CREATE; include
+    # both states explicitly on a model that has the ``active`` field.
+    if "active" in fields_meta:
+        base_domain.append(("active", "in", [True, False]))
     if model == "res.partner":
         base_domain.append(("parent_id", "=", False))
     if companies and company_aware:
