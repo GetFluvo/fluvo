@@ -282,6 +282,11 @@ class CompareResult:
         unkeyed_source: Original source rows with an empty or partial key.
         unkeyed_target: The same, on the target side.
         stats: The counts.
+        only_in_source_rows: The source-frame row indices behind
+            ``only_in_source``. The reported frame has the external-id columns
+            stripped (they are a comparison lever, not user-facing data), but
+            the fix builder needs those columns to write a create's relations by
+            id, so it re-reads these rows from the full source frame.
     """
 
     differences: pl.DataFrame
@@ -292,6 +297,7 @@ class CompareResult:
     unkeyed_source: pl.DataFrame
     unkeyed_target: pl.DataFrame
     stats: CompareStats = field(default_factory=CompareStats)
+    only_in_source_rows: list[int] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------
@@ -1057,6 +1063,7 @@ def compare_frames(
         unkeyed_source=_shown(source, src_unkeyed),
         unkeyed_target=_shown(target, tgt_unkeyed),
         stats=stats,
+        only_in_source_rows=only_source,
     )
 
 
@@ -1622,7 +1629,9 @@ def _fixable_relation_ids(
     empty ``field/id`` would *clear* the relation, so a field is written by id
     only when every row the fix writes carries a real xmlid for it (not blank, not
     a synthetic ``__export__``/``__import__`` id); otherwise the label is kept and
-    that field's id-only differences stay open for review.
+    that field's id-only differences stay open for review. For a many2many every
+    *member* must carry one too: writing ``field/id`` with fewer ids than the
+    cell has members would silently drop the members that lack an external id.
 
     Args:
         written: The source rows the fix will write (updates and creates).
@@ -1637,7 +1646,19 @@ def _fixable_relation_ids(
         if s.id_field and s.id_field in written.columns and written.height:
             col = written[s.id_field].cast(pl.String, strict=False).fill_null("")
             real = (col != "") & ~col.str.contains(r"__export__\.|__import__\.")
-            if bool(real.all()):
+            ok = real
+            if s.is_list and s.name in written.columns:
+                # A many2many is a set of members. Writing ``field/id`` with fewer
+                # ids than the cell has members would drop the members that lack
+                # an external id (silent data loss on import), so a many2many is
+                # written by id only when *every* member carries one — the same
+                # "fully" condition the comparison uses (#469). Rows passing
+                # ``real`` carry no synthetic id, so the real-id count is just the
+                # id column's member count.
+                members = written.select(_member_count(s.name)).to_series()
+                ids = written.select(_member_count(s.id_field)).to_series()
+                ok = ok & (members == ids)
+            if bool(ok.all()):
                 id_for[s.name] = s.id_field
     return id_for
 
@@ -1722,10 +1743,17 @@ def build_fix_frame(
         else None
     )
     src_rows = rows["source_row"].to_list() if rows is not None else []
+    # Creates are read from the full source frame, not result.only_in_source,
+    # which has the external-id columns stripped for reporting. Reading them here
+    # keeps the create part's schema identical to the update part's (so the
+    # concat below cannot raise on differing lengths) and lets a create's
+    # relations be written by id, exactly like an update's.
+    create_rows = result.only_in_source_rows if include_creates else []
+    create_src = source[create_rows] if create_rows else source.head(0)
 
     written_parts = [source[src_rows]] if src_rows else []
-    if include_creates and result.only_in_source.height:
-        written_parts.append(result.only_in_source)
+    if create_rows:
+        written_parts.append(create_src)
     written = (
         pl.concat(written_parts, how="vertical_relaxed")
         if written_parts
@@ -1754,9 +1782,9 @@ def build_fix_frame(
                 pl.lit("update").alias(ACTION_COLUMN)
             )
         )
-    if include_creates and result.only_in_source.height:
-        new = result.only_in_source.select(values())
-        raw_keys = result.only_in_source.select(
+    if create_rows:
+        new = create_src.select(values())
+        raw_keys = create_src.select(
             [pl.col(k).cast(pl.String, strict=False).fill_null("") for k in key]
         ).rows()
         ids = (

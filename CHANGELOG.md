@@ -16,9 +16,12 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   (`Sales [mig.c_a] → Sales [mig.c_b]`). And `--write-fixes` writes the source's
   external id (`country_id/id`) for such a field instead of the label, so the fix
   actually repoints the relation on import — writing the label back would match
-  the target's own record and change nothing. A field is written by id only when
+  the target's own record and change nothing. Records that exist only in the
+  source are written the same way, by id. A field is written by id only when
   every row in the fix carries a real external id for it (an empty `field/id`
-  would clear the relation); otherwise the label is kept.
+  would clear the relation), and, for a many2many, only when every *member*
+  carries one (writing fewer ids than members would drop the rest); otherwise
+  the label is kept.
 - **`compare` decides relation fields on the external id between two Odoo
   instances.** With `--against-connection`, a relation field is read with its
   external id alongside its label and compared on the id wherever both sides
