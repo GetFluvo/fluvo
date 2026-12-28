@@ -975,17 +975,19 @@ def test_a_create_writes_the_relation_by_its_source_external_id() -> None:
     assert created["team_id/id"].to_list() == ["x.sales1"]
 
 
-def test_a_many2many_missing_a_member_id_is_not_written_by_id() -> None:
-    """A many2many with fewer ids than members keeps the label, never loses one.
+def test_a_many2many_missing_a_member_id_is_left_open_for_review() -> None:
+    """A many2many with fewer ids than members is written neither way.
 
     The source names three members but carries only two external ids. Writing
-    ``tag_ids/id`` with those two would drop the third member on import, so the
-    field falls back to the label column instead of writing a lossy id set.
+    ``tag_ids/id`` with those two would drop the third member on import, and the
+    value column ``tag_ids`` holds the source's raw database ids (which mean
+    nothing in the target), so neither is written: the field is left out of the
+    fix, open for review.
     """
     source = pl.DataFrame(
         {
             "ref": ["A"],
-            "tag_ids": ["11,12,13"],  # three members
+            "tag_ids": ["11,12,13"],  # three members, raw source database ids
             "tag_ids/id": ["t.one,t.two"],  # only two external ids
         }
     )
@@ -999,7 +1001,7 @@ def test_a_many2many_missing_a_member_id_is_not_written_by_id() -> None:
     )
     fixes = _rel_fix(source, target, FieldSpec("tag_ids", "relation", is_list=True))
     assert "tag_ids/id" not in fixes.columns  # the lossy id set is not written
-    assert "tag_ids" in fixes.columns
+    assert "tag_ids" not in fixes.columns  # nor the raw source database ids
 
 
 def test_a_many2many_with_every_member_id_is_written_by_id() -> None:

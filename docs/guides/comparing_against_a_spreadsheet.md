@@ -252,9 +252,10 @@ Values are written in the form Odoo's import accepts:
   different record) is actually repointed, which writing the label back would
   not do. This is used only when every row in the fix has a real external id for
   the field — and, for a many2many, only when every *member* carries one, since
-  writing fewer ids than the cell has members would drop the rest; otherwise the
-  label is written, and the field's id-only differences stay open (give the
-  records external ids to close them).
+  writing fewer ids than the cell has members would drop the rest. Otherwise a
+  many2one keeps its label; a many2many is left out of the fix altogether and
+  its differences stay open for review (its value column holds raw database ids
+  that mean nothing in the target). Give the records external ids to close them.
 
 A database id from the source is never written, because it means nothing in
 the target.

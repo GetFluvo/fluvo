@@ -1695,7 +1695,9 @@ def build_fix_frame(
     * A relation compared on its external id is written as ``field/id`` (the
       source's xmlid), not its label, so an id-only difference actually updates on
       import — but only when every written row has a real xmlid for it, since an
-      empty ``field/id`` would clear the relation. Otherwise the label is kept.
+      empty ``field/id`` would clear the relation. Otherwise a many2one keeps its
+      label; a many2many is left out of the fix for review, because its value
+      column holds raw source database ids that mean nothing in the target.
 
     ``_ACTION`` says which kind each row is; ``_APPLY`` (default ``1``) lets a
     reviewer switch a row off. ``fluvo import`` honours and drops both.
@@ -1761,8 +1763,23 @@ def build_fix_frame(
     )
     id_for = _fixable_relation_ids(written, specs)
 
+    # A many2many compared on its external id that cannot be written by id (not
+    # every member carries an xmlid) is left out of the fix entirely, open for
+    # review. Its value column holds the source's raw database ids on the read
+    # path (``11,12,13`` — see #469/#473), which mean nothing in the target and
+    # which the fix never writes; the label fallback that a many2one uses is not
+    # available, because a many2many has no display label to fall back to.
+    omit = {
+        s.name
+        for s in specs
+        if s.is_list and s.id_field is not None and s.name not in id_for
+    }
+
     value_cols = list(
-        dict.fromkeys(key_names + [id_for.get(s.name, s.name) for s in specs])
+        dict.fromkeys(
+            key_names
+            + [id_for.get(s.name, s.name) for s in specs if s.name not in omit]
+        )
     )
 
     def values() -> list[pl.Expr]:
