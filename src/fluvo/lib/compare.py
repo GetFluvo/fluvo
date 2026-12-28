@@ -152,11 +152,22 @@ class FieldSpec:
         selection: For ``selection`` fields, a mapping of lower-cased label (and
             of the key itself) to the stored key, so a workbook holding the
             human-readable label compares equal to the database's key.
+        id_field: For a ``relation`` field compared between two Odoo instances,
+            the name of a companion column holding the record's external id
+            (``country_id/id``). When both sides carry one, equality is decided
+            on the id rather than the display label; see
+            :attr:`CompareOptions.relation_id_match`.
+        is_list: True for a many2many or one2many, whose value is a list of
+            members. On the read path it is a list of raw database ids (not
+            comparable across instances), so such a field is decided on external
+            ids only when *every* member on both sides carries one.
     """
 
     name: str
     kind: str = "text"
     selection: dict[str, str] | None = None
+    id_field: str | None = None
+    is_list: bool = False
 
 
 @dataclass(frozen=True)
@@ -188,6 +199,22 @@ class CompareOptions:
             :attr:`CompareStats.leaf_equal_cells`, not as a difference. A genuine
             difference in the leaf (``Sales`` against ``Purchase``) is still a
             difference. Turn it off for a strict, full-label comparison.
+        relation_id_match: When True (default), and only when comparing two Odoo
+            instances, a relation field is decided on the record's external id
+            where **both** sides carry one — so the same record read under a
+            different parent path, or after a rename, is equal, and two different
+            records that share a display name are a difference even though the
+            labels match. A many2many is matched on the *set* of its members'
+            external ids, so order and raw database ids do not matter; a synthetic
+            ``__export__`` id (which names a record by database id, not stable
+            identity) counts as no id. Because its raw database ids do not cross
+            instances, a many2many is decided on identity only when every member
+            on both sides carries a real external id; otherwise the cell is a
+            difference (two empty sets stay equal). Cells rescued by an id match
+            are counted in :attr:`CompareStats.id_equal_cells`. For a many2one,
+            where a side has no real external id the comparison falls back to the
+            display label (and :attr:`leaf_name_match`), and only there do
+            identical labels stay equal.
     """
 
     locale: Locale = DUTCH
@@ -198,6 +225,7 @@ class CompareOptions:
     float_decimals: int = 6
     datetime_granularity: str = "second"
     leaf_name_match: bool = True
+    relation_id_match: bool = True
 
 
 @dataclass
@@ -212,6 +240,7 @@ class CompareStats:
     differing_cells: int = 0
     coerced_equal_cells: int = 0
     leaf_equal_cells: int = 0
+    id_equal_cells: int = 0
     only_in_source: int = 0
     only_in_target: int = 0
     duplicate_source_keys: int = 0
@@ -577,6 +606,16 @@ def _prepare(
         exprs.append(_canonical(raw, spec, options).fill_null("").alias(f"{side}_n{i}"))
         if options.numeric_coercion and spec.kind in _COERCIBLE_KINDS:
             exprs.append(_numeric_canonical(raw, options).alias(f"{side}_m{i}"))
+        if spec.id_field is not None:
+            # The record's external id, for deciding a relation on identity rather
+            # than on its display label. Present on both frames for an Odoo-vs-Odoo
+            # comparison; empty where the record has no stored external id.
+            exprs.append(
+                _raw(spec.id_field)
+                .fill_null("")
+                .str.strip_chars()
+                .alias(f"{side}_x{i}")
+            )
 
     exprs += [filled.alias(f"__kf{j}") for j, filled in enumerate(key_filled)]
     prepared = df.select(exprs)
@@ -632,6 +671,58 @@ def _leaf(col: str) -> pl.Expr:
 _PATH_SEP = "\x1f"
 """Sentinel joining the segments of a canonical path (never occurs in data)."""
 
+_EXPORT_ID_PREFIX = "__export__."
+"""Prefix of the synthetic ids Odoo's ``export_data`` mints; not stable identity."""
+
+
+def _id_multiset(col: str) -> pl.Expr:
+    """Canonicalise an external-id cell to a sorted, de-duplicated set of real ids.
+
+    A many2many arrives as a comma-joined list of external ids; a many2one is a
+    single id. Splitting, dropping blanks and the synthetic ``__export__`` ids
+    (which name a record by its database id, not stable identity across two
+    instances), de-duplicating and sorting yields a set on which order and
+    raw database-id differences no longer matter: two sides are equal when their
+    real external ids match, and a lone many2one is simply a one-element set.
+
+    Args:
+        col: The external-id column to read.
+
+    Returns:
+        pl.Expr: The sorted, de-duplicated list of real external ids.
+    """
+    element = pl.element().str.strip_chars()
+    return (
+        pl.col(col)
+        .str.split(",")
+        .list.eval(
+            element.filter(
+                (element != "") & ~element.str.starts_with(_EXPORT_ID_PREFIX)
+            )
+        )
+        .list.unique()
+        .list.sort()
+    )
+
+
+def _member_count(col: str) -> pl.Expr:
+    """Count the members of a comma-joined list cell (a many2many's raw db ids).
+
+    Compared with the real-external-id count from :func:`_id_multiset`, this says
+    whether *every* member carries an external id: only then can a many2many be
+    decided on identity rather than on database ids that do not cross instances.
+
+    Args:
+        col: The normalised list column to read.
+
+    Returns:
+        pl.Expr: The number of non-empty members.
+    """
+    element = pl.element().str.strip_chars()
+    return (
+        pl.col(col).str.split(",").list.eval(element.filter(element != "")).list.len()
+    )
+
 
 def _canonical_path(col: str) -> pl.Expr:
     """A hierarchical name with every segment trimmed and joined by a sentinel.
@@ -658,28 +749,31 @@ def _canonical_path(col: str) -> pl.Expr:
 
 def _equality_exprs(
     specs: list[FieldSpec], options: CompareOptions
-) -> tuple[list[pl.Expr], list[pl.Expr], list[pl.Expr]]:
-    """Build the per-field "equal", "coerced-equal" and "leaf-equal" tests.
+) -> tuple[list[pl.Expr], list[pl.Expr], list[pl.Expr], list[pl.Expr]]:
+    """Build the per-field "equal", "coerced", "leaf" and "external-id" tests.
 
     Args:
         specs: Fields being compared.
         options: Comparison settings.
 
     Returns:
-        tuple[list[pl.Expr], list[pl.Expr], list[pl.Expr]]: ``(equal_exprs,
-        coerced_exprs, leaf_exprs)``, one entry per field. ``equal`` already folds
-        in both coercion and leaf-name equality, so a leaf-name match is not a
-        difference; ``coerced`` and ``leaf`` flag *why* a non-exact cell is equal,
-        for the separate statistics.
+        tuple[list[pl.Expr], list[pl.Expr], list[pl.Expr], list[pl.Expr]]:
+        ``(equal_exprs, coerced_exprs, leaf_exprs, id_exprs)``, one entry per
+        field. ``equal`` already folds in coercion, leaf-name and external-id
+        equality, so none of those is a difference; ``coerced``, ``leaf`` and
+        ``id`` flag *why* a non-exact cell is equal, for the separate statistics.
+        A cell is counted under at most one of the three.
     """
     equal: list[pl.Expr] = []
     coerced: list[pl.Expr] = []
     leaf: list[pl.Expr] = []
+    id_eq: list[pl.Expr] = []
     for i, spec in enumerate(specs):
         exact = pl.col(f"s_n{i}") == pl.col(f"t_n{i}")
         this_equal = exact
         this_coerced: pl.Expr = pl.lit(value=False)
         this_leaf: pl.Expr = pl.lit(value=False)
+        this_id: pl.Expr = pl.lit(value=False)
         if options.numeric_coercion and spec.kind in _COERCIBLE_KINDS:
             numeric_equal = (
                 pl.col(f"s_m{i}").is_not_null()
@@ -688,28 +782,22 @@ def _equality_exprs(
             )
             this_equal = this_equal | numeric_equal
             this_coerced = ~exact & numeric_equal
-        if options.leaf_name_match and spec.kind == "relation":
-            # ``relation`` is also in _COERCIBLE_KINDS, so the numeric branch
-            # above may have run for this field too. A cell can never be counted
-            # in both ``coerced`` and ``leaf``: a numeric match needs the whole
-            # value to parse as a float (so no ``/``), and a slash-free value's
-            # leaf is the whole string, making ``~exact & leaf_equal`` false.
-            #
+        if spec.kind == "relation":
             # Only single relations: a many2many arrives as a comma-separated list
-            # of labels, where a leaf split would be meaningless. A many2one whose
-            # label legitimately contains a comma is conservatively treated as a
-            # list and left to the exact comparison — a missed leaf match, never a
-            # false equal.
+            # of labels, where a leaf split or an id match would be meaningless. A
+            # many2one whose label legitimately contains a comma is conservatively
+            # treated as a list and left to the exact comparison — a missed match,
+            # never a false equal.
             single = ~pl.col(f"s_n{i}").str.contains(",", literal=True) & ~pl.col(
                 f"t_n{i}"
             ).str.contains(",", literal=True)
-            # One label is a *rooted suffix* of the other: a bare ``Sales`` matches
-            # ``Management / Sales``, and ``Management / Sales`` matches
-            # ``EMEA / Management / Sales``. Two full paths that merely share a last
-            # segment (``INV/.../00001`` vs ``BILL/.../00001``, ``WH/Stock`` vs
-            # ``WH2/Stock``, ``Europe / Sales`` vs ``Asia / Sales``) are NOT equal.
-            # The sentinel prefix forces the suffix to land on a segment boundary;
-            # the ``==`` arm rescues the same path written with different spacing.
+            # A leaf match holds only when one label is a *rooted suffix* of the
+            # other: a bare ``Sales`` matches ``Management / Sales``, and
+            # ``Management / Sales`` matches ``EMEA / Management / Sales``. Two full
+            # paths that merely share a last segment (``INV/.../00001`` vs
+            # ``BILL/.../00001``, ``WH/Stock`` vs ``WH2/Stock``) are NOT equal. The
+            # sentinel prefix forces the suffix onto a segment boundary; the ``==``
+            # arm rescues the same path written with different spacing.
             canon_s = _canonical_path(f"s_n{i}")
             canon_t = _canonical_path(f"t_n{i}")
             sep = pl.lit(_PATH_SEP)
@@ -719,12 +807,63 @@ def _equality_exprs(
                 | canon_s.str.ends_with(sep + canon_t)
             )
             leaf_equal = single & rooted_suffix & (_leaf(f"s_n{i}") != "")
-            this_leaf = ~exact & leaf_equal
-            this_equal = this_equal | leaf_equal
+            if not options.leaf_name_match:
+                leaf_equal = pl.lit(value=False)
+
+            if options.relation_id_match and spec.id_field is not None:
+                # Two Odoo instances: the external id is authoritative. Ids are
+                # compared as a set (see :func:`_id_multiset`), so order and raw
+                # database ids do not matter and a synthetic ``__export__`` id
+                # counts as no id.
+                s_ids = _id_multiset(f"s_x{i}")
+                t_ids = _id_multiset(f"t_x{i}")
+                id_equal = s_ids.list.join(_PATH_SEP) == t_ids.list.join(_PATH_SEP)
+                if spec.is_list:
+                    # A many2many comes back as raw database ids, which never line
+                    # up across instances, so it can be decided only when *every*
+                    # member on both sides carries a real external id — a single
+                    # member without one makes the whole set untrustworthy. Two
+                    # empty sets are equal; otherwise, lacking full ids, the cell
+                    # is a difference rather than a guess from the database ids.
+                    s_total = _member_count(f"s_n{i}")
+                    t_total = _member_count(f"t_n{i}")
+                    both_empty = (s_total == 0) & (t_total == 0)
+                    fully = (
+                        (s_ids.list.len() == s_total)
+                        & (t_ids.list.len() == t_total)
+                        & (s_total > 0)
+                        & (t_total > 0)
+                    )
+                    this_equal = both_empty | (fully & id_equal)
+                    this_id = fully & id_equal
+                    this_leaf = pl.lit(value=False)
+                else:
+                    # A many2one carries a display label, so where a side has no
+                    # real id the comparison still falls back to that label (and
+                    # leaf) — which is also where a label with a comma lands. Equal
+                    # ids rescue the same record under a renamed or re-parented
+                    # label; differing ids make it a difference even when the
+                    # labels match.
+                    both_id = (s_ids.list.len() > 0) & (t_ids.list.len() > 0)
+                    label_equal = this_equal | leaf_equal
+                    this_equal = pl.when(both_id).then(id_equal).otherwise(label_equal)
+                    this_id = both_id & ~exact & id_equal
+                    this_leaf = ~both_id & ~exact & leaf_equal
+            else:
+                this_equal = this_equal | leaf_equal
+                this_leaf = ~exact & leaf_equal
+        # Each "why equal" flag counts only cells the comparison equates, and at
+        # most one of the three: external id takes precedence over leaf name, and
+        # leaf over numeric coercion, so a cell equal on its id is not also tallied
+        # as a coincidental numeric or leaf match.
+        this_id = this_id & this_equal
+        this_leaf = this_leaf & this_equal & ~this_id
+        this_coerced = this_coerced & this_equal & ~this_id & ~this_leaf
         equal.append(this_equal)
         coerced.append(this_coerced)
         leaf.append(this_leaf)
-    return equal, coerced, leaf
+        id_eq.append(this_id)
+    return equal, coerced, leaf, id_eq
 
 
 def _build_differences(
@@ -821,6 +960,17 @@ def compare_frames(
     specs = [FieldSpec(f) if isinstance(f, str) else f for f in fields]
     ks = key_specs or [FieldSpec(name) for name in key_names]
 
+    # An external-id column is optional: a relation falls back to its label where
+    # the id is missing. Drop the ``id_field`` from any spec whose column is not
+    # on both frames, so a partial id export cannot crash the preparation.
+    both_cols = set(source.columns) & set(target.columns)
+    specs = [
+        replace(spec, id_field=None)
+        if spec.id_field is not None and spec.id_field not in both_cols
+        else spec
+        for spec in specs
+    ]
+
     needed = key_names + [s.name for s in specs]
     _require_columns(source, needed, "source")
     _require_columns(target, needed, "target")
@@ -844,7 +994,7 @@ def compare_frames(
         pl.col("s_row").is_not_null() & pl.col("t_row").is_not_null()
     )
 
-    equal, coerced, leaf = _equality_exprs(specs, options)
+    equal, coerced, leaf, id_eq = _equality_exprs(specs, options)
     stats = CompareStats(
         source_rows=source.height,
         target_rows=target.height,
@@ -862,22 +1012,31 @@ def compare_frames(
             pl.sum_horizontal([(~e).cast(pl.Int64) for e in equal]).alias("__cells"),
             pl.sum_horizontal([c.cast(pl.Int64) for c in coerced]).alias("__coerced"),
             pl.sum_horizontal([lf.cast(pl.Int64) for lf in leaf]).alias("__leaf"),
+            pl.sum_horizontal([x.cast(pl.Int64) for x in id_eq]).alias("__id"),
         )
         stats.differing_records = int(flags["__differs"].sum())
         stats.differing_cells = int(flags["__cells"].sum())
         stats.coerced_equal_cells = int(flags["__coerced"].sum())
         stats.leaf_equal_cells = int(flags["__leaf"].sum())
+        stats.id_equal_cells = int(flags["__id"].sum())
     stats.identical_records = stats.matched_records - stats.differing_records
 
     differences = _build_differences(matched, specs, key_names, equal)
+    # The external-id columns are a comparison lever, not user-facing data, so
+    # keep them out of the reported row sets and the JSON.
+    id_cols = [s.id_field for s in specs if s.id_field is not None]
+
+    def _shown(df: pl.DataFrame, rows: list[int]) -> pl.DataFrame:
+        return df[rows].drop(id_cols, strict=False)
+
     return CompareResult(
         differences=differences,
-        only_in_source=source[only_source],
-        only_in_target=target[only_target],
-        duplicate_source_keys=source[src_dup],
-        duplicate_target_keys=target[tgt_dup],
-        unkeyed_source=source[src_unkeyed],
-        unkeyed_target=target[tgt_unkeyed],
+        only_in_source=_shown(source, only_source),
+        only_in_target=_shown(target, only_target),
+        duplicate_source_keys=_shown(source, src_dup),
+        duplicate_target_keys=_shown(target, tgt_dup),
+        unkeyed_source=_shown(source, src_unkeyed),
+        unkeyed_target=_shown(target, tgt_unkeyed),
         stats=stats,
     )
 
@@ -907,7 +1066,9 @@ def build_field_specs(
     for name in names:
         base = name.split("/")[0]
         meta = odoo_fields.get(base, {})
-        kind = _KIND_BY_ODOO_TYPE.get(str(meta.get("type", "")), "text")
+        odoo_type = str(meta.get("type", ""))
+        kind = _KIND_BY_ODOO_TYPE.get(odoo_type, "text")
+        is_list = odoo_type in ("many2many", "one2many")
         # "country_id/id" exports an external id, not a label: compare as text.
         if "/" in name:
             kind = "text"
@@ -920,7 +1081,11 @@ def build_field_specs(
                 key, label = str(entry[0]), str(entry[1])
                 selection[key.lower()] = key
                 selection[label.lower()] = key
-        specs.append(FieldSpec(name=name, kind=kind, selection=selection or None))
+        specs.append(
+            FieldSpec(
+                name=name, kind=kind, selection=selection or None, is_list=is_list
+            )
+        )
     return specs
 
 
@@ -1201,6 +1366,7 @@ def _stat_rows(
         ("Differing cells", str(s.differing_cells)),
         ("Equal after numeric coercion", str(s.coerced_equal_cells)),
         ("Equal on leaf name", str(s.leaf_equal_cells)),
+        ("Equal on external id", str(s.id_equal_cells)),
         (f"Only in {source_label}", str(s.only_in_source)),
         (f"Only in {target_label}", str(s.only_in_target)),
         (f"Duplicate keys in {source_label}", str(s.duplicate_source_keys)),
@@ -1890,15 +2056,32 @@ def run_compare(  # noqa: C901
             f"'{display_subfields[0].split('/')[0]}/id' for its external id."
         )
 
+    # Odoo-vs-Odoo only: read each relation field's external id alongside its
+    # label, so equality can be decided on identity (see
+    # ``CompareOptions.relation_id_match``). A sub-field like ``country_id/id``
+    # the user already named is left as plain external-id text.
+    relation_id_fields: dict[str, str] = {}
+    if against_connection is not None and options.relation_id_match:
+        for name in field_names:
+            if "/" in name:
+                continue
+            meta = odoo_fields.get(name, {})
+            if _KIND_BY_ODOO_TYPE.get(str(meta.get("type", "")), "text") == "relation":
+                relation_id_fields[name] = f"{name}/id"
+
     if against_connection is not None:
         _source_fields_check(
             against_connection, model, key_names + field_names, odoo_fields
         )
+        # The relation external ids (``field/id``) ride the source read's
+        # read-plus-enrichment path (see :func:`read_source_odoo`, which forces it
+        # read-only). Display sub-fields that cannot ride that path are refused up
+        # front, so the external ids are always safe to request.
         reporter.on_phase("reading source")
         source = read_source_odoo(
             against_connection,
             model,
-            [*key_names, *field_names],
+            [*key_names, *field_names, *relation_id_fields.values()],
             domain=against_domain if against_domain is not None else domain,
             context=against_context if against_context is not None else context,
         )
@@ -1915,8 +2098,10 @@ def run_compare(  # noqa: C901
     # would mint '__export__' ids), and triggers the xml-id enrichment that keeps
     # 'id' an external id rather than the database id a fix file must not carry.
     # Display sub-fields that cannot ride the read path are refused up front, so
-    # '.id' is always safe to add.
+    # '.id' is always safe to add. The relation external ids are xml-id sub-fields
+    # (``.../id``), so they ride along with that same enrichment.
     export_fields = ["id", ".id", *key_names, *field_names]
+    export_fields += list(relation_id_fields.values())
     export_fields = list(dict.fromkeys(export_fields))
     reporter.on_phase("reading target")
     target = _export_frame(
@@ -1930,6 +2115,17 @@ def run_compare(  # noqa: C901
 
     reporter.on_phase("comparing")
     specs = build_field_specs(field_names, odoo_fields)
+    if relation_id_fields:
+        # Attach the external-id column to each relation spec, but only where the
+        # column actually came back on both sides, so a field with no id export
+        # simply falls back to the label.
+        both_cols = set(source.columns) & set(target.columns)
+        specs = [
+            replace(spec, id_field=idf)
+            if (idf := relation_id_fields.get(spec.name)) and idf in both_cols
+            else spec
+            for spec in specs
+        ]
     key_specs = build_field_specs(key_names, odoo_fields)
     result = compare_frames(
         source,

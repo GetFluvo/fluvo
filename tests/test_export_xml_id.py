@@ -22,6 +22,7 @@ import pytest
 from fluvo.export_threaded import (
     _determine_export_strategy,
     _enrich_main_df_with_xml_ids,
+    _preferred_xml_id,
 )
 
 _SELECTION_MODEL = {
@@ -194,3 +195,49 @@ def test_an_empty_batch_is_not_enriched() -> None:
     out = _enrich_main_df_with_xml_ids(df, connection, "res.partner")
     assert out["id"].to_list() == [None]
     connection.get_model.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Choosing one xml-id for a record that has several (deterministically)
+# ---------------------------------------------------------------------------
+
+
+def test_preferred_xml_id_takes_a_real_id_over_a_synthetic_one() -> None:
+    """A real xml-id beats an ``__export__`` one, whichever is seen first."""
+    assert _preferred_xml_id("__export__.p_10_ab", "mig.p") == "mig.p"
+    assert _preferred_xml_id("mig.p", "__export__.p_10_ab") == "mig.p"
+
+
+def test_preferred_xml_id_is_order_independent_among_equals() -> None:
+    """Two real ids resolve to the same (smallest) one regardless of order.
+
+    So two instances that both carry ``base.nl`` and ``mig.c_nl`` settle on the
+    same id and a read-path compare matches them.
+    """
+    assert _preferred_xml_id("base.nl", "mig.c_nl") == "base.nl"
+    assert _preferred_xml_id("mig.c_nl", "base.nl") == "base.nl"
+    assert _preferred_xml_id(None, "mig.c_nl") == "mig.c_nl"
+
+
+def test_the_main_id_enrichment_resolves_a_multi_id_record_the_same_way() -> None:
+    """A record with two xml-ids is resolved to the deterministic pick, not by order."""
+    df = pl.DataFrame({"id": ["10"], "name": ["NL"]})
+    forward = _enrich_main_df_with_xml_ids(
+        df, _connection((10, "base.nl"), (10, "mig.c_nl")), "res.country"
+    )
+    reversed_ = _enrich_main_df_with_xml_ids(
+        df, _connection((10, "mig.c_nl"), (10, "base.nl")), "res.country"
+    )
+    assert forward["id"].to_list() == ["base.nl"]
+    assert reversed_["id"].to_list() == ["base.nl"]
+
+
+def test_the_main_id_enrichment_prefers_a_real_id_over_a_synthetic_one() -> None:
+    """A real xml-id is chosen even when the ``__export__`` one is returned first."""
+    df = pl.DataFrame({"id": ["10"], "name": ["NL"]})
+    out = _enrich_main_df_with_xml_ids(
+        df,
+        _connection((10, "__export__.res_country_10_ab"), (10, "mig.c_nl")),
+        "res.country",
+    )
+    assert out["id"].to_list() == ["mig.c_nl"]

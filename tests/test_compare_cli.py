@@ -143,6 +143,17 @@ def test_leaf_name_match_is_on_by_default_and_can_be_turned_off(
     assert run_compare.call_args.kwargs["options"].leaf_name_match is False
 
 
+def test_relation_id_match_is_on_by_default_and_can_be_turned_off(
+    tmp_path: Path,
+) -> None:
+    """The relation external-id match defaults on and flips with one flag."""
+    _, run_compare = _invoke(tmp_path)
+    assert run_compare.call_args.kwargs["options"].relation_id_match is True
+
+    _, run_compare = _invoke(tmp_path, "--no-relation-id-match")
+    assert run_compare.call_args.kwargs["options"].relation_id_match is False
+
+
 def test_map_builds_the_rename_dict(tmp_path: Path) -> None:
     """--map is repeatable and splits on the first '=' only."""
     _, run_compare = _invoke(

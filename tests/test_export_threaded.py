@@ -13,6 +13,7 @@ from fluvo.export_threaded import (
     RPCThreadExport,
     _clean_and_transform_batch,
     _clean_batch,
+    _determine_export_strategy,
     _initialize_export,
     _process_export_batches,
     export_data,
@@ -105,6 +106,49 @@ class TestInitializeExport:
 
         # --- Assert ---
         mock_log.warning.assert_not_called()
+
+
+class TestDetermineExportStrategy:
+    """The read/export-mode decision behind a relation + selection export."""
+
+    def _fields(self) -> dict[str, dict[str, object]]:
+        return {
+            "id": {"type": "integer"},
+            "ref": {"type": "char"},
+            "type": {"type": "selection"},
+            "categ_id": {"type": "many2one", "relation": "product.category"},
+        }
+
+    def test_field_id_with_a_selection_field_needs_the_read_lever(
+        self, mock_conf_lib: MagicMock
+    ) -> None:
+        """A 'field/id' with a selection field (no '.id') is rejected in pure read.
+
+        A selection field forces the read method; a bare 'field/id' then has no
+        way to be enriched, so the strategy aborts. This is the crash a source
+        export hit when it asked for 'categ_id/id' without '.id'.
+        """
+        mock_conf_lib.return_value.get_model.return_value.fields_get.return_value = (
+            self._fields()
+        )
+        connection, _, _, force_read, is_hybrid, _ = _determine_export_strategy(
+            "dummy.conf", "res.partner", ["ref", "type", "categ_id/id"], False
+        )
+        assert connection is None  # aborted: field/id cannot ride pure read mode
+
+    def test_field_id_with_dot_id_is_hybrid_and_safe(
+        self, mock_conf_lib: MagicMock
+    ) -> None:
+        """Adding '.id' turns the same export into the hybrid read+enrich mode."""
+        mock_conf_lib.return_value.get_model.return_value.fields_get.return_value = (
+            self._fields()
+        )
+        connection, _, _, force_read, is_hybrid, _ = _determine_export_strategy(
+            "dummy.conf", "res.partner", [".id", "ref", "type", "categ_id/id"], False
+        )
+        assert connection is not None
+        assert force_read is True
+        assert is_hybrid is True
 
 
 class TestRPCThreadExport:

@@ -8,6 +8,7 @@ it, and must not be reported.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -261,6 +262,262 @@ def test_leaf_name_match_does_not_rescue_a_plain_text_field() -> None:
     """Leaf splitting is only for relations, never arbitrary text with a slash."""
     spec = FieldSpec("ref", "text")
     assert _differs("a/b", "c/b", spec)
+
+
+# --------------------------------------------------------------------------
+# Relation external-id matching (Odoo-vs-Odoo, issue B3)
+# --------------------------------------------------------------------------
+
+
+def _one_with_ids(
+    source_value: str,
+    target_value: str,
+    source_id: str,
+    target_id: str,
+    spec: FieldSpec,
+    **options: Any,
+) -> CompareResult:
+    """Compare one relation cell that also carries an external id on each side."""
+    id_col = f"{spec.name}/id"
+    spec = replace(spec, id_field=id_col)
+    source = pl.DataFrame({"k": ["1"], spec.name: [source_value], id_col: [source_id]})
+    target = pl.DataFrame({"k": ["1"], spec.name: [target_value], id_col: [target_id]})
+    return compare_frames(
+        source, target, key="k", fields=[spec], options=CompareOptions(**options)
+    )
+
+
+def test_relation_equal_on_external_id_across_a_different_parent() -> None:
+    """Same xmlid under a different parent name is equal, counted on the id."""
+    spec = FieldSpec("categ_id", "relation")
+    result = _one_with_ids(
+        "Management / Sales",
+        "Operations / Sales",
+        "base.cat_sales",
+        "base.cat_sales",
+        spec,
+    )
+    assert result.stats.differing_cells == 0
+    assert result.stats.id_equal_cells == 1
+    assert result.stats.leaf_equal_cells == 0
+
+
+def test_relation_equal_on_external_id_after_a_rename() -> None:
+    """Same xmlid but a renamed leaf is still equal — the id is authoritative."""
+    spec = FieldSpec("categ_id", "relation")
+    result = _one_with_ids("Sales", "Revenue", "base.cat_sales", "base.cat_sales", spec)
+    assert result.stats.differing_cells == 0
+    assert result.stats.id_equal_cells == 1
+
+
+def test_relation_different_external_id_is_a_difference() -> None:
+    """Different xmlids differ, even when the leaf names coincide."""
+    spec = FieldSpec("categ_id", "relation")
+    result = _one_with_ids(
+        "Europe / Sales",
+        "Asia / Sales",
+        "base.cat_eu_sales",
+        "base.cat_asia_sales",
+        spec,
+    )
+    assert result.stats.differing_cells == 1
+    assert result.stats.leaf_equal_cells == 0
+    assert result.stats.id_equal_cells == 0
+
+
+def test_relation_identical_label_with_different_ids_is_a_difference() -> None:
+    """Two different records sharing a display name are not equal — the id decides."""
+    spec = FieldSpec("categ_id", "relation")
+    result = _one_with_ids("Sales", "Sales", "base.cat_a", "base.cat_b", spec)
+    assert result.stats.differing_cells == 1
+    assert result.stats.id_equal_cells == 0
+    assert result.stats.leaf_equal_cells == 0
+
+
+def test_relation_falls_back_to_leaf_when_an_id_is_missing() -> None:
+    """With one side lacking an external id, the leaf-name match still applies."""
+    spec = FieldSpec("categ_id", "relation")
+    result = _one_with_ids("Sales", "Management / Sales", "base.cat_sales", "", spec)
+    assert result.stats.differing_cells == 0
+    assert result.stats.leaf_equal_cells == 1
+    assert result.stats.id_equal_cells == 0
+
+
+def test_relation_exact_label_with_ids_is_not_counted_as_id_match() -> None:
+    """An exact label match stays exact; the id statistic counts only rescues."""
+    spec = FieldSpec("categ_id", "relation")
+    result = _one_with_ids("Sales", "Sales", "base.cat_sales", "base.cat_sales", spec)
+    assert result.stats.differing_cells == 0
+    assert result.stats.id_equal_cells == 0
+
+
+def test_relation_synthetic_export_id_counts_as_no_id() -> None:
+    """A source ``__export__`` id is not identity: identical labels stay equal.
+
+    ``export_data`` mints an ``__export__`` id that names a record by its database
+    id, so it must never make two matching labels read as different records.
+    """
+    spec = FieldSpec("categ_id", "relation")
+    result = _one_with_ids(
+        "Sales",
+        "Sales",
+        "__export__.product_category_5_ab12cd34",
+        "mig.c_sales",
+        spec,
+    )
+    assert result.stats.differing_cells == 0
+    assert result.stats.id_equal_cells == 0  # decided on the label, not the id
+
+
+def test_relation_prefers_a_real_id_over_a_synthetic_one() -> None:
+    """With a real id alongside the ``__export__`` one, the real id decides."""
+    spec = FieldSpec("categ_id", "relation")
+    result = _one_with_ids(
+        "Sales",
+        "Revenue",  # renamed, so only the id can rescue it
+        "__export__.product_category_5_ab12cd34,mig.c_sales",
+        "mig.c_sales",
+        spec,
+    )
+    assert result.stats.differing_cells == 0
+    assert result.stats.id_equal_cells == 1
+
+
+_M2M = FieldSpec("tag_ids", "relation", is_list=True)
+
+
+def test_many2many_matches_on_the_set_of_external_ids() -> None:
+    """Same tags in a different order / with different db ids are equal."""
+    result = _one_with_ids(
+        "3,4",
+        "8,9",  # the read path shows raw db ids, which differ across instances
+        "mig.t_vip,mig.t_b2b",
+        "mig.t_b2b,mig.t_vip",
+        _M2M,
+    )
+    assert result.stats.differing_cells == 0
+    assert result.stats.id_equal_cells == 1
+
+
+def test_many2many_with_different_tags_sharing_db_ids_is_a_difference() -> None:
+    """Different tags that happen to share raw db ids are not a false equal."""
+    result = _one_with_ids(
+        "3,4",
+        "3,4",  # same db ids on both sides …
+        "mig.t_vip,mig.t_b2b",
+        "mig.t_other,mig.t_other2",  # … but different records
+        _M2M,
+    )
+    assert result.stats.differing_cells == 1
+    assert result.stats.id_equal_cells == 0
+
+
+def test_many2many_with_a_member_lacking_an_id_is_not_a_false_equal() -> None:
+    """A member without an external id makes the set untrustworthy, so not equal.
+
+    Dropping the unidentified member would make ``{VIP, Gold}`` look like the
+    target's ``{VIP}`` — a false equal that hides a real difference. The read path
+    gives only raw database ids for the member Gold has no id for, and those do
+    not cross instances, so the cell is a difference, decided on nothing it cannot
+    trust.
+    """
+    result = _one_with_ids(
+        "3,4",  # two members: VIP and Gold
+        "8",  # one member: VIP
+        "mig.t_vip",  # only VIP carries an id; Gold has none
+        "mig.t_vip",
+        _M2M,
+    )
+    assert result.stats.differing_cells == 1
+    assert result.stats.id_equal_cells == 0
+
+
+def test_many2many_with_equal_sets_where_a_member_lacks_an_id_is_not_equated() -> None:
+    """Even same-looking tags are not equated when any member lacks an id.
+
+    Source ``{VIP, Gold}`` with Gold unidentified vs target ``{VIP, Silver}`` with
+    Silver unidentified would both collapse to ``{VIP}`` and read as equal. They
+    must not: the unidentified members are unknown, so the cell is a difference.
+    """
+    result = _one_with_ids(
+        "3,4",
+        "8,9",
+        "mig.t_vip",  # Gold has no id
+        "mig.t_vip",  # Silver has no id
+        _M2M,
+    )
+    assert result.stats.differing_cells == 1
+    assert result.stats.id_equal_cells == 0
+
+
+def test_two_empty_many2many_cells_are_equal() -> None:
+    """No members on either side is equal, not an unverifiable difference."""
+    result = _one_with_ids("", "", "", "", _M2M)
+    assert result.stats.differing_cells == 0
+    assert result.stats.id_equal_cells == 0
+
+
+def test_many2one_with_two_external_ids_matches_on_the_shared_one() -> None:
+    """A record exported with the same two xml-ids on each side is equal.
+
+    The export resolves a multi-id record deterministically, so both sides offer
+    the same id and the set comparison equates them despite the raw order.
+    """
+    spec = FieldSpec("country_id", "relation")  # a many2one: is_list is False
+    result = _one_with_ids(
+        "Netherlands",
+        "Nederland",  # a different label, so only the shared id can equate them
+        "base.nl",  # the deterministic pick from {base.nl, mig.c_nl}
+        "base.nl",
+        spec,
+    )
+    assert result.stats.differing_cells == 0
+    assert result.stats.id_equal_cells == 1
+
+
+def test_relation_id_field_absent_on_a_frame_falls_back_to_label() -> None:
+    """A spec id_field missing from a frame must not crash compare_frames."""
+    spec = replace(FieldSpec("categ_id", "relation"), id_field="categ_id/id")
+    source = pl.DataFrame(
+        {"k": ["1"], "categ_id": ["Sales"], "categ_id/id": ["base.cat_sales"]}
+    )
+    target = pl.DataFrame({"k": ["1"], "categ_id": ["Sales"]})  # no id column
+    result = compare_frames(source, target, key="k", fields=[spec])
+    assert result.stats.differing_cells == 0
+
+
+def test_external_id_column_is_kept_out_of_the_reported_rows() -> None:
+    """The ``field/id`` lever must not leak into only-in / duplicate row sets."""
+    spec = replace(FieldSpec("categ_id", "relation"), id_field="categ_id/id")
+    source = pl.DataFrame(
+        {
+            "k": ["1", "2"],
+            "categ_id": ["Sales", "Only here"],
+            "categ_id/id": ["base.cat_sales", "base.cat_x"],
+        }
+    )
+    target = pl.DataFrame(
+        {"k": ["1"], "categ_id": ["Sales"], "categ_id/id": ["base.cat_sales"]}
+    )
+    result = compare_frames(source, target, key="k", fields=[spec])
+    assert result.stats.only_in_source == 1
+    assert "categ_id/id" not in result.only_in_source.columns
+    assert "categ_id" in result.only_in_source.columns
+
+
+def test_relation_id_match_can_be_turned_off() -> None:
+    """With the option off, a renamed record (same id) is a difference again."""
+    spec = FieldSpec("categ_id", "relation")
+    result = _one_with_ids(
+        "Sales",
+        "Revenue",
+        "base.cat_sales",
+        "base.cat_sales",
+        spec,
+        relation_id_match=False,
+    )
+    assert result.stats.differing_cells == 1
+    assert result.stats.id_equal_cells == 0
 
 
 def test_selection_label_matches_the_stored_key() -> None:
