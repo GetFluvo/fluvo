@@ -7,6 +7,16 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-29
+
+Adds `fluvo adopt --by-id`: when a scalar natural key cannot express the match —
+a relational key, or a correspondence computed elsewhere (a `compare`, an
+`export`, a map of your own) — the file states it directly with an `id` column
+(the external id to add) and a `.id` column (the target database id), and Fluvo
+adopts the exact record named. This is the escape hatch ADR 0004 deferred for
+relational keys. The release also fixes two ways adopt-by-natural-key could lose
+a row silently, both present since `fluvo adopt` shipped in 0.3.0 (and in 0.3.1).
+
 ### Added
 
 - **`fluvo adopt --by-id` adopts the exact records named in the file.** When a
@@ -31,6 +41,7 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   collapse to one; and an id already used by a record on a different model was
   treated as new, so the write hit `ir.model.data`'s unique `(module, name)` key.
   Both are now conflicts, reported with a reason and written for neither row.
+  Present since `fluvo adopt` shipped in 0.3.0 and in the 0.3.1 fix release.
 
 ## [0.3.1] — 2026-12-29
 
