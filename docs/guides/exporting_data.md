@@ -202,6 +202,9 @@ It now has special syntax for handling different ID formats, making it powerful 
 
 The tool is smart: if you use `.id` or `field/.id`, it automatically switches to a high-performance "raw" export mode (using Odoo's `read` method). Otherwise, it defaults to a human-readable mode (using `export_data`).
 
+!!! warning "Exporting `id` / `field/id` writes to the instance you are reading"
+    The `export_data` method that serves `id` and `field/id` **mints** an `__export__` external id in `ir.model.data` for every exported record that has none — a write on the instance being read, which on a migration *source* is usually a production database. Because of this, `fluvo export` **refuses** by default when `id`/`field/id` is requested on this path and aborts without writing. To read without writing, export `.id` / `field/.id` (the database id) instead. If you genuinely intend the write — for example exporting from a scratch database — pass `--allow-export-xmlids` to opt in.
+
 ### Exporting translations (`field@lang`)
 
 Export the translations of translatable fields as extra `field@lang` columns — the exact same wide convention the [importer](importing_data.md) reads, so `export → import` is a lossless round-trip.

@@ -84,6 +84,24 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   left failed rows could be reported `ok` (#390). The fail-file lookup now
   resolves the connection exactly as the command does, for both forms.
 
+### Changed
+
+- **BREAKING: `export` refuses to write `__export__` ids on the source by
+  default.** Exporting `id` or `<field>/id` via Odoo's `export_data` mints an
+  `__export__` external id in `ir.model.data` for every record that has none — a
+  write on the instance being read, which on a migration source is usually a
+  production database (the same cause fixed for `compare` in #474). `export` now
+  **aborts** before running when `id`/`<field>/id` is requested on that path,
+  with an error pointing to `.id` / `<field>/.id` (which read the database id
+  without writing). A new `--allow-export-xmlids` flag opts back in to the write.
+
+  *Upgrade:* if a command or flow exported `id` / `<field>/id` and relied on the
+  (previously silent) write — for example to seed external ids on a scratch
+  database — add `--allow-export-xmlids` to keep that behaviour. To export the
+  identity without writing, switch the column to `.id` / `<field>/.id` (the
+  database id). Exports that already use `.id`, technical names, or no id column
+  are unaffected.
+
 ## [0.2.2] — 2026-12-27
 
 A correctness release for `compare` — it no longer writes to the Odoo instances

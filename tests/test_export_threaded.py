@@ -367,6 +367,7 @@ class TestExportData:
             header=header,
             output=None,
             technical_names=False,  # This correctly invokes the export_data path
+            allow_export_xmlids=True,  # exercising the minting path on purpose
         )
 
         # --- Assert ---
@@ -500,6 +501,7 @@ class TestExportData:
             header=["id", "name"],
             output=str(output_file),
             separator=",",
+            allow_export_xmlids=True,  # exercising the minting path on purpose
         )
 
         assert success is True
@@ -1086,6 +1088,7 @@ class TestExportData:
             header=header,
             output=None,
             technical_names=False,  # Explicitly use export_data mode
+            allow_export_xmlids=True,  # exercising the minting path on purpose
         )
 
         # --- Assert ---
@@ -1577,3 +1580,62 @@ def test_create_new_session_writes_ids(tmp_path: Path) -> None:
     assert _json.loads((tmp_path / "all_ids.json").read_text()) == [10, 20, 30]
     assert (tmp_path / "completed_ids.txt").exists()
     model.search.assert_called_once()
+
+
+class TestExportXmlIdMintRefusal:
+    """Exporting `id`/`<field>/id` is refused by default (#gap3).
+
+    The `export_data` method writes an `__export__` external id into
+    ir.model.data for every record that has none — a write on the instance being
+    read. The strategy step aborts before the export runs, pointing to `.id`,
+    unless the caller opts in with ``--allow-export-xmlids``.
+    """
+
+    @patch("fluvo.export_threaded._show_error_panel")
+    def test_refuses_exporting_id_via_export_data(
+        self, mock_panel: MagicMock, mock_conf_lib: MagicMock
+    ) -> None:
+        """A bare `id` on the export_data path aborts, naming the write."""
+        result = _determine_export_strategy(
+            "dummy.conf", "res.partner", ["id", "name"], False
+        )
+        assert result == (None, None, None, False, False, False)
+        message = mock_panel.call_args[0][1]
+        assert "__export__" in message and "--allow-export-xmlids" in message
+
+    @patch("fluvo.export_threaded._show_error_panel")
+    def test_allow_flag_permits_the_export(
+        self, mock_panel: MagicMock, mock_conf_lib: MagicMock
+    ) -> None:
+        """--allow-export-xmlids (the last arg) opts in and the export proceeds."""
+        result = _determine_export_strategy(
+            "dummy.conf", "res.partner", ["id", "name"], False, True
+        )
+        assert result[0] is not None  # a connection, not the abort tuple
+        mock_panel.assert_not_called()
+
+    @patch("fluvo.export_threaded._show_error_panel")
+    def test_read_path_is_not_refused(
+        self, mock_panel: MagicMock, mock_conf_lib: MagicMock
+    ) -> None:
+        """`.id` reads the database id (read path), so nothing is minted."""
+        result = _determine_export_strategy(
+            "dummy.conf", "res.partner", [".id", "name"], False
+        )
+        assert result[0] is not None
+        mock_panel.assert_not_called()
+
+    @patch("fluvo.export_threaded._show_error_panel")
+    def test_refuses_a_relation_field_id(
+        self, mock_panel: MagicMock, mock_conf_lib: MagicMock
+    ) -> None:
+        """A `<field>/id` relation column on the export_data path also aborts."""
+        mock_conf_lib.return_value.get_model.return_value.fields_get.return_value = {
+            "id": {"type": "integer"},
+            "name": {"type": "char"},
+            "parent_id": {"type": "many2one", "relation": "res.partner"},
+        }
+        result = _determine_export_strategy(
+            "dummy.conf", "res.partner", ["name", "parent_id/id"], False
+        )
+        assert result == (None, None, None, False, False, False)

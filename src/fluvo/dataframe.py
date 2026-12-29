@@ -247,6 +247,7 @@ def export_dataframe(
     worker: int = 1,
     batch_size: int = 1000,
     technical_names: bool = False,
+    allow_export_xmlids: bool = False,
 ) -> pl.DataFrame:
     """Export records from an Odoo model into a Polars DataFrame.
 
@@ -265,6 +266,10 @@ def export_dataframe(
         worker: Number of parallel connections.
         batch_size: Records per fetch batch.
         technical_names: Force the high-performance raw read mode.
+        allow_export_xmlids: Opt in to exporting ``id`` / ``<field>/id`` even
+            though Odoo's ``export_data`` then mints ``__export__`` external ids
+            on the instance being read. Without it such an export is refused;
+            prefer ``.id`` / ``<field>/.id`` to read the database id instead.
 
     Returns:
         pl.DataFrame: The exported records (one row per record, columns = fields).
@@ -283,6 +288,7 @@ def export_dataframe(
         batch_size=batch_size,
         technical_names=technical_names,
         streaming=False,
+        allow_export_xmlids=allow_export_xmlids,
     )
     if not success or frame is None:
         raise FluvoError(

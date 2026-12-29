@@ -16,8 +16,9 @@ from pathlib import Path
 from typing import Any
 
 import polars as pl
+import pytest
 
-from fluvo import export_dataframe, load_dataframe
+from fluvo import FluvoError, export_dataframe, load_dataframe
 
 from . import assertions as A
 
@@ -129,3 +130,31 @@ def test_a_read_mode_export_handles_a_plain_many2many_field(
     ids = [part for part in value.split(",") if part]
     assert len(ids) == 2, f"both tags must survive the read-path export: {value!r}"
     assert {int(i) for i in ids} == {tag_a, tag_b}
+
+
+def test_exporting_id_on_the_export_data_path_is_refused_without_the_flag(
+    conn_config: dict[str, Any], rpc: Any
+) -> None:
+    """Exporting ``id`` via export_data refuses by default; the flag opts in.
+
+    Without a read-path trigger, ``id`` goes through Odoo's ``export_data``,
+    which would mint ``__export__`` ids on the source. Fluvo now refuses that by
+    default (a write on the instance being read); ``allow_export_xmlids`` is the
+    explicit opt-in, after which the export succeeds and returns external ids.
+    """
+    _seed(conn_config)
+    A.assert_db_count(rpc, MODEL, _DOMAIN, N)
+
+    # No selection field, no '.id': the export_data (minting) path. Refused.
+    with pytest.raises(FluvoError):
+        export_dataframe(conn_config, MODEL, ["id", "name"], domain=_DOMAIN)
+
+    # The opt-in lets the same export run; the ids come back as external ids.
+    exported = export_dataframe(
+        conn_config, MODEL, ["id", "name"], domain=_DOMAIN, allow_export_xmlids=True
+    )
+    assert exported.height == N
+    ids = exported["id"].cast(pl.String).to_list()
+    assert all(i and "." in i for i in ids), f"not external ids: {ids}"
+    # Minting writes ir.model.data rows, not res.partner rows: no new records.
+    A.assert_db_count(rpc, MODEL, _DOMAIN, N)
