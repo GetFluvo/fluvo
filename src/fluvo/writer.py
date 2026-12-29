@@ -71,7 +71,7 @@ def run_write(
     model: str,
     fail: bool,
     **kwargs: Any,
-) -> None:
+) -> bool:
     """Orchestrates the entire batch write process from a CSV file.
 
     This function serves as the main entry point for the 'write' command. It
@@ -88,6 +88,12 @@ def run_write(
         **kwargs: A dictionary of additional keyword arguments passed from the
                   CLI, such as 'separator', 'encoding', 'worker', 'batch_size',
                   and 'context'.
+
+    Returns:
+        bool: True if the write completed with no failed records (an empty source
+        or a no-op `--fail` run counts as success); False if the write was aborted
+        or left failed records, so the caller — the CLI or a flow step — can
+        signal the failure instead of reporting the write as done.
     """
     log.info("Starting data write process from file...")
 
@@ -117,7 +123,7 @@ def run_write(
                     border_style="green",
                 )
             )
-            return
+            return True
 
         log.info(f"Running in --fail mode. Retrying records from: {fail_file_path}")
         source_file = str(fail_file_path)
@@ -130,11 +136,7 @@ def run_write(
 
     if not data:
         log.warning("No data rows found in the source file. Nothing to write.")
-        return
-
-    if not data:
-        log.warning("No data rows found in the source file. Nothing to write.")
-        return
+        return True
 
     model_filename = model.replace(".", "_")
     # Always use the same fail file name so it gets overwritten instead of
@@ -179,3 +181,4 @@ def run_write(
                 border_style="red",
             )
         )
+    return success

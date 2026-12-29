@@ -27,8 +27,9 @@ class TestRunWrite:
         """Tests the standard, successful execution path of run_write."""
         source_file = tmp_path / "updates.csv"
         source_file.write_text("id,name\n101,New Name")
+        mock_write_data.return_value = True
 
-        run_write(
+        result = run_write(
             config="dummy.conf",
             filename=str(source_file),
             model="res.partner",
@@ -40,6 +41,8 @@ class TestRunWrite:
         call_kwargs = mock_write_data.call_args.kwargs
         assert call_kwargs["model"] == "res.partner"
         assert call_kwargs["is_fail_run"] is False
+        # A clean write returns True so the caller can report success (finding C).
+        assert result is True
 
     @patch("fluvo.writer.write_threaded.write_data")
     def test_run_write_fail_mode(
@@ -163,7 +166,7 @@ class TestRunWrite:
         mock_write_data.return_value = False
 
         # ACT
-        writer.run_write(
+        result = writer.run_write(
             config="conf.ini",
             filename="data.csv",
             model="res.partner",
@@ -181,6 +184,10 @@ class TestRunWrite:
 
         assert final_output.title is not None
         assert "Write Failed" in final_output.title
+
+        # A failed write returns False so the CLI exits non-zero and a flow step
+        # is not reported as done (finding C).
+        assert result is False
 
     @patch("builtins.open", new_callable=mock_open, read_data="")
     def test_read_data_file_empty(self, mock_file: MagicMock) -> None:
