@@ -5,7 +5,27 @@ All notable changes to `fluvo` are recorded here. This project follows
 in `0.0.x` beta. The published notes for each tagged release also appear on the
 [GitHub releases page](https://github.com/getfluvo/fluvo/releases).
 
-## [Unreleased]
+## [0.3.0] — 2026-12-29
+
+A feature release built around `fluvo adopt` — adopting existing target records
+by a natural key so a re-run updates them instead of creating duplicates — with
+a two-Odoo `compare` that decides relation fields on the external id, an
+`--include-archived` opt-in for `export` and `compare`, and declarative
+`mapping:` ergonomics. It also carries one breaking change to `export`.
+
+> **Upgrade note — BREAKING: `export` no longer writes `__export__` ids on the
+> instance it reads.** Exporting `id` or `<field>/id` fell to Odoo's
+> `export_data`, which mints an `__export__` external id in `ir.model.data` for
+> every record that has none — a write on the instance being read, which on a
+> migration source is usually a production database. `export` now **aborts**
+> before running when `id` / `<field>/id` is requested on that path.
+>
+> **Upgrade:** if a command or flow exported `id` / `<field>/id` and relied on
+> the (previously silent) write — for example to seed external ids on a scratch
+> database — add `--allow-export-xmlids` to keep that behaviour. To export the
+> identity without writing, switch the column to `.id` / `<field>/.id` (the
+> database id). Exports that already use `.id`, technical names, or no id column
+> are unaffected.
 
 ### Added
 
@@ -62,7 +82,6 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   a key with a row is counted and reported so a silent duplicate or
   unique-constraint collision is avoided. Relational key columns and folding
   `--adopt-by` into `import` are deferred to a follow-up.
-
 - **`compare` decides relation fields on the external id between two Odoo
   instances.** With `--against-connection`, a relation field is read with its
   external id alongside its label and compared on the id wherever both sides
@@ -112,9 +131,6 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   would otherwise carry a foreign database id into the wrong record) is rejected —
   and a `.id` / `<field>/.id` column raises a warning that a database id is only
   valid on *this* database. A genuinely unknown column still fails.
-
-### Fixed
-
 - **A flow import step selected by `connection:` (a registry key) now finds its
   fail file.** The fail-file directory follows the connection's environment, but
   a step given a registry key rather than a `connection_file:` path resolved that
@@ -431,7 +447,6 @@ support — alongside the data-safety breaking changes below.
 [#409]: https://github.com/GetFluvo/fluvo/issues/409
 [#415]: https://github.com/GetFluvo/fluvo/issues/415
 [#416]: https://github.com/GetFluvo/fluvo/issues/416
-[#299]: https://github.com/GetFluvo/fluvo/issues/299
 [#428]: https://github.com/GetFluvo/fluvo/issues/428
 [#429]: https://github.com/GetFluvo/fluvo/issues/429
 [#430]: https://github.com/GetFluvo/fluvo/issues/430
