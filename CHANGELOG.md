@@ -7,6 +7,21 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ## [Unreleased]
 
+### Added
+
+- **`fluvo adopt --by-id` adopts the exact records named in the file.** When a
+  match cannot be inferred from a scalar natural key — a relational key, or a
+  correspondence computed elsewhere (for example from `compare` or `export`) —
+  the file states it directly: an `id` column (the external id to add) beside a
+  `.id` column (the target database id). This is the escape hatch for the
+  relational-key case that `--adopt-by` still defers (ADR 0004 §3). It shares the
+  natural-key path's guarantees — a target is adopted at most once, an id that
+  already points elsewhere is a conflict, and an external id under an installed
+  module's name is refused — plus a new check that each `.id` is an integer that
+  names an existing record; anything else goes to the fail file. `--dry-run`,
+  the adoption log and the fail file work as they do for `--adopt-by`, with which
+  `--by-id` is mutually exclusive.
+
 ## [0.3.1] — 2026-12-29
 
 A fix release that makes `write` fail loudly. A `write` that was aborted, left

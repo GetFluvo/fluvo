@@ -14,9 +14,17 @@ This module is the first increment of the ADR: **scalar key columns** on an
 explicit ``fluvo adopt`` step. The engine (:func:`plan_adoption`) is pure and
 decides every row; the thin RPC helpers read the target index, refuse an
 external id under an installed module's name, and write the ``ir.model.data``
-rows. Relational key columns (``field/id``) and ``--adopt-by`` folded into the
-``import`` preflight are deliberately left for a follow-up; a relational key
-column is rejected here with a message that says so.
+rows. ``--adopt-by`` folded into the ``import`` preflight is deliberately left
+for a follow-up.
+
+A relational key column (``field/id``) is still rejected on ``--adopt-by``: when
+a match cannot be inferred from a scalar key, the ``--by-id`` mode
+(:func:`plan_adoption_by_id` / :func:`run_adopt_by_id`) takes the correspondence
+from the file instead — an ``id`` column (the external id to add) beside a
+``.id`` column (the target database id), which the caller may compute however it
+likes (for example from ``compare`` or ``export``). Both modes share the
+conflict checks, the installed-module refusal, the adoption log and the fail
+file.
 """
 
 from __future__ import annotations
@@ -40,6 +48,9 @@ ALREADY = "already"
 AMBIGUOUS = "ambiguous"
 EMPTY_KEY = "empty_key"
 CONFLICT = "conflict"
+#: ``--by-id`` only: a row whose ``.id`` is missing, not an integer, or names no
+#: existing record. These are reported and written to the fail file.
+INVALID = "invalid"
 
 
 @dataclass(frozen=True)
@@ -172,7 +183,7 @@ def _key_of(row: dict[str, Any], key_cols: list[str]) -> tuple[str, ...]:
     return tuple(out)
 
 
-def plan_adoption(  # noqa: C901
+def plan_adoption(
     rows: list[dict[str, Any]],
     key_cols: list[str],
     target_index: dict[tuple[str, ...], list[TargetRecord]],
@@ -254,8 +265,20 @@ def plan_adoption(  # noqa: C901
                 RowDecision(i, ext_id, key, ADOPT, db_id=candidates[0].db_id)
             )
 
-    # Second pass: a target may be adopted at most once. If two rows would adopt
-    # the same record (same or colliding keys), neither is written.
+    _claim_each_target_once(decisions)
+    return AdoptionPlan(decisions=decisions)
+
+
+def _claim_each_target_once(decisions: list[RowDecision]) -> None:
+    """Demote to CONFLICT any ADOPT rows that claim the same target record.
+
+    A target may be adopted at most once. If two rows would adopt the same
+    record (same or colliding keys, or the same explicit ``.id``), neither is
+    written. Mutates the decisions in place.
+
+    Args:
+        decisions: The first-pass decisions, one per file row.
+    """
     claimants: dict[int, list[RowDecision]] = defaultdict(list)
     for d in decisions:
         if d.bucket == ADOPT and d.db_id is not None:
@@ -271,6 +294,100 @@ def plan_adoption(  # noqa: C901
                     "a target is adopted at most once"
                 )
 
+
+def plan_adoption_by_id(
+    rows: list[dict[str, Any]],
+    known_id_dbid: dict[str, int],
+    existing_db_ids: set[int],
+) -> AdoptionPlan:
+    """Decide adoption for a file that names the target database id directly.
+
+    This is the ``--by-id`` mode (ADR 0004, §3 escape hatch). Each row carries
+    the external id to add (``id``) and the database id of the record to adopt
+    (``.id``). Matching is not inferred from a natural key: the file states the
+    correspondence, for the cases a scalar key cannot express — a relational key,
+    or a map computed outside Fluvo (for example from ``compare`` or ``export``).
+
+    The same guarantees as :func:`plan_adoption` hold: a row whose id already
+    points at the named record is a no-op (``already``), one that points
+    elsewhere is a ``conflict``, and a target is adopted at most once. A ``.id``
+    that is missing, not an integer, or names no existing record is ``invalid``.
+
+    Args:
+        rows: The file rows, in file order, each a column -> value mapping.
+        known_id_dbid: External id -> database id, for every file id the target
+            already holds.
+        existing_db_ids: The database ids, among those the file names, that exist
+            in the target model.
+
+    Returns:
+        AdoptionPlan: One decision per row.
+    """
+    decisions: list[RowDecision] = []
+    for i, row in enumerate(rows):
+        ext_id = str(row.get("id") or "").strip()
+        raw = row.get(".id")
+        raw_id = "" if raw is None else str(raw).strip()
+        key = (raw_id,)
+
+        if ext_id == "":
+            decisions.append(
+                RowDecision(i, ext_id, key, INVALID, reason="row has no 'id' to adopt")
+            )
+            continue
+        if raw_id == "":
+            decisions.append(
+                RowDecision(
+                    i, ext_id, key, INVALID, reason="row has no '.id' (database id)"
+                )
+            )
+            continue
+        try:
+            db_id = int(raw_id)
+        except (ValueError, TypeError):
+            decisions.append(
+                RowDecision(
+                    i,
+                    ext_id,
+                    key,
+                    INVALID,
+                    reason=f"'.id' must be a database id (an integer), got '{raw_id}'",
+                )
+            )
+            continue
+        if db_id not in existing_db_ids:
+            decisions.append(
+                RowDecision(
+                    i,
+                    ext_id,
+                    key,
+                    INVALID,
+                    db_id=db_id,
+                    reason=f"no target record has database id {db_id}",
+                )
+            )
+            continue
+        if ext_id in known_id_dbid:
+            own = known_id_dbid[ext_id]
+            if own != db_id:
+                decisions.append(
+                    RowDecision(
+                        i,
+                        ext_id,
+                        key,
+                        CONFLICT,
+                        reason=(
+                            f"id '{ext_id}' already points at record {own}, but the "
+                            f"file names record {db_id}"
+                        ),
+                    )
+                )
+            else:
+                decisions.append(RowDecision(i, ext_id, key, ALREADY, db_id=own))
+            continue
+        decisions.append(RowDecision(i, ext_id, key, ADOPT, db_id=db_id))
+
+    _claim_each_target_once(decisions)
     return AdoptionPlan(decisions=decisions)
 
 
@@ -515,6 +632,34 @@ def _read_known_ids(connection: Any, model: str, ext_ids: list[str]) -> dict[str
     return out
 
 
+def _read_existing_db_ids(connection: Any, model: str, db_ids: list[int]) -> set[int]:
+    """Return which of the given database ids exist in the model.
+
+    Archived records are included: ``--by-id`` names an exact record, so whether
+    it exists must not depend on its ``active`` state.
+
+    Args:
+        connection: The Odoo connection.
+        model: The target model.
+        db_ids: The database ids the file names.
+
+    Returns:
+        set[int]: The ids among ``db_ids`` that exist in the model.
+    """
+    if not db_ids:
+        return set()
+    model_obj = connection.get_model(model)
+    has_active = "active" in model_obj.fields_get(["active"], ["type"])
+    base: list[Any] = [("active", "in", [True, False])] if has_active else []
+    found: set[int] = set()
+    for chunk in _chunked([str(i) for i in db_ids]):
+        recs = model_obj.search_read(
+            [*base, ("id", "in", [int(i) for i in chunk])], ["id"]
+        )
+        found.update(int(r["id"]) for r in recs)
+    return found
+
+
 def installed_module_prefixes(connection: Any, ext_ids: list[str]) -> list[str]:
     """Return the module prefixes among the ids that name an installed module.
 
@@ -601,7 +746,11 @@ def write_fail_file(
     Returns:
         int: The number of rows written.
     """
-    failed = [d for d in plan.decisions if d.bucket in (AMBIGUOUS, EMPTY_KEY, CONFLICT)]
+    failed = [
+        d
+        for d in plan.decisions
+        if d.bucket in (AMBIGUOUS, EMPTY_KEY, CONFLICT, INVALID)
+    ]
     if not failed:
         return 0
     with open(path, "w", encoding="utf-8", newline="") as fh:
@@ -631,8 +780,13 @@ def report_counts(plan: AdoptionPlan) -> str:
         (AMBIGUOUS, "ambiguous (fail)"),
         (CONFLICT, "conflict (fail)"),
         (EMPTY_KEY, "empty key (fail)"),
+        (INVALID, "invalid .id (fail)"),
     ]
-    lines = [f"  {label}: {counts.get(bucket, 0)}" for bucket, label in order]
+    lines = [
+        f"  {label}: {counts.get(bucket, 0)}"
+        for bucket, label in order
+        if bucket != INVALID or counts.get(INVALID, 0)
+    ]
     return "\n".join(lines)
 
 
@@ -706,9 +860,9 @@ def run_adopt(
         dict[str, int] | None: The external id -> database id map that was (or
         would be) written, or None if the run was refused before any write.
 
-    Raises:
-        InputError: A key column is invalid, a company scope is required but
-            missing, or an id names an installed module.
+    An ``InputError`` from a step below (an invalid key column, a missing company
+    scope, or an id under an installed module's name) stops the run before any
+    write.
     """
     resolve_key_columns(key_cols, header)
     companies = _companies_for_scope(connection, context or {}, model)
@@ -720,16 +874,7 @@ def run_adopt(
     log.info(f"Adoption plan for '{model}' on key {key_cols}:\n{report_counts(plan)}")
     to_adopt = plan.to_adopt
 
-    # §7: refuse ids under an installed module's name before anything is written.
-    if to_adopt:
-        offenders = installed_module_prefixes(connection, list(to_adopt))
-        if offenders:
-            raise InputError(
-                f"These external id prefixes name installed modules: {offenders}. "
-                "Odoo would treat the adopted records as that module's data and "
-                "could delete them on a module update. Use a prefix that is not an "
-                "installed module (e.g. __import__ or a dedicated migration name)."
-            )
+    _refuse_installed_module_prefixes(connection, to_adopt)
 
     if dry_run:
         log.info("Dry run: nothing was written.")
@@ -738,5 +883,107 @@ def run_adopt(
     write_fail_file(fail_file, plan, rows, header)
     written = write_adoptions(connection, model, to_adopt)
     write_adoption_log(log_file, model, key_cols, plan)
+    log.info(f"Adopted {written} record(s). Re-run the import to update them.")
+    return to_adopt
+
+
+def _refuse_installed_module_prefixes(
+    connection: Any, to_adopt: dict[str, int]
+) -> None:
+    """Stop the run if an id to adopt sits under an installed module's name (§7).
+
+    Odoo treats external ids under a module's name as that module's data and can
+    delete the records they point at when the module is updated. This check runs
+    before anything is written.
+
+    Args:
+        connection: The Odoo connection.
+        to_adopt: The external id -> database id map about to be written.
+
+    Raises:
+        InputError: An external id prefix names an installed module.
+    """
+    if not to_adopt:
+        return
+    offenders = installed_module_prefixes(connection, list(to_adopt))
+    if offenders:
+        raise InputError(
+            f"These external id prefixes name installed modules: {offenders}. "
+            "Odoo would treat the adopted records as that module's data and "
+            "could delete them on a module update. Use a prefix that is not an "
+            "installed module (e.g. __import__ or a dedicated migration name)."
+        )
+
+
+def run_adopt_by_id(
+    connection: Any,
+    model: str,
+    rows: list[dict[str, Any]],
+    header: list[str],
+    *,
+    dry_run: bool = False,
+    fail_file: str,
+    log_file: str,
+) -> dict[str, int] | None:
+    """Plan and (unless dry-run) apply adoption from an explicit ``id``/``.id`` file.
+
+    The ``--by-id`` mode: the file names the target database id directly in a
+    ``.id`` column beside the ``id`` to add, for the cases a scalar natural key
+    cannot express (a relational key, or a correspondence computed outside
+    Fluvo). It shares the conflict checks, the installed-module refusal (§7), the
+    adoption log and the fail file with the natural-key path.
+
+    Args:
+        connection: The Odoo connection.
+        model: The target model.
+        rows: The file rows, in file order.
+        header: The file header.
+        dry_run: Report only; write nothing.
+        fail_file: Where to write rows that cannot be adopted.
+        log_file: Where to write the adoption log.
+
+    Returns:
+        dict[str, int] | None: The external id -> database id map that was (or
+        would be) written, or None if the run was refused before any write.
+
+    Raises:
+        InputError: The file lacks an ``id`` or ``.id`` column, or an id names an
+            installed module.
+    """
+    if "id" not in header or ".id" not in header:
+        raise InputError(
+            "--by-id needs a file with an 'id' column (the external id to add) "
+            "and a '.id' column (the target database id). The file header is "
+            f"{header}."
+        )
+
+    requested: set[int] = set()
+    for row in rows:
+        raw = row.get(".id")
+        raw_id = "" if raw is None else str(raw).strip()
+        try:
+            requested.add(int(raw_id))
+        except (ValueError, TypeError):
+            continue
+    existing_db_ids = _read_existing_db_ids(connection, model, sorted(requested))
+
+    file_ext_ids = sorted({e for r in rows if (e := str(r.get("id") or "").strip())})
+    known_id_dbid = _read_known_ids(connection, model, file_ext_ids)
+    plan = plan_adoption_by_id(rows, known_id_dbid, existing_db_ids)
+
+    log.info(
+        f"Adoption plan for '{model}' by explicit database id:\n{report_counts(plan)}"
+    )
+    to_adopt = plan.to_adopt
+
+    _refuse_installed_module_prefixes(connection, to_adopt)
+
+    if dry_run:
+        log.info("Dry run: nothing was written.")
+        return to_adopt
+
+    write_fail_file(fail_file, plan, rows, header)
+    written = write_adoptions(connection, model, to_adopt)
+    write_adoption_log(log_file, model, [".id"], plan)
     log.info(f"Adopted {written} record(s). Re-run the import to update them.")
     return to_adopt

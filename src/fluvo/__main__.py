@@ -2781,9 +2781,21 @@ def import_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
 @click.option(
     "--adopt-by",
     "adopt_by",
-    required=True,
+    default=None,
     help="The natural-key column(s), comma-separated for a composite key "
-    "(e.g. 'vat' or 'default_code,company_id'). Scalar columns only.",
+    "(e.g. 'vat' or 'default_code,company_id'). Scalar columns only. Required "
+    "unless --by-id is given.",
+)
+@click.option(
+    "--by-id",
+    "by_id",
+    is_flag=True,
+    default=False,
+    help="Adopt the exact records named in the file's '.id' column instead of "
+    "matching on a natural key. The file needs an 'id' column (the external id "
+    "to add) and a '.id' column (the target database id). Use this when a "
+    "scalar key cannot express the match (a relational key, or a map computed "
+    "elsewhere). Mutually exclusive with --adopt-by.",
 )
 @click.option(
     "--adopt-empty-key",
@@ -2834,6 +2846,12 @@ def adopt_cmd(**kwargs: Any) -> None:
     Fluvo never guesses: a key that matches more than one record, two rows that
     claim the same record, or an id that already points elsewhere all go to a
     fail file, and nothing is written for them.
+
+    When a scalar key cannot express the match — a relational key, or a map
+    computed elsewhere — ``--by-id`` takes the correspondence from the file
+    instead: an ``id`` column (the external id to add) beside a ``.id`` column
+    (the target database id). The conflict checks, the installed-module refusal,
+    the log and the fail file are the same.
     """
     import csv as _csv
 
@@ -2842,9 +2860,16 @@ def adopt_cmd(**kwargs: Any) -> None:
     from .lib.core import InputError
     from .lib.internal.ui import _show_error_panel
 
+    by_id = kwargs["by_id"]
+    _check_adopt_mode(kwargs, by_id)
+
     config = _compose_protocol(kwargs["connection_file"], kwargs["protocol"])
-    context = _resolve_adopt_companies(
-        config, kwargs.get("company_id"), kwargs["all_companies"]
+    context = (
+        {}
+        if by_id
+        else _resolve_adopt_companies(
+            config, kwargs.get("company_id"), kwargs["all_companies"]
+        )
     )
 
     filename = kwargs["filename"]
@@ -2854,7 +2879,6 @@ def adopt_cmd(**kwargs: Any) -> None:
         header = list(reader.fieldnames or [])
         rows = [dict(r) for r in reader]
 
-    key_cols = [c.strip() for c in kwargs["adopt_by"].split(",") if c.strip()]
     stem = os.path.splitext(filename)[0]
     fail_file = f"{stem}_adopt_fail.csv"
     log_file = f"{stem}_adopt_log.csv"
@@ -2866,25 +2890,73 @@ def adopt_cmd(**kwargs: Any) -> None:
     )
 
     try:
-        result = adopt_lib.run_adopt(
-            conn,
-            kwargs["model"],
-            rows,
-            header,
-            key_cols,
-            context=context,
-            empty_key_policy=kwargs["adopt_empty_key"].lower(),
-            include_archived=kwargs["include_archived"],
-            dry_run=kwargs["dry_run"],
-            fail_file=fail_file,
-            log_file=log_file,
-        )
+        if by_id:
+            result = adopt_lib.run_adopt_by_id(
+                conn,
+                kwargs["model"],
+                rows,
+                header,
+                dry_run=kwargs["dry_run"],
+                fail_file=fail_file,
+                log_file=log_file,
+            )
+        else:
+            key_cols = [c.strip() for c in kwargs["adopt_by"].split(",") if c.strip()]
+            result = adopt_lib.run_adopt(
+                conn,
+                kwargs["model"],
+                rows,
+                header,
+                key_cols,
+                context=context,
+                empty_key_policy=kwargs["adopt_empty_key"].lower(),
+                include_archived=kwargs["include_archived"],
+                dry_run=kwargs["dry_run"],
+                fail_file=fail_file,
+                log_file=log_file,
+            )
     except InputError as e:
         _show_error_panel("Adoption refused", str(e))
         raise SystemExit(1) from e
 
     if result is None:
         raise SystemExit(1)
+
+
+def _check_adopt_mode(kwargs: dict[str, Any], by_id: bool) -> None:
+    """Validate the --by-id / --adopt-by argument combination.
+
+    Args:
+        kwargs: The command options.
+        by_id: Whether --by-id was given.
+
+    Raises:
+        click.UsageError: Neither mode was chosen, both were, or an option that
+            only applies to natural-key matching was given with --by-id.
+    """
+    if not by_id:
+        if not kwargs.get("adopt_by"):
+            raise click.UsageError(
+                "adopt needs --adopt-by (a natural key) or --by-id (a file with "
+                "'id' and '.id' columns)."
+            )
+        return
+    conflicting = []
+    if kwargs.get("adopt_by"):
+        conflicting.append("--adopt-by")
+    if kwargs["include_archived"]:
+        conflicting.append("--include-archived")
+    if kwargs["all_companies"]:
+        conflicting.append("--all-companies")
+    if kwargs.get("company_id"):
+        conflicting.append("--company-id")
+    if kwargs["adopt_empty_key"].lower() != "create":
+        conflicting.append("--adopt-empty-key")
+    if conflicting:
+        raise click.UsageError(
+            f"--by-id adopts the exact record named in the '.id' column, so "
+            f"{', '.join(conflicting)} do not apply."
+        )
 
 
 def _resolve_adopt_companies(
