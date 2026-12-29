@@ -909,19 +909,29 @@ def _determine_export_strategy(
         # ``__export__`` external id in ir.model.data for every record that has
         # none, for each ``id`` / ``<field>/id`` column. On a migration source —
         # usually a production database you are only meant to read — that is an
-        # unintended write (the same cause #474 fixed for ``compare``). Warn
-        # before the export runs; ``.id`` / ``<field>/.id`` read the database id
-        # without writing, and ``--allow-export-xmlids`` silences this.
+        # unintended write (the same cause #474 fixed for ``compare``). Refuse by
+        # default; ``.id`` / ``<field>/.id`` read the database id without writing,
+        # and ``--allow-export-xmlids`` is the explicit opt-in to the write.
         mints = [f for f in header if f == "id" or f.endswith("/id")]
         if mints and not allow_export_xmlids:
-            log.warning(
-                "Exporting %s with the 'export_data' method can create "
-                "__export__ external ids in ir.model.data for records that have "
-                "none — a write on the instance being read. Use '.id' / "
-                "'<field>/.id' to read the database id without writing, or pass "
-                "--allow-export-xmlids to silence this warning.",
-                ", ".join(repr(f) for f in mints),
+            fields = ", ".join(repr(f) for f in mints)
+            _show_error_panel(
+                "Export would write to the instance being read",
+                f"Exporting {fields} uses Odoo's 'export_data', which creates an "
+                "__export__ external id in ir.model.data for every record that "
+                "has none — a write on the instance being read (usually a "
+                "production source).\n\nExport aborted — nothing was written. To "
+                "read the database id without writing, export '.id' / "
+                "'<field>/.id' instead. If you really intend this write (for "
+                "example exporting from a scratch database), pass "
+                "--allow-export-xmlids.",
             )
+            log.error(
+                "Export aborted: %s would mint __export__ ids on the source; "
+                "use '.id'/'<field>/.id' or pass --allow-export-xmlids.",
+                fields,
+            )
+            return None, None, None, False, False, False
 
     if force_read_method and not is_hybrid:
         invalid_fields = [f for f in header if "/" in f and not f.endswith("/.id")]

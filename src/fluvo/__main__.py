@@ -3547,10 +3547,10 @@ def _compare_catalogue(kwargs: dict[str, Any]) -> None:
     "--allow-export-xmlids",
     is_flag=True,
     default=False,
-    help="Acknowledge that exporting 'id' or '<field>/id' may create __export__ "
-    "external ids in ir.model.data on the instance being read (a write on the "
-    "source). Silences the warning. Prefer '.id' / '<field>/.id' to read the "
-    "database id without writing.",
+    help="Opt in to exporting 'id' or '<field>/id' even though it creates "
+    "__export__ external ids in ir.model.data on the instance being read (a "
+    "write on the source). Without this, such an export is refused. Prefer "
+    "'.id' / '<field>/.id' to read the database id without writing.",
 )
 @click.option(
     "--all-companies",
