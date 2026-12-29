@@ -2,8 +2,8 @@
 
 ## Status
 
-Proposed. A first increment is implemented behind a standalone command — see
-**Implementation status** below — but acceptance of the decision is still open.
+Accepted (2026-12-29). A first increment is implemented behind a standalone
+command — see **Implementation status** below.
 
 ## Implementation status
 
