@@ -32,6 +32,25 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   value for any value not in the table. The deliberately-deferred primitives
   `relation`, `py` and `write` are now rejected with a message that names them
   as not-yet-supported and why, instead of a generic "unknown primitive".
+- **`fluvo adopt`: adopt existing records by a natural key (ADR 0004, first
+  increment).** When the target already holds records under a different identity
+  — an older id convention, hand-typed records with no external id, or a module's
+  own ids — a plain import finds no match and creates duplicates. `fluvo adopt
+  --model M --file F --adopt-by <cols>` matches each row to an existing record by
+  a declared scalar key and records the match by adding the file's external id to
+  that record in `ir.model.data`; a following `import` then updates it instead of
+  duplicating it. Fluvo never guesses: a key matching more than one record, two
+  rows claiming the same record, or an id already pointing elsewhere go to a fail
+  file. For `res.partner` only parentless records are matched (Odoo copies
+  `vat`/`ref` to contacts); each target is adopted at most once; matching is
+  company-scoped; `--dry-run` reports per-bucket counts and writes nothing; an
+  adoption log lists every id added so the adoption can be undone. Refuses an
+  external id under an installed module's name before writing. Archived records
+  are excluded by default (on a re-implementation they are usually old test
+  data); `--include-archived` matches them too, and any archived record sharing
+  a key with a row is counted and reported so a silent duplicate or
+  unique-constraint collision is avoided. Relational key columns and folding
+  `--adopt-by` into `import` are deferred to a follow-up.
 
 - **`compare` decides relation fields on the external id between two Odoo
   instances.** With `--against-connection`, a relation field is read with its

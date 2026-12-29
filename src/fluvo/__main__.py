@@ -2752,6 +2752,192 @@ def import_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
         raise SystemExit(1)
 
 
+@cli.command(name="adopt")
+@_connection_options(pass_registry=True)
+@click.option(
+    "--protocol",
+    type=click.Choice(
+        ["xmlrpc", "xmlrpcs", "jsonrpc", "jsonrpcs", "json2", "json2s"],
+        case_sensitive=False,
+    ),
+    default=None,
+    help="RPC protocol to use. Defaults to the config file's, or xmlrpc.",
+)
+@click.option("--model", required=True, help="The Odoo model to adopt records in.")
+@click.option(
+    "--file",
+    "filename",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False),
+    help="The delimited file whose external ids should be adopted.",
+)
+@click.option(
+    "--adopt-by",
+    "adopt_by",
+    required=True,
+    help="The natural-key column(s), comma-separated for a composite key "
+    "(e.g. 'vat' or 'default_code,company_id'). Scalar columns only.",
+)
+@click.option(
+    "--adopt-empty-key",
+    type=click.Choice(["create", "fail"], case_sensitive=False),
+    default="create",
+    help="A row with an empty key value is left to create (default) or sent to "
+    "the fail file ('fail').",
+)
+@click.option(
+    "--company-id",
+    default=None,
+    help="Scope matching to this company (database id or XML id). Required on a "
+    "multi-company database for a company-specific model.",
+)
+@click.option(
+    "--all-companies",
+    is_flag=True,
+    default=False,
+    help="Scope matching to every company the connecting user can access.",
+)
+@click.option(
+    "--include-archived",
+    is_flag=True,
+    default=False,
+    help="Match archived records too. By default only active records are "
+    "matched (archived records are usually old test data on a "
+    "re-implementation); any archived record sharing a key with a row is "
+    "reported so a silent duplicate or unique-constraint error is avoided.",
+)
+@click.option("-s", "--sep", "separator", default=";", help="CSV separator character.")
+@click.option("--encoding", default="utf-8", help="File encoding (default utf-8).")
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Report the plan (adopt/create/ambiguous/…) and write nothing.",
+)
+def adopt_cmd(**kwargs: Any) -> None:
+    """Give existing records the file's external ids, matched by a natural key.
+
+    When the target already holds records under a different identity — an older
+    id convention, hand-typed records with no external id, or a module's own ids —
+    a plain import finds no match and creates duplicates. ``adopt`` matches each
+    row to an existing record by a declared key (``--adopt-by``) and records the
+    match by adding the file's external id to that record. A following ``import``
+    then updates it instead of duplicating it.
+
+    Fluvo never guesses: a key that matches more than one record, two rows that
+    claim the same record, or an id that already points elsewhere all go to a
+    fail file, and nothing is written for them.
+    """
+    import csv as _csv
+
+    from .lib import adopt as adopt_lib
+    from .lib.conf_lib import get_connection_from_config, get_connection_from_dict
+    from .lib.core import InputError
+    from .lib.internal.ui import _show_error_panel
+
+    config = _compose_protocol(kwargs["connection_file"], kwargs["protocol"])
+    context = _resolve_adopt_companies(
+        config, kwargs.get("company_id"), kwargs["all_companies"]
+    )
+
+    filename = kwargs["filename"]
+    separator = kwargs["separator"]
+    with open(filename, encoding=kwargs["encoding"], newline="") as fh:
+        reader = _csv.DictReader(fh, delimiter=separator)
+        header = list(reader.fieldnames or [])
+        rows = [dict(r) for r in reader]
+
+    key_cols = [c.strip() for c in kwargs["adopt_by"].split(",") if c.strip()]
+    stem = os.path.splitext(filename)[0]
+    fail_file = f"{stem}_adopt_fail.csv"
+    log_file = f"{stem}_adopt_log.csv"
+
+    conn = (
+        get_connection_from_dict(config)
+        if isinstance(config, dict)
+        else get_connection_from_config(config)
+    )
+
+    try:
+        result = adopt_lib.run_adopt(
+            conn,
+            kwargs["model"],
+            rows,
+            header,
+            key_cols,
+            context=context,
+            empty_key_policy=kwargs["adopt_empty_key"].lower(),
+            include_archived=kwargs["include_archived"],
+            dry_run=kwargs["dry_run"],
+            fail_file=fail_file,
+            log_file=log_file,
+        )
+    except InputError as e:
+        _show_error_panel("Adoption refused", str(e))
+        raise SystemExit(1) from e
+
+    if result is None:
+        raise SystemExit(1)
+
+
+def _resolve_adopt_companies(
+    config: str | dict[str, Any], company_id: str | None, all_companies: bool
+) -> dict[str, Any]:
+    """Build the context that scopes adoption to the chosen company or companies.
+
+    Args:
+        config: The resolved connection config.
+        company_id: The ``--company-id`` value (database id or XML id), if any.
+        all_companies: Whether ``--all-companies`` was given.
+
+    Returns:
+        dict[str, Any]: A context with ``allowed_company_ids`` set when a company
+        choice was made, otherwise empty.
+
+    Raises:
+        click.UsageError: A company choice could not be resolved.
+    """
+    from .lib.conf_lib import get_connection_from_config, get_connection_from_dict
+
+    if not all_companies and company_id is None:
+        return {}
+
+    conn = (
+        get_connection_from_dict(config)
+        if isinstance(config, dict)
+        else get_connection_from_config(config)
+    )
+    if all_companies:
+        from .lib.odoo_lib import user_company_ids
+
+        try:
+            ids = user_company_ids(conn)
+        except Exception as e:
+            raise click.UsageError(
+                f"--all-companies was given but the user's companies could not be "
+                f"resolved: {e}."
+            ) from e
+        if not ids:
+            raise click.UsageError("--all-companies: the user can access no company.")
+        return {"allowed_company_ids": ids}
+
+    if company_id is None:  # defensive: guarded above
+        return {}
+    if company_id.isdigit():
+        return {"allowed_company_ids": [int(company_id)]}
+    module, name = (
+        company_id.split(".", 1) if "." in company_id else ("base", company_id)
+    )
+    imd = conn.get_model("ir.model.data")
+    found = imd.search(
+        [("module", "=", module), ("name", "=", name), ("model", "=", "res.company")]
+    )
+    if not found:
+        raise click.UsageError(f"Could not resolve company XML id '{company_id}'.")
+    data = imd.read(found[0], ["res_id"])
+    return {"allowed_company_ids": [int(data["res_id"])]}
+
+
 # --- Write Command (New) ---
 @cli.command(name="write")
 @click.option(

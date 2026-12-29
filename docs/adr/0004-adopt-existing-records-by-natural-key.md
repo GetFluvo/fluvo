@@ -2,7 +2,35 @@
 
 ## Status
 
-Proposed. Not implemented.
+Accepted (2026-12-29). A first increment is implemented behind a standalone
+command — see **Implementation status** below.
+
+## Implementation status
+
+The first increment ships the mechanism as a standalone `fluvo adopt` step
+rather than folding `--adopt-by` into the `import` preflight. This keeps the
+write-side feature off the main load path while the behaviour settles:
+
+```text
+fluvo adopt --connection-file t.conf --model res.partner --file partners.csv \
+    --adopt-by vat --dry-run
+fluvo adopt --connection-file t.conf --model res.partner --file partners.csv \
+    --adopt-by vat
+fluvo import --connection-file t.conf --file partners.csv --model res.partner
+```
+
+`adopt` computes the plan, refuses an external id under an installed module's
+name before writing anything (§7), writes one `ir.model.data` row per adopted
+record, and writes an adoption log and a fail file next to the input. `--dry-run`
+reports the per-bucket counts and writes nothing (§8). The `res.partner`
+parent-filter (§3 pitfall), the adopt-a-target-at-most-once rule (§5), the empty
+-key policy (`--adopt-empty-key`, §5), and the company scope (§4) are all in.
+
+Deferred to a follow-up increment: relational key columns (`field/id`, §3
+"compare by record" — rejected for now with a clear message), `--adopt-by`/`adopt_by`
+folded into the `import` command and its preflight ordering (§6), and the
+reading-strategy measurement in the open point (the increment reads only the
+keys present in the file, bounded by the file's footprint).
 
 ## Context
 
@@ -76,8 +104,15 @@ run finds the file's id directly and needs no `--adopt-by`.
 - **Relational key columns compare by record.** A key column such as
   `partner_id` is resolved to the record it refers to first. If that reference
   cannot be resolved, the row is not adopted and fails as it does today.
-- **Archived records are matched.** An archived record still occupies its key.
-  Adoption does not change its `active` state; the file decides that.
+- **Archived records are excluded by default; `--include-archived` opts in.**
+  On a re-implementation or a clean-up — the projects adoption is for — archived
+  records are usually old test rows and clutter, so matching them would adopt
+  the wrong record. Only active records are matched by default; a faithful
+  replica that must keep archived records too passes `--include-archived`.
+  Either way, when archived records are excluded, any that share an adoption key
+  with a file row are counted and reported, so a later collision on a unique
+  rule or a silent duplicate is not the first sign of them. Adoption never
+  changes a record's `active` state; the file decides that.
 
 ### 4. Company boundary
 

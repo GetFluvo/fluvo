@@ -135,6 +135,58 @@ but they can't be linked to relational (Pass 2) data, so fluvo warns if a blank-
 row also carries many2many / one2many values.
 ```
 
+### Adopting existing records by a natural key (`fluvo adopt`)
+
+The upsert above decides *create* vs *update* on the external id alone. That is
+wrong when the target **already holds the records under a different identity** —
+an earlier load's id convention, records typed in by hand with no external id, or
+records a module created under its own ids. The import then finds no match and
+creates a **duplicate** set.
+
+`fluvo adopt` closes that gap *before* the import. It matches each row to an
+existing record by a declared natural key and records the match by adding the
+file's external id to that record (in `ir.model.data`), leaving any id the record
+already has untouched. A following `import` then updates it:
+
+```bash
+# Report the plan without writing anything.
+fluvo adopt --connection-file conf/target.conf --model res.partner \
+    --file partners.csv --adopt-by vat --dry-run
+
+# Add the file's external ids to the matched records.
+fluvo adopt --connection-file conf/target.conf --model res.partner \
+    --file partners.csv --adopt-by vat
+
+# Now the normal import updates them instead of duplicating.
+fluvo import --connection-file conf/target.conf --file partners.csv --model res.partner
+```
+
+Fluvo never guesses. A key that matches more than one record, two rows that claim
+the same record, or an id that already points at a different record are all sent
+to an `<file>_adopt_fail.csv` next to the input, and nothing is written for them.
+An `<file>_adopt_log.csv` lists every external id added, so deleting those
+`ir.model.data` rows undoes the adoption.
+
+Notes:
+
+- **Scalar keys only** in this release. A relational key column (`parent_id/id`)
+  is rejected; resolve the relation to a scalar column with a transform first.
+- For `res.partner`, only records **without a parent** are matched, because Odoo
+  copies `vat`/`ref` from the commercial entity down to its contacts.
+- On a multi-company database, pass `--company-id` (or `--all-companies`) for a
+  company-specific model, so matching stays inside the right company.
+- A row with an empty key value is created by default; `--adopt-empty-key fail`
+  sends it to the fail file instead.
+- **Archived records are excluded by default.** On a re-implementation or a
+  clean-up they are usually old test rows, so matching them would adopt the
+  wrong record. Pass `--include-archived` to match them too (for a faithful
+  replica). Either way, any archived record that shares a key with a row is
+  counted and reported, so a later unique-constraint collision or a silent
+  duplicate is not the first sign of them.
+
+See [ADR 0004](../adr/0004-adopt-existing-records-by-natural-key.md) for the full
+design.
+
 ## Automatic Handling of Relational Data
 
 The `import` command is now "smart." It automatically detects complex relationships in your data and uses the best strategy to import it.
