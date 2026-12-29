@@ -21,6 +21,13 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   whose source is missing, unreadable, or has no `id` column now fails too (it
   was read as an empty no-op and reported success); a genuinely empty or
   header-only source is still a clean no-op.
+- **`fluvo write` no longer aborts the whole batch on an external id in the `id`
+  column.** `write` addresses records by database id, so an external id there
+  (`__import__.x_1`) raised a bare `invalid literal for int()` that failed the
+  entire batch and wrote no rows to the fail file. Such a row is now routed to
+  the `_write_fail.csv` on its own, with a clear reason — that `write` needs a
+  database id and that `.id` / `<field>/.id`, or an `import`, resolves an
+  external id — while the valid rows in the batch are still written.
 
 ## [0.3.0] — 2026-12-29
 

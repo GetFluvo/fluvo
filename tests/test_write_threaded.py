@@ -118,6 +118,45 @@ class TestRPCThreadWrite:
         assert result["error_summary"] == "Odoo Error"
         mock_writer.writerow.assert_called_once_with([101, "Odoo Error"])
 
+    def test_execute_batch_non_integer_id_goes_to_fail_file(self) -> None:
+        """An xml-id in `id` fails just its row, with a clear reason (finding B)."""
+        mock_model = MagicMock()
+        header = ["id", "standard_price"]
+        lines = [
+            ["__import__.x_1", "600"],  # an external id, not a database id
+            ["102", "700"],  # a valid database id alongside it
+        ]
+        mock_writer = MagicMock()
+        rpc_thread = RPCThreadWrite(1, mock_model, header, writer=mock_writer)
+
+        result = rpc_thread._execute_batch(lines, 1)
+
+        # The valid row is still written; the whole batch is not aborted.
+        mock_model.write.assert_called_once_with([102], {"standard_price": "700"})
+        assert result["failed"] == 1
+        assert result["success"] == 1
+        # The bad row is in the fail file with a clear, non-cryptic reason.
+        mock_writer.writerow.assert_called_once()
+        written_id, reason = mock_writer.writerow.call_args[0][0]
+        assert written_id == "__import__.x_1"
+        assert "database id" in reason
+        assert "invalid literal" not in reason
+
+    def test_execute_batch_all_ids_invalid_makes_no_rpc_call(self) -> None:
+        """A file that uses xml-ids throughout fails every row and writes nothing."""
+        mock_model = MagicMock()
+        header = ["id", "standard_price"]
+        lines = [["__import__.x_1", "600"], ["__import__.x_2", "700"]]
+        mock_writer = MagicMock()
+        rpc_thread = RPCThreadWrite(1, mock_model, header, writer=mock_writer)
+
+        result = rpc_thread._execute_batch(lines, 1)
+
+        mock_model.write.assert_not_called()
+        assert result["failed"] == 2
+        assert result["success"] == 0
+        assert mock_writer.writerow.call_count == 2
+
     def test_launch_batch_aborted(self) -> None:
         """Tests that launch_batch does nothing if the abort_flag is set."""
         rpc_thread = RPCThreadWrite(1, MagicMock(), [])
