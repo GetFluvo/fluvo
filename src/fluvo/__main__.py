@@ -3834,5 +3834,64 @@ def migrate_cmd(**kwargs: Any) -> None:
         raise SystemExit(1)
 
 
+# --- Review Command ---
+@cli.command(name="review")
+@click.argument("fail_file", type=click.Path(exists=True, dir_okay=False))
+@click.option(
+    "--out",
+    "out_dir",
+    default=None,
+    help="Directory for the review artifacts. Defaults to a 'review' directory "
+    "next to the fail file.",
+)
+@click.option("-s", "--sep", "separator", default=";", help="CSV separator character.")
+@click.option("--encoding", default="utf-8", help="Encoding of the fail file.")
+def review_cmd(
+    fail_file: str, out_dir: str | None, separator: str, encoding: str
+) -> None:
+    """Turn a fail file into a reviewable review/ directory (#299).
+
+    Sorts the failed rows by *who decides* and, per bucket, writes a grouped
+    summary (one row per distinct problem, human-sized) beside the detail rows,
+    plus a ``buckets.json`` manifest. A read-only, post-hoc report: it reads the
+    fail file and writes nothing back to Odoo. Deterministic, so re-running the
+    same migration reproduces the same group ids.
+    """
+    from rich.console import Console
+    from rich.table import Table
+
+    from .lib import review
+    from .lib.core import InputError
+    from .lib.internal.ui import _show_error_panel
+
+    if out_dir is None:
+        out_dir = os.path.join(os.path.dirname(fail_file) or ".", "review")
+
+    try:
+        reports = review.write_review(fail_file, out_dir, separator, encoding)
+    except InputError as exc:
+        _show_error_panel("Review failed", str(exc))
+        raise SystemExit(1) from exc
+    console = Console(stderr=True)
+    if not reports:
+        console.print(
+            f"[yellow]review[/yellow]: no failed rows found in {fail_file}; "
+            "nothing to review."
+        )
+        return
+
+    table = Table(title=f"review — {out_dir}")
+    table.add_column("bucket")
+    table.add_column("owner")
+    table.add_column("rows", justify="right")
+    table.add_column("groups", justify="right")
+    for report in reports:
+        table.add_row(
+            report.title, report.owner, str(report.row_count), str(report.group_count)
+        )
+    console.print(table)
+    console.print(f"[dim]manifest: {os.path.join(out_dir, 'buckets.json')}[/dim]")
+
+
 if __name__ == "__main__":
     cli()
