@@ -301,3 +301,43 @@ def test_run_translation_export_aborts_if_a_language_pass_fails(tmp_path: Any) -
             technical_names=False,
             sanitize_newlines=None,
         )
+
+
+def test_run_translation_export_forwards_allow_export_xmlids(tmp_path: Any) -> None:
+    """The flag reaches every export_data pass (base and per-language).
+
+    A translated export with an ``id`` column runs through ``export_data``, which
+    refuses to mint ``__export__`` ids by default; without forwarding the flag,
+    ``--allow-export-xmlids`` could not reach these passes.
+    """
+    seen: list[Any] = []
+    fake = _fake_export_factory()
+
+    def capture(**kwargs: Any) -> Any:
+        seen.append(kwargs.get("allow_export_xmlids"))
+        return fake(**kwargs)
+
+    plan = {
+        "base_fields": ["id", "name"],
+        "translations": {"nl_NL": ["name"]},
+        "key": "id",
+        "output_columns": ["id", "name", "name@nl_NL"],
+    }
+    with patch("fluvo.exporter.export_threaded.export_data", side_effect=capture):
+        ok, _count = exporter._run_translation_export(
+            config="c.conf",
+            model="m",
+            plan=plan,
+            domain=[],
+            output=str(tmp_path / "o.csv"),
+            context={},
+            worker=1,
+            batch_size=10,
+            separator=",",
+            encoding="utf-8",
+            technical_names=False,
+            sanitize_newlines=None,
+            allow_export_xmlids=True,
+        )
+    assert ok
+    assert seen and all(flag is True for flag in seen)

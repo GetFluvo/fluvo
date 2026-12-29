@@ -1027,9 +1027,9 @@ def export_data(  # noqa: D417
     Args:
         sanitize_newlines: If provided, replace newlines in text fields with this
             string (e.g., " | "). Prevents CSV corruption from embedded newlines.
-        allow_export_xmlids: Acknowledge that exporting ``id`` / ``<field>/id``
-            via the ``export_data`` method may mint ``__export__`` external ids on
-            the instance being read, silencing the warning about that write.
+        allow_export_xmlids: Opt in to exporting ``id`` / ``<field>/id`` even
+            though the ``export_data`` method then mints ``__export__`` external
+            ids on the instance being read. Without it, such an export is refused.
     """
     session_id = resume_session or cache.generate_session_id(model, domain, header)
     session_dir = cache.get_session_dir(session_id)

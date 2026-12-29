@@ -102,9 +102,10 @@ def _plan_translation_export(  # noqa: C901
         key = ".id"
     else:
         raise _ExportTranslationError(
-            "Exporting translations needs an 'id' (or '.id') column in --fields to "
-            "align the languages and keep the file re-importable. Add 'id' to "
-            "--fields."
+            "Exporting translations needs an '.id' (or 'id') column in --fields to "
+            "align the languages and keep the file re-importable. Add '.id' to "
+            "--fields (it reads the database id without writing; 'id' would mint "
+            "__export__ ids on the source unless --allow-export-xmlids is given)."
         )
 
     translations: dict[str, list[str]] = {}
@@ -164,6 +165,7 @@ def _run_translation_export(
     encoding: str,
     technical_names: bool,
     sanitize_newlines: str | None,
+    allow_export_xmlids: bool = False,
 ) -> tuple[bool, int]:
     """Execute a multi-language export: base pass + one pass per language (#282).
 
@@ -189,6 +191,8 @@ def _run_translation_export(
         encoding: CSV encoding.
         technical_names: Force the raw read export mode.
         sanitize_newlines: Optional newline replacement.
+        allow_export_xmlids: Opt in to exporting ``id`` / ``<field>/id`` even
+            though ``export_data`` then mints ``__export__`` ids on the source.
 
     Returns:
         tuple[bool, int]: ``(success, record_count)``.
@@ -216,6 +220,7 @@ def _run_translation_export(
             technical_names=technical_names,
             streaming=False,
             sanitize_newlines=sanitize_newlines,
+            allow_export_xmlids=allow_export_xmlids,
         )
         return df if ok else None
 
@@ -282,9 +287,9 @@ def run_export(  # noqa: C901, D417
     """Orchestrates the data export process.
 
     Args:
-        allow_export_xmlids: Acknowledge that exporting ``id`` / ``<field>/id``
-            via the ``export_data`` method may mint ``__export__`` external ids on
-            the source, silencing the warning about that write.
+        allow_export_xmlids: Opt in to exporting ``id`` / ``<field>/id`` even
+            though the ``export_data`` method then mints ``__export__`` external
+            ids on the source. Without it, such an export is refused.
         sanitize_newlines: If provided, replace embedded newlines in text fields
             with this string (e.g., " | "). Prevents CSV corruption.
         languages: If provided, comma-separated language codes to export
@@ -395,6 +400,7 @@ def run_export(  # noqa: C901, D417
                 encoding=encoding,
                 technical_names=technical_names,
                 sanitize_newlines=sanitize_newlines,
+                allow_export_xmlids=allow_export_xmlids,
             )
         except _ExportTranslationError as exc:
             _show_error_panel("Translation export failed", str(exc))
