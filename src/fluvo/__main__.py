@@ -3836,7 +3836,7 @@ def migrate_cmd(**kwargs: Any) -> None:
 
 # --- Review Command ---
 @cli.command(name="review")
-@click.argument("fail_file")
+@click.argument("fail_file", type=click.Path(exists=True, dir_okay=False))
 @click.option(
     "--out",
     "out_dir",
@@ -3861,11 +3861,17 @@ def review_cmd(
     from rich.table import Table
 
     from .lib import review
+    from .lib.core import InputError
+    from .lib.internal.ui import _show_error_panel
 
     if out_dir is None:
         out_dir = os.path.join(os.path.dirname(fail_file) or ".", "review")
 
-    reports = review.write_review(fail_file, out_dir, separator, encoding)
+    try:
+        reports = review.write_review(fail_file, out_dir, separator, encoding)
+    except InputError as exc:
+        _show_error_panel("Review failed", str(exc))
+        raise SystemExit(1) from exc
     console = Console(stderr=True)
     if not reports:
         console.print(

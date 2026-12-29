@@ -8,10 +8,12 @@ import csv
 import json
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from fluvo import __main__
 from fluvo.lib import buckets, review
+from fluvo.lib.core import InputError
 
 
 def _write_fail_file(path: Path, rows: list[str], header: str | None = None) -> None:
@@ -177,10 +179,11 @@ class TestWriteReview:
         ids = {r.id for r in reports}
         assert ids == {buckets.BLOCKED_MISSING_DATA, buckets.UNCLASSIFIED}
 
-    def test_missing_file_writes_nothing(self, tmp_path: Path) -> None:
-        """A missing fail file yields no reports and creates no directory."""
+    def test_missing_file_is_an_error(self, tmp_path: Path) -> None:
+        """A missing fail file is an error, not a silent empty result."""
         out = tmp_path / "review"
-        assert review.write_review(str(tmp_path / "nope.csv"), str(out)) == []
+        with pytest.raises(InputError):
+            review.write_review(str(tmp_path / "nope.csv"), str(out))
         assert not out.exists()
 
     def test_empty_fail_file_writes_nothing(self, tmp_path: Path) -> None:
@@ -190,6 +193,23 @@ class TestWriteReview:
         out = tmp_path / "review"
         assert review.write_review(str(ff), str(out)) == []
         assert not out.exists()
+
+    def test_a_malicious_bucket_name_cannot_escape_the_out_dir(
+        self, tmp_path: Path
+    ) -> None:
+        """A '/'- or '..'-bearing _FLUVO_BUCKET cell writes inside out_dir only."""
+        ff = tmp_path / "x_fail.csv"
+        _write_fail_file(ff, ["1;a;boom;../../escape"])
+        out = tmp_path / "review"
+        reports = review.write_review(str(ff), str(out))
+        # The manifest keeps the raw bucket id, but every artifact file it names
+        # is a plain name inside out_dir — no separators, no parent references.
+        assert len(reports) == 1
+        for name in (reports[0].detail, reports[0].summary):
+            assert "/" not in name and "\\" not in name and ".." not in name
+            assert (out / name).resolve().parent == out.resolve()
+        # Nothing was written outside out_dir.
+        assert not (tmp_path / "escape.detail.csv").exists()
 
 
 class TestReviewCommand:
@@ -231,3 +251,10 @@ class TestReviewCommand:
         result = CliRunner().invoke(__main__.cli, ["review", str(ff)])
         assert result.exit_code == 0, result.output
         assert "nothing to review" in result.output
+
+    def test_review_command_on_a_missing_path_fails(self, tmp_path: Path) -> None:
+        """A mistyped fail-file path fails, rather than reading as empty."""
+        result = CliRunner().invoke(
+            __main__.cli, ["review", str(tmp_path / "typo_fail.csv")]
+        )
+        assert result.exit_code != 0

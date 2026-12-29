@@ -35,6 +35,12 @@ from collections import Counter, OrderedDict
 from dataclasses import asdict, dataclass
 
 from . import buckets
+from .core import InputError
+
+#: Characters allowed in a bucket name used as a filename stem. Any other
+#: character is replaced, so a hand-edited ``_FLUVO_BUCKET`` cell holding ``/``
+#: or ``..`` cannot steer a write outside the review directory.
+_UNSAFE_STEM = re.compile(r"[^A-Za-z0-9_-]")
 
 #: Human title and decision owner for each bucket, in the order they appear in
 #: the manifest. The owner is the whole point (#299): a client is only ever
@@ -140,6 +146,28 @@ def _read_fail_file(
         return header, [row for row in reader]
 
 
+def _safe_stem(bucket: str) -> str:
+    """Return a filename-safe stem for a bucket, never a path.
+
+    Canonical bucket ids are already safe and pass through unchanged. Any other
+    value — only possible from a hand-edited ``_FLUVO_BUCKET`` cell — has its
+    unsafe characters replaced and a short digest of the original appended, so
+    two different unsafe names cannot collide and none can contain ``/`` or
+    ``..`` to escape the review directory.
+
+    Args:
+        bucket: The bucket id (the ``_FLUVO_BUCKET`` value).
+
+    Returns:
+        str: A stem matching ``[A-Za-z0-9_-]+``.
+    """
+    slug = _UNSAFE_STEM.sub("_", bucket)
+    if slug == bucket and slug not in ("", ".", ".."):
+        return slug
+    digest = hashlib.blake2b(bucket.encode(), digest_size=4).hexdigest()
+    return f"{slug or 'bucket'}-{digest}"
+
+
 def _bucket_of(row: list[str], bucket_idx: int, reason_idx: int) -> str:
     """Return a row's bucket, classifying its reason if not already stored.
 
@@ -186,13 +214,17 @@ def write_review(
 
     Returns:
         list[BucketReport]: One report per bucket written, in manifest order.
-        Empty when the fail file is missing, unreadable, or has no data rows;
+        Empty when the fail file is present and readable but has no data rows;
         nothing is written in that case.
+
+    Raises:
+        InputError: The fail file is missing or unreadable — a mistyped path
+            must fail, not look like a clean "nothing to review" result.
     """
     try:
         header, rows = _read_fail_file(fail_file, separator, encoding)
-    except (OSError, csv.Error):
-        return []
+    except (OSError, csv.Error) as exc:
+        raise InputError(f"Cannot read the fail file '{fail_file}': {exc}") from exc
     if not header or not rows:
         return []
 
@@ -217,8 +249,9 @@ def write_review(
     for bucket in ordered:
         bucket_rows = by_bucket[bucket]
         title, owner = _BUCKET_META.get(bucket, (bucket, "unknown"))
-        detail_name = f"{bucket}.detail.csv"
-        summary_name = f"{bucket}.summary.csv"
+        stem = _safe_stem(bucket)
+        detail_name = f"{stem}.detail.csv"
+        summary_name = f"{stem}.summary.csv"
 
         _write_detail(
             os.path.join(out_dir, detail_name), header, bucket_rows, separator, encoding
