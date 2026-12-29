@@ -3211,20 +3211,16 @@ def _literal_option(raw: str | None, option: str, expected: type) -> Any:
     Raises:
         click.BadParameter: If the value is not a literal of that type.
     """
+    from .lib.core import InputError, parse_literal_arg
+
     if raw is None:
         return None
     kind = "an Odoo domain list literal" if expected is list else "a dict literal"
     msg = f"{option} must be {kind} (JSON or Python), got '{raw}'."
     try:
-        value = json.loads(raw)
-    except (ValueError, TypeError):
-        try:
-            value = ast.literal_eval(raw)
-        except (ValueError, SyntaxError) as exc:
-            raise click.BadParameter(msg) from exc
-    if not isinstance(value, expected):
-        raise click.BadParameter(msg)
-    return value
+        return parse_literal_arg(raw, expected)
+    except InputError as exc:
+        raise click.BadParameter(msg) from exc
 
 
 def _apply_include_archived(

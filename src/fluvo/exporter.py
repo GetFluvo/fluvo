@@ -9,6 +9,7 @@ from rich.panel import Panel
 
 from . import export_threaded
 from .lib import preflight
+from .lib.core import InputError, parse_literal_arg
 from .logging_config import log
 
 
@@ -326,21 +327,22 @@ def run_export(  # noqa: C901, D417
             f"(from --since)."
         )
 
-    # Handle context as either string or dict
+    # Handle context as either string or dict. A string is parsed with the
+    # shared JSON-or-Python parser the rest of the CLI uses, so a JSON context
+    # (with true/false/null) is accepted; an invalid one ends the command with a
+    # non-zero exit instead of a panel and a success exit code (#253).
     if isinstance(context, dict):
         parsed_context = context
     else:
         try:
-            parsed_context = ast.literal_eval(context)
-            if not isinstance(parsed_context, dict):
-                raise TypeError("Context must be a dictionary.")
-        except Exception:
+            parsed_context = parse_literal_arg(context, dict)
+        except InputError as exc:
             _show_error_panel(
                 "Invalid Context",
-                f"The --context argument must be a valid Python dictionary string: "
-                f"{context}",
+                "The --context argument must be a valid JSON or Python dictionary "
+                f"string: {context}",
             )
-            return
+            raise SystemExit(1) from exc
 
     fields_list = fields.split(",")
 

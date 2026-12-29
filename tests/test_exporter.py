@@ -122,20 +122,40 @@ def test_run_export_bad_domain(
 
 @patch("fluvo.exporter.export_threaded.export_data")
 @patch("fluvo.exporter._show_error_panel")
-def test_run_export_bad_context(
+def test_run_export_bad_context_exits_nonzero(
     mock_show_error_panel: MagicMock, mock_export_data: MagicMock
 ) -> None:
-    """Tests that `run_export` handles a bad context string."""
+    """A bad context panels AND exits non-zero, not a success exit code (#253)."""
+    with pytest.raises(SystemExit) as exc:
+        run_export(
+            config="dummy.conf",
+            model="res.partner",
+            fields="id",
+            output="dummy.csv",
+            context="this-is-not-a-dict",
+        )
+    assert exc.value.code != 0
+    mock_show_error_panel.assert_called_once()
+    assert "Invalid Context" in mock_show_error_panel.call_args.args[0]
+    mock_export_data.assert_not_called()
+
+
+@patch("fluvo.exporter.export_threaded.export_data")
+@patch("fluvo.exporter._show_success_panel")
+def test_run_export_accepts_a_json_context(
+    mock_show_success: MagicMock, mock_export_data: MagicMock
+) -> None:
+    """A JSON context with true/false is parsed, not rejected (#253)."""
+    mock_export_data.return_value = (True, "s", 0, pl.DataFrame({"id": []}))
     run_export(
         config="dummy.conf",
         model="res.partner",
         fields="id",
-        output="dummy.csv",
-        context="this-is-not-a-dict",
+        output=None,
+        context='{"tracking_disable": true, "lang": "nl_NL"}',
     )
-    mock_show_error_panel.assert_called_once()
-    assert "Invalid Context" in mock_show_error_panel.call_args.args[0]
-    mock_export_data.assert_not_called()
+    ctx = mock_export_data.call_args.kwargs["context"]
+    assert ctx == {"tracking_disable": True, "lang": "nl_NL"}
 
 
 @patch("fluvo.exporter.export_threaded.export_data")
@@ -459,14 +479,16 @@ def test_run_export_with_context_as_dict(
 def test_run_export_context_valid_literal_but_not_dict(
     mock_show_error_panel: MagicMock, mock_export_data: MagicMock
 ) -> None:
-    """Tests that run_export handles context that is valid literal but not a dict."""
-    run_export(
-        config="dummy.conf",
-        model="res.partner",
-        fields="id",
-        output="dummy.csv",
-        context="['a', 'b', 'c']",  # Valid Python literal but not a dict
-    )
+    """A valid literal that is not a dict panels and exits non-zero (#253)."""
+    with pytest.raises(SystemExit) as exc:
+        run_export(
+            config="dummy.conf",
+            model="res.partner",
+            fields="id",
+            output="dummy.csv",
+            context="['a', 'b', 'c']",  # Valid Python literal but not a dict
+        )
+    assert exc.value.code != 0
     mock_show_error_panel.assert_called_once()
     assert "Invalid Context" in mock_show_error_panel.call_args.args[0]
     mock_export_data.assert_not_called()
