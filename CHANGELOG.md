@@ -83,6 +83,14 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Fixed
 
+- **`fluvo export` now reads `--context` the same way as the rest of the CLI, and
+  a bad context exits non-zero.** The export path parsed the context with
+  `ast.literal_eval` only, so a JSON context (`{"tracking_disable": true}`) was
+  rejected, and an invalid context showed a panel but exited `0` — so a scripted
+  pipeline could not tell the export had failed. The context is now parsed with
+  the shared JSON-or-Python parser (JSON first, Python-literal fallback) that
+  every other command already uses, and an invalid one ends the command with a
+  non-zero exit (#253).
 - **`import` no longer rejects the standard Odoo `.id` column.** Odoo's `load()`
   accepts `.id` (update a record by its database id) and `<field>/.id` (a related
   record's database id) beside the external-id columns `id` and `<field>/id`, and

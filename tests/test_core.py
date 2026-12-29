@@ -21,7 +21,46 @@ from fluvo.lib.core import (
     RunResult,
     RunStatus,
     SourceReadError,
+    parse_literal_arg,
 )
+
+# ---------------------------------------------------------------------------
+# parse_literal_arg — the one shared option parser
+# ---------------------------------------------------------------------------
+
+
+def test_parse_literal_arg_reads_a_python_dict() -> None:
+    """The single-quoted form used in the docs and defaults."""
+    assert parse_literal_arg("{'tracking_disable': True}", dict) == {
+        "tracking_disable": True
+    }
+
+
+def test_parse_literal_arg_reads_a_json_dict_with_booleans() -> None:
+    """JSON is tried first, so true/false/null work (ast.literal_eval cannot)."""
+    assert parse_literal_arg('{"active_test": false, "x": null}', dict) == {
+        "active_test": False,
+        "x": None,
+    }
+
+
+def test_parse_literal_arg_reads_a_list_for_a_domain() -> None:
+    """A domain is parsed the same way, as a list."""
+    assert parse_literal_arg("[('a', '=', 1)]", list) == [("a", "=", 1)]
+
+
+def test_parse_literal_arg_rejects_the_wrong_type() -> None:
+    """A list where a dict is expected is an InputError, not a silent pass."""
+    with pytest.raises(InputError):
+        parse_literal_arg("[1, 2]", dict)
+
+
+def test_parse_literal_arg_rejects_an_unparseable_value() -> None:
+    """Neither JSON nor a Python literal: InputError (exit_code 1)."""
+    with pytest.raises(InputError) as exc:
+        parse_literal_arg("{not valid", dict)
+    assert exc.value.exit_code != 0
+
 
 # ---------------------------------------------------------------------------
 # ReconStats — the core identity

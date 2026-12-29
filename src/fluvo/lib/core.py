@@ -28,10 +28,12 @@ as follow-on work on the same issue.
 
 from __future__ import annotations
 
+import ast
+import json
 import threading
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 # ---------------------------------------------------------------------------
 # Errors
@@ -88,6 +90,46 @@ class OperationCancelledError(FluvoError):
     exists so a deep worker can stop promptly and let the orchestrator settle
     the result.
     """
+
+
+# ---------------------------------------------------------------------------
+# Input parsing
+# ---------------------------------------------------------------------------
+
+
+def parse_literal_arg(raw: str, expected: type) -> Any:
+    """Parse a ``--domain`` / ``--context`` style argument into ``expected``.
+
+    JSON is tried first, so a JSON argument with ``true`` / ``false`` / ``null``
+    is accepted; a Python literal (the single-quoted ``{'k': True}`` form used
+    throughout the docs and defaults) is the fallback. This is the one parser the
+    whole CLI shares, so every command reads these arguments the same way.
+
+    Args:
+        raw: The argument's raw string value.
+        expected: ``list`` for a domain, ``dict`` for a context.
+
+    Returns:
+        Any: The parsed value, guaranteed to be an instance of ``expected``.
+
+    Raises:
+        InputError: If the value is neither valid JSON nor a Python literal, or
+            parses to something other than ``expected``.
+    """
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError):
+        try:
+            value = ast.literal_eval(raw)
+        except (ValueError, SyntaxError) as exc:
+            kind = "a list" if expected is list else "a dict"
+            raise InputError(
+                f"must be {kind} as JSON or a Python literal, got '{raw}'."
+            ) from exc
+    if not isinstance(value, expected):
+        kind = "a list" if expected is list else "a dict"
+        raise InputError(f"must be {kind} as JSON or a Python literal, got '{raw}'.")
+    return value
 
 
 # ---------------------------------------------------------------------------
