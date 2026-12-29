@@ -189,6 +189,7 @@ def plan_adoption(
     target_index: dict[tuple[str, ...], list[TargetRecord]],
     known_id_dbid: dict[str, int],
     empty_key_policy: str = "create",
+    foreign_model_ids: dict[str, str] | None = None,
 ) -> AdoptionPlan:
     """Decide, for every file row, whether to adopt, create, skip or fail.
 
@@ -207,10 +208,15 @@ def plan_adoption(
             candidate for adoption.
         empty_key_policy: ``create`` (default) treats an empty key as a new
             record; ``fail`` sends it to the fail file.
+        foreign_model_ids: External id -> the other model it already names, for
+            file ids that exist in ``ir.model.data`` under a different model.
+            Such a row is a conflict: ``ir.model.data``'s ``(module, name)`` is
+            unique across models, so the id cannot be added here.
 
     Returns:
         AdoptionPlan: One decision per row.
     """
+    foreign_model_ids = foreign_model_ids or {}
     decisions: list[RowDecision] = []
     # First pass: a tentative decision per row.
     for i, row in enumerate(rows):
@@ -230,6 +236,18 @@ def plan_adoption(
             bucket = CREATE if empty_key_policy == "create" else EMPTY_KEY
             reason = "" if bucket == CREATE else "empty value in a key column"
             decisions.append(RowDecision(i, ext_id, key, bucket, reason=reason))
+            continue
+
+        if ext_id in foreign_model_ids:
+            decisions.append(
+                RowDecision(
+                    i,
+                    ext_id,
+                    key,
+                    CONFLICT,
+                    reason=_foreign_reason(ext_id, foreign_model_ids),
+                )
+            )
             continue
 
         if ext_id in known_id_dbid:
@@ -265,8 +283,53 @@ def plan_adoption(
                 RowDecision(i, ext_id, key, ADOPT, db_id=candidates[0].db_id)
             )
 
+    _claim_each_id_once(decisions)
     _claim_each_target_once(decisions)
     return AdoptionPlan(decisions=decisions)
+
+
+def _foreign_reason(ext_id: str, foreign_model_ids: dict[str, str]) -> str:
+    """Build the fail-file reason for an id that already names another model.
+
+    Args:
+        ext_id: The external id.
+        foreign_model_ids: External id -> the other model it already names.
+
+    Returns:
+        str: A one-line reason.
+    """
+    return (
+        f"external id '{ext_id}' already names a record on model "
+        f"'{foreign_model_ids[ext_id]}'; ir.model.data's (module, name) is unique "
+        "across models, so it cannot be adopted here"
+    )
+
+
+def _claim_each_id_once(decisions: list[RowDecision]) -> None:
+    """Demote to CONFLICT any ADOPT rows that share an external id.
+
+    The adopted map is keyed by external id (and ``ir.model.data`` makes its
+    ``(module, name)`` unique), so two rows adopting under the same external id
+    would silently collapse to one — the second would overwrite the first, or
+    the write would collide. Neither is written. Mutates the decisions in place.
+
+    Args:
+        decisions: The first-pass decisions, one per file row.
+    """
+    claimants: dict[str, list[RowDecision]] = defaultdict(list)
+    for d in decisions:
+        if d.bucket == ADOPT:
+            claimants[d.ext_id].append(d)
+    for ext_id, claims in claimants.items():
+        if len(claims) > 1:
+            targets = ", ".join(sorted(str(c.db_id) for c in claims))
+            for d in claims:
+                d.bucket = CONFLICT
+                d.db_id = None
+                d.reason = (
+                    f"external id '{ext_id}' appears on more than one row "
+                    f"(targets {targets}); an external id is adopted at most once"
+                )
 
 
 def _claim_each_target_once(decisions: list[RowDecision]) -> None:
@@ -299,6 +362,7 @@ def plan_adoption_by_id(
     rows: list[dict[str, Any]],
     known_id_dbid: dict[str, int],
     existing_db_ids: set[int],
+    foreign_model_ids: dict[str, str] | None = None,
 ) -> AdoptionPlan:
     """Decide adoption for a file that names the target database id directly.
 
@@ -310,8 +374,9 @@ def plan_adoption_by_id(
 
     The same guarantees as :func:`plan_adoption` hold: a row whose id already
     points at the named record is a no-op (``already``), one that points
-    elsewhere is a ``conflict``, and a target is adopted at most once. A ``.id``
-    that is missing, not an integer, or names no existing record is ``invalid``.
+    elsewhere is a ``conflict``, an external id appears on at most one row, and a
+    target is adopted at most once. A ``.id`` that is missing, not an integer, or
+    names no existing record is ``invalid``.
 
     Args:
         rows: The file rows, in file order, each a column -> value mapping.
@@ -319,10 +384,15 @@ def plan_adoption_by_id(
             already holds.
         existing_db_ids: The database ids, among those the file names, that exist
             in the target model.
+        foreign_model_ids: External id -> the other model it already names, for
+            file ids that exist in ``ir.model.data`` under a different model.
+            Such a row is a conflict: ``ir.model.data``'s ``(module, name)`` is
+            unique across models, so the id cannot be added here.
 
     Returns:
         AdoptionPlan: One decision per row.
     """
+    foreign_model_ids = foreign_model_ids or {}
     decisions: list[RowDecision] = []
     for i, row in enumerate(rows):
         ext_id = str(row.get("id") or "").strip()
@@ -333,6 +403,17 @@ def plan_adoption_by_id(
         if ext_id == "":
             decisions.append(
                 RowDecision(i, ext_id, key, INVALID, reason="row has no 'id' to adopt")
+            )
+            continue
+        if ext_id in foreign_model_ids:
+            decisions.append(
+                RowDecision(
+                    i,
+                    ext_id,
+                    key,
+                    CONFLICT,
+                    reason=_foreign_reason(ext_id, foreign_model_ids),
+                )
             )
             continue
         if raw_id == "":
@@ -387,6 +468,7 @@ def plan_adoption_by_id(
             continue
         decisions.append(RowDecision(i, ext_id, key, ADOPT, db_id=db_id))
 
+    _claim_each_id_once(decisions)
     _claim_each_target_once(decisions)
     return AdoptionPlan(decisions=decisions)
 
@@ -632,6 +714,43 @@ def _read_known_ids(connection: Any, model: str, ext_ids: list[str]) -> dict[str
     return out
 
 
+def _read_foreign_model_ids(
+    connection: Any, model: str, ext_ids: list[str]
+) -> dict[str, str]:
+    """Map each file external id that already names a record on another model.
+
+    ``ir.model.data``'s ``(module, name)`` is unique across models, so an external
+    id already used by a different model cannot be added here — the write would
+    collide on that unique key. Such ids are reported as conflicts instead.
+
+    Args:
+        connection: The Odoo connection.
+        model: The target model.
+        ext_ids: The file's external ids.
+
+    Returns:
+        dict[str, str]: External id -> the other model it already names.
+    """
+    if not ext_ids:
+        return {}
+    imd = connection.get_model("ir.model.data")
+    by_module: dict[str, list[str]] = defaultdict(list)
+    for ext_id in ext_ids:
+        module, name = split_module_prefix(ext_id)
+        by_module[module].append(name)
+    out: dict[str, str] = {}
+    for module, names in by_module.items():
+        for chunk in _chunked(names):
+            rows = imd.search_read(
+                [("module", "=", module), ("name", "in", chunk)],
+                ["module", "name", "model"],
+            )
+            for r in rows:
+                if r["model"] != model:
+                    out[f"{r['module']}.{r['name']}"] = str(r["model"])
+    return out
+
+
 def _read_existing_db_ids(connection: Any, model: str, db_ids: list[int]) -> set[int]:
     """Return which of the given database ids exist in the model.
 
@@ -869,7 +988,16 @@ def run_adopt(
     target_index, known_id_dbid = build_target_index(
         connection, model, key_cols, rows, companies, include_archived
     )
-    plan = plan_adoption(rows, key_cols, target_index, known_id_dbid, empty_key_policy)
+    file_ext_ids = sorted({e for r in rows if (e := str(r.get("id") or "").strip())})
+    foreign_model_ids = _read_foreign_model_ids(connection, model, file_ext_ids)
+    plan = plan_adoption(
+        rows,
+        key_cols,
+        target_index,
+        known_id_dbid,
+        empty_key_policy,
+        foreign_model_ids,
+    )
 
     log.info(f"Adoption plan for '{model}' on key {key_cols}:\n{report_counts(plan)}")
     to_adopt = plan.to_adopt
@@ -969,7 +1097,8 @@ def run_adopt_by_id(
 
     file_ext_ids = sorted({e for r in rows if (e := str(r.get("id") or "").strip())})
     known_id_dbid = _read_known_ids(connection, model, file_ext_ids)
-    plan = plan_adoption_by_id(rows, known_id_dbid, existing_db_ids)
+    foreign_model_ids = _read_foreign_model_ids(connection, model, file_ext_ids)
+    plan = plan_adoption_by_id(rows, known_id_dbid, existing_db_ids, foreign_model_ids)
 
     log.info(
         f"Adoption plan for '{model}' by explicit database id:\n{report_counts(plan)}"
