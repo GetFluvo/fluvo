@@ -75,6 +75,15 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   and a `.id` / `<field>/.id` column raises a warning that a database id is only
   valid on *this* database. A genuinely unknown column still fails.
 
+### Fixed
+
+- **A flow import step selected by `connection:` (a registry key) now finds its
+  fail file.** The fail-file directory follows the connection's environment, but
+  a step given a registry key rather than a `connection_file:` path resolved that
+  directory from an empty path, so it looked in the wrong place and a step that
+  left failed rows could be reported `ok` (#390). The fail-file lookup now
+  resolves the connection exactly as the command does, for both forms.
+
 ## [0.2.2] — 2026-12-27
 
 A correctness release for `compare` — it no longer writes to the Odoo instances

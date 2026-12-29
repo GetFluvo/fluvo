@@ -43,6 +43,33 @@ def _clear_cache() -> None:
     registry._SECRET_CACHE.clear()
 
 
+def test_fail_file_env_hint_does_not_run_the_secret_cmd(tmp_path: Path) -> None:
+    """Naming a fail-file directory must not resolve an inline entry's secret.
+
+    The hint returns ``_env_name`` for an inline entry without running the
+    ``*_cmd``; a command that writes a sentinel would run if the secret were
+    resolved, so the sentinel's absence proves it was not.
+    """
+    sentinel = tmp_path / "ran"
+    argv = _py(f"open({str(sentinel)!r}, 'w').close()")
+    reg = _reg(tmp_path, f"password_cmd = {_argv_toml(argv)}", key="staging")
+    hint = registry.fail_file_env_hint("staging", reg)
+    assert hint == {"_env_name": "staging"}
+    assert not sentinel.exists()
+
+
+def test_fail_file_env_hint_returns_the_file_for_a_file_entry(tmp_path: Path) -> None:
+    """A ``file =`` entry hint is the file path, so the env follows its stem."""
+    conf = tmp_path / "legacy.conf"
+    conf.write_text("[Connection]\nhostname = h\n")
+    reg = tmp_path / "reg.toml"
+    # A TOML *literal* (single-quoted) string: a Windows path's backslashes are
+    # not escape sequences there, so the registry parses on every OS.
+    reg.write_text(f"schema = 1\n[connections.legacy]\nfile = '{conf}'\n")
+    hint = registry.fail_file_env_hint("legacy", str(reg))
+    assert hint == str(conf)
+
+
 def test_api_key_cmd_stdout_is_trimmed_and_used(tmp_path: Path) -> None:
     """The command's trimmed stdout becomes the password field."""
     argv = _py(f"print('  {SECRET}  ')")
