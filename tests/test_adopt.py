@@ -8,8 +8,21 @@ from typing import Any
 import pytest
 
 from fluvo.lib import adopt
-from fluvo.lib.adopt import ADOPT, ALREADY, AMBIGUOUS, CONFLICT, CREATE, EMPTY_KEY
+from fluvo.lib.adopt import (
+    ADOPT,
+    ALREADY,
+    AMBIGUOUS,
+    CONFLICT,
+    CREATE,
+    EMPTY_KEY,
+    INVALID,
+)
 from fluvo.lib.core import InputError
+
+
+def _id_rows(*pairs: tuple[str, str]) -> list[dict[str, Any]]:
+    """Build --by-id file rows, each an (external id, '.id') pair."""
+    return [{"id": ext_id, ".id": dot_id} for ext_id, dot_id in pairs]
 
 
 def _rows(*triples: tuple[str, str]) -> list[dict[str, Any]]:
@@ -145,6 +158,28 @@ class TestPlanAdoption:
         plan = adopt.plan_adoption(rows, ["vat"], _index(NL01=[7]), {})
         counts = plan.counts()
         assert counts[ADOPT] == 1 and counts[CREATE] == 2
+
+    def test_one_id_on_two_rows_matching_two_records_both_conflict(self) -> None:
+        """The same external id on two rows (different records) is not silent."""
+        rows = _rows(("mig.p1", "NL01"), ("mig.p1", "NL02"))
+        plan = adopt.plan_adoption(rows, ["vat"], _index(NL01=[7], NL02=[8]), {})
+        assert [d.bucket for d in plan.decisions] == [CONFLICT, CONFLICT]
+        assert plan.to_adopt == {}
+        assert "more than one row" in plan.decisions[0].reason
+
+    def test_an_id_naming_another_model_is_a_conflict(self) -> None:
+        """An id already used by a different model cannot be adopted here."""
+        rows = _rows(("mig.p1", "NL01"))
+        plan = adopt.plan_adoption(
+            rows,
+            ["vat"],
+            _index(NL01=[7]),
+            {},
+            foreign_model_ids={"mig.p1": "product.template"},
+        )
+        d = plan.decisions[0]
+        assert d.bucket == CONFLICT and "product.template" in d.reason
+        assert plan.to_adopt == {}
 
 
 class TestSplitModulePrefix:
@@ -486,3 +521,238 @@ class TestRunAdopt:
         failed = list(csv.DictReader(fail_file.open()))
         assert failed[0]["id"] == "mig.p1"
         assert "_ADOPT_REASON" in failed[0]
+
+
+class TestPlanAdoptionById:
+    """The pure --by-id decision engine, one case per bucket."""
+
+    def test_an_unknown_id_with_an_existing_dbid_is_adopted(self) -> None:
+        """A valid, unknown id pointing at an existing record is adopted."""
+        plan = adopt.plan_adoption_by_id(_id_rows(("mig.p1", "7")), {}, {7})
+        (d,) = plan.decisions
+        assert d.bucket == ADOPT and d.db_id == 7
+        assert plan.to_adopt == {"mig.p1": 7}
+
+    def test_an_id_already_pointing_at_the_same_record_is_already(self) -> None:
+        """A row whose id already points at the named record is a no-op."""
+        plan = adopt.plan_adoption_by_id(_id_rows(("mig.p1", "7")), {"mig.p1": 7}, {7})
+        assert plan.decisions[0].bucket == ALREADY
+        assert plan.to_adopt == {}
+
+    def test_an_id_pointing_elsewhere_conflicts(self) -> None:
+        """A row whose id already points at a different record is a conflict."""
+        plan = adopt.plan_adoption_by_id(_id_rows(("mig.p1", "7")), {"mig.p1": 9}, {7})
+        d = plan.decisions[0]
+        assert d.bucket == CONFLICT and "9" in d.reason and "7" in d.reason
+
+    def test_a_missing_dbid_is_invalid(self) -> None:
+        """A row with an empty '.id' is invalid."""
+        plan = adopt.plan_adoption_by_id(_id_rows(("mig.p1", "")), {}, set())
+        assert plan.decisions[0].bucket == INVALID
+        assert "'.id'" in plan.decisions[0].reason
+
+    def test_a_non_integer_dbid_is_invalid(self) -> None:
+        """A '.id' that is not an integer is invalid."""
+        plan = adopt.plan_adoption_by_id(_id_rows(("mig.p1", "__imp__.x")), {}, set())
+        d = plan.decisions[0]
+        assert d.bucket == INVALID and "integer" in d.reason
+
+    def test_a_dbid_that_does_not_exist_is_invalid(self) -> None:
+        """A '.id' naming no existing record is invalid."""
+        plan = adopt.plan_adoption_by_id(_id_rows(("mig.p1", "7")), {}, {8})
+        d = plan.decisions[0]
+        assert d.bucket == INVALID and "7" in d.reason
+
+    def test_a_row_without_an_external_id_is_invalid(self) -> None:
+        """A row with no 'id' to add is invalid (nothing to adopt with)."""
+        plan = adopt.plan_adoption_by_id(_id_rows(("", "7")), {}, {7})
+        assert plan.decisions[0].bucket == INVALID
+
+    def test_two_rows_claiming_the_same_record_both_conflict(self) -> None:
+        """A target is adopted at most once, even named explicitly."""
+        plan = adopt.plan_adoption_by_id(
+            _id_rows(("mig.p1", "7"), ("mig.p2", "7")), {}, {7}
+        )
+        assert [d.bucket for d in plan.decisions] == [CONFLICT, CONFLICT]
+        assert plan.to_adopt == {}
+
+    def test_one_id_on_two_rows_with_different_dbids_both_conflict(self) -> None:
+        """The same id on two rows naming different records is not silent."""
+        plan = adopt.plan_adoption_by_id(
+            _id_rows(("mig.p1", "7"), ("mig.p1", "8")), {}, {7, 8}
+        )
+        assert [d.bucket for d in plan.decisions] == [CONFLICT, CONFLICT]
+        assert plan.to_adopt == {}
+        assert "more than one row" in plan.decisions[0].reason
+
+    def test_an_id_naming_another_model_is_a_conflict(self) -> None:
+        """An id already used by a different model cannot be adopted here."""
+        plan = adopt.plan_adoption_by_id(
+            _id_rows(("mig.p1", "7")),
+            {},
+            {7},
+            foreign_model_ids={"mig.p1": "product.template"},
+        )
+        d = plan.decisions[0]
+        assert d.bucket == CONFLICT and "product.template" in d.reason
+        assert plan.to_adopt == {}
+
+
+class TestReadExistingDbIds:
+    """Reading which named database ids exist, archived included."""
+
+    def test_reads_existing_and_omits_missing(self, conn: FakeConnection) -> None:
+        """Only ids that exist in the model come back."""
+        a = conn.add("res.partner", vat="NL01", parent_id=False, company_id=False)
+        found = adopt._read_existing_db_ids(conn, "res.partner", [a, a + 999])
+        assert found == {a}
+
+    def test_includes_an_archived_record(self, conn: FakeConnection) -> None:
+        """An archived record still counts as existing (named directly)."""
+        a = conn.add(
+            "res.partner", vat="NL01", parent_id=False, company_id=False, active=False
+        )
+        assert adopt._read_existing_db_ids(conn, "res.partner", [a]) == {a}
+
+
+class TestReadForeignModelIds:
+    """Finding ids that already name a record on a different model."""
+
+    def test_reports_an_id_on_another_model(self, conn: FakeConnection) -> None:
+        """An id used by a different model is returned with that model."""
+        conn.add(
+            "ir.model.data",
+            module="mig",
+            name="p1",
+            model="product.template",
+            res_id=5,
+        )
+        found = adopt._read_foreign_model_ids(conn, "res.partner", ["mig.p1"])
+        assert found == {"mig.p1": "product.template"}
+
+    def test_an_id_on_the_target_model_is_not_foreign(
+        self, conn: FakeConnection
+    ) -> None:
+        """An id under the target model itself is not reported as foreign."""
+        conn.add(
+            "ir.model.data", module="mig", name="p1", model="res.partner", res_id=5
+        )
+        assert adopt._read_foreign_model_ids(conn, "res.partner", ["mig.p1"]) == {}
+
+
+class TestRunAdoptById:
+    """The --by-id orchestration end to end over the fake connection."""
+
+    def test_missing_columns_are_refused(
+        self, conn: FakeConnection, tmp_path: Any
+    ) -> None:
+        """A file without both 'id' and '.id' is refused before any read."""
+        with pytest.raises(InputError, match="'id'.*'.id'|needs a file"):
+            adopt.run_adopt_by_id(
+                conn,
+                "res.partner",
+                [{"id": "mig.p1"}],
+                ["id"],
+                fail_file=str(tmp_path / "f.csv"),
+                log_file=str(tmp_path / "log.csv"),
+            )
+
+    def test_real_run_adopts_and_logs(
+        self, conn: FakeConnection, tmp_path: Any
+    ) -> None:
+        """A real run writes the ir.model.data row and the adoption log."""
+        p = conn.add("res.partner", vat="NL01", parent_id=False, company_id=False)
+        rows = _id_rows(("mig.p1", str(p)))
+        log_file = tmp_path / "log.csv"
+        result = adopt.run_adopt_by_id(
+            conn,
+            "res.partner",
+            rows,
+            ["id", ".id"],
+            fail_file=str(tmp_path / "f.csv"),
+            log_file=str(log_file),
+        )
+        assert result == {"mig.p1": p}
+        assert conn.created == [
+            (
+                "ir.model.data",
+                {"module": "mig", "name": "p1", "model": "res.partner", "res_id": p},
+            )
+        ]
+        logged = list(csv.DictReader(log_file.open()))
+        assert logged[0]["external_id_added"] == "mig.p1"
+
+    def test_dry_run_writes_nothing(self, conn: FakeConnection, tmp_path: Any) -> None:
+        """A dry run reports the plan and writes nothing."""
+        p = conn.add("res.partner", vat="NL01", parent_id=False, company_id=False)
+        result = adopt.run_adopt_by_id(
+            conn,
+            "res.partner",
+            _id_rows(("mig.p1", str(p))),
+            ["id", ".id"],
+            dry_run=True,
+            fail_file=str(tmp_path / "f.csv"),
+            log_file=str(tmp_path / "log.csv"),
+        )
+        assert result == {"mig.p1": p} and conn.created == []
+
+    def test_an_invalid_dbid_goes_to_the_fail_file(
+        self, conn: FakeConnection, tmp_path: Any
+    ) -> None:
+        """A '.id' naming no record is written to the fail file with a reason."""
+        fail_file = tmp_path / "f.csv"
+        adopt.run_adopt_by_id(
+            conn,
+            "res.partner",
+            _id_rows(("mig.p1", "123456")),
+            ["id", ".id"],
+            fail_file=str(fail_file),
+            log_file=str(tmp_path / "log.csv"),
+        )
+        failed = list(csv.DictReader(fail_file.open()))
+        assert failed[0]["id"] == "mig.p1"
+        assert "123456" in failed[0]["_ADOPT_REASON"]
+        assert conn.created == []
+
+    def test_installed_module_prefix_refuses_before_writing(
+        self, conn: FakeConnection, tmp_path: Any
+    ) -> None:
+        """An id under an installed module's name stops the run before any write."""
+        p = conn.add("res.partner", vat="NL01", parent_id=False, company_id=False)
+        conn.add("ir.module.module", name="sale", state="installed")
+        with pytest.raises(InputError, match="installed modules"):
+            adopt.run_adopt_by_id(
+                conn,
+                "res.partner",
+                _id_rows(("sale.p1", str(p))),
+                ["id", ".id"],
+                fail_file=str(tmp_path / "f.csv"),
+                log_file=str(tmp_path / "log.csv"),
+            )
+        assert conn.created == []
+
+    def test_an_id_on_another_model_goes_to_the_fail_file(
+        self, conn: FakeConnection, tmp_path: Any
+    ) -> None:
+        """An id already naming another model is a conflict, nothing written."""
+        p = conn.add("res.partner", vat="NL01", parent_id=False, company_id=False)
+        conn.add(
+            "ir.model.data",
+            module="mig",
+            name="p1",
+            model="product.template",
+            res_id=99,
+        )
+        fail_file = tmp_path / "f.csv"
+        adopt.run_adopt_by_id(
+            conn,
+            "res.partner",
+            _id_rows(("mig.p1", str(p))),
+            ["id", ".id"],
+            fail_file=str(fail_file),
+            log_file=str(tmp_path / "log.csv"),
+        )
+        failed = list(csv.DictReader(fail_file.open()))
+        assert failed[0]["id"] == "mig.p1"
+        assert "product.template" in failed[0]["_ADOPT_REASON"]
+        assert conn.created == []

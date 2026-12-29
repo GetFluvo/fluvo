@@ -7,6 +7,31 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ## [Unreleased]
 
+### Added
+
+- **`fluvo adopt --by-id` adopts the exact records named in the file.** When a
+  match cannot be inferred from a scalar natural key — a relational key, or a
+  correspondence computed elsewhere (for example from `compare` or `export`) —
+  the file states it directly: an `id` column (the external id to add) beside a
+  `.id` column (the target database id). This is the escape hatch for the
+  relational-key case that `--adopt-by` still defers (ADR 0004 §3). It shares the
+  natural-key path's guarantees — a target is adopted at most once, an external
+  id appears on at most one row, an id that already points elsewhere (or at a
+  record on a different model) is a conflict, and an external id under an
+  installed module's name is refused — plus a new check that each `.id` is an
+  integer that names an existing record; anything else goes to the fail file.
+  `--dry-run`, the adoption log and the fail file work as they do for
+  `--adopt-by`, with which `--by-id` is mutually exclusive.
+
+### Fixed
+
+- **`fluvo adopt --adopt-by` no longer silently drops a row when an external id
+  appears twice, or collides when an id names another model.** The adopted map
+  is keyed by external id, so two matched rows sharing an id would quietly
+  collapse to one; and an id already used by a record on a different model was
+  treated as new, so the write hit `ir.model.data`'s unique `(module, name)` key.
+  Both are now conflicts, reported with a reason and written for neither row.
+
 ## [0.3.1] — 2026-12-29
 
 A fix release that makes `write` fail loudly. A `write` that was aborted, left

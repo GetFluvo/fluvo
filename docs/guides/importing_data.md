@@ -167,10 +167,38 @@ to an `<file>_adopt_fail.csv` next to the input, and nothing is written for them
 An `<file>_adopt_log.csv` lists every external id added, so deleting those
 `ir.model.data` rows undoes the adoption.
 
+#### Adopting by database id (`--by-id`)
+
+When a scalar natural key cannot express the match — a relational key, or a
+correspondence you have computed elsewhere (a `compare`, an `export`, a map of
+your own) — state it directly instead. Give `fluvo adopt --by-id` a file with an
+`id` column (the external id to add) and a `.id` column (the target database id):
+
+```csv
+id;.id
+mig.partner_12;4087
+mig.partner_13;4091
+```
+
+```bash
+fluvo adopt --connection-file conf/target.conf --model res.partner \
+    --file adopt_map.csv --by-id --dry-run
+fluvo adopt --connection-file conf/target.conf --model res.partner \
+    --file adopt_map.csv --by-id
+```
+
+The conflict checks, the installed-module refusal, the adoption log and the fail
+file are the same as for `--adopt-by`. A `.id` that is empty, is not an integer,
+or names no existing record is sent to the fail file with a reason. `--by-id` is
+mutually exclusive with `--adopt-by`, and the key-only options
+(`--adopt-empty-key`, `--include-archived`, `--company-id`) do not apply to it,
+because it names the exact record.
+
 Notes:
 
-- **Scalar keys only** in this release. A relational key column (`parent_id/id`)
-  is rejected; resolve the relation to a scalar column with a transform first.
+- **Scalar keys only** for `--adopt-by` in this release. A relational key column
+  (`parent_id/id`) is rejected; resolve the relation to a scalar column with a
+  transform first, or resolve it to a database id and use `--by-id`.
 - For `res.partner`, only records **without a parent** are matched, because Odoo
   copies `vat`/`ref` from the commercial entity down to its contacts.
 - On a multi-company database, pass `--company-id` (or `--all-companies`) for a

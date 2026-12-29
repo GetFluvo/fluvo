@@ -26,9 +26,23 @@ reports the per-bucket counts and writes nothing (§8). The `res.partner`
 parent-filter (§3 pitfall), the adopt-a-target-at-most-once rule (§5), the empty
 -key policy (`--adopt-empty-key`, §5), and the company scope (§4) are all in.
 
-Deferred to a follow-up increment: relational key columns (`field/id`, §3
-"compare by record" — rejected for now with a clear message), `--adopt-by`/`adopt_by`
-folded into the `import` command and its preflight ordering (§6), and the
+A second increment adds `fluvo adopt --by-id`: instead of inferring the match
+from a natural key, the file states it directly with an `id` column (the external
+id to add) and a `.id` column (the target database id). This is the escape hatch
+for the relational-key case below — the caller resolves the relation to a
+database id however it likes (a `compare`, an `export`, a hand-built map) and
+hands Fluvo the correspondence. It reuses the same engine shape (a pure
+`plan_adoption_by_id`) and the same write-side machinery: the conflict checks of
+§5, the installed-module refusal of §7, the adoption log and the fail file of §8.
+A `.id` that is missing, not an integer, or names no existing record is reported
+and sent to the fail file. `--by-id` is mutually exclusive with `--adopt-by`, and
+the key-only options (`--adopt-empty-key`, `--include-archived`, the company
+scope) do not apply to it. `--dry-run` reports and writes nothing.
+
+Deferred to a follow-up increment: relational key columns folded into
+`--adopt-by` itself (`field/id`, §3 "compare by record" — still rejected there
+with a clear message that points at `--by-id`), `--adopt-by`/`adopt_by` folded
+into the `import` command and its preflight ordering (§6), and the
 reading-strategy measurement in the open point (the increment reads only the
 keys present in the file, bounded by the file's footprint).
 
@@ -104,6 +118,9 @@ run finds the file's id directly and needs no `--adopt-by`.
 - **Relational key columns compare by record.** A key column such as
   `partner_id` is resolved to the record it refers to first. If that reference
   cannot be resolved, the row is not adopted and fails as it does today.
+  Inferring this from `--adopt-by` is still deferred; until then, resolve the
+  relation to a database id outside Fluvo and adopt with `--by-id` (a file of
+  `id` and `.id`), which states the match directly rather than inferring it.
 - **Archived records are excluded by default; `--include-archived` opts in.**
   On a re-implementation or a clean-up — the projects adoption is for — archived
   records are usually old test rows and clutter, so matching them would adopt
