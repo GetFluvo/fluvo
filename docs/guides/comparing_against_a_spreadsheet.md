@@ -221,6 +221,26 @@ For a strict, label-only comparison:
 --no-relation-id-match
 ```
 
+## Archived records
+
+By default a compare reads only **active** records on both sides. On a
+re-implementation or clean-up, archived records are usually old test data and
+pollution, so they would only add noise to the diff. To compare them too — for a
+true replica check, where the new instance should hold the archived records as
+well — pass `--include-archived`:
+
+```bash
+fluvo compare ... --include-archived
+```
+
+It sets `active_test: False` in the context on both sides. An `active_test` you
+set yourself in `--context` or `--against-context` is left untouched.
+
+`fluvo export` has the same `--include-archived` flag with the same default
+(active-only). `compare --catalogue` is the one exception: it always reads
+archived records, because configuration models legitimately keep archived rows
+(a disabled journal, an archived tax) that a settings compare must still see.
+
 ## Then fixing
 
 ```bash

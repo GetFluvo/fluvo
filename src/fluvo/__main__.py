@@ -3227,6 +3227,32 @@ def _literal_option(raw: str | None, option: str, expected: type) -> Any:
     return value
 
 
+def _apply_include_archived(
+    context: dict[str, Any], against_context: dict[str, Any] | None
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Fold ``active_test: False`` into the compare contexts for --include-archived.
+
+    Reading with ``active_test: False`` makes an Odoo search return archived
+    records too. An ``active_test`` the caller set in the context is left
+    untouched, so an explicit value always wins over the flag.
+
+    Args:
+        context: The target-side context (never None; defaults to ``{}``).
+        against_context: The source-side context, or None when --against-context
+            was not given — the source side then reuses ``context``, so there is
+            nothing to fold in on its own.
+
+    Returns:
+        tuple[dict[str, Any], dict[str, Any] | None]: The two contexts, each with
+        ``active_test: False`` added where it was not already set.
+    """
+    if "active_test" not in context:
+        context = {**context, "active_test": False}
+    if against_context is not None and "active_test" not in against_context:
+        against_context = {**against_context, "active_test": False}
+    return context, against_context
+
+
 @cli.command(name="compare")
 @_connection_options(pass_registry=True)
 @click.option(
@@ -3325,6 +3351,15 @@ def _literal_option(raw: str | None, option: str, expected: type) -> Any:
     "--context",
     default="{}",
     help="Odoo context as a dictionary string, e.g. \"{'lang': 'nl_NL'}\".",
+)
+@click.option(
+    "--include-archived",
+    is_flag=True,
+    default=False,
+    help="Compare archived records too. By default only active records are read "
+    "on both sides (archived records are usually old test data on a "
+    "re-implementation). Sets 'active_test': False in the context and "
+    "--against-context unless one already sets it.",
 )
 @click.option(
     "--locale",
@@ -3492,6 +3527,12 @@ def compare_cmd(**kwargs: Any) -> None:
     against_context = _literal_option(
         kwargs["against_context"], "--against-context", dict
     )
+
+    # --include-archived reads archived records too, on both sides. The default
+    # stays active-only. An explicit active_test in --context / --against-context
+    # wins over the flag.
+    if kwargs["include_archived"]:
+        context, against_context = _apply_include_archived(context, against_context)
 
     locale_name = (kwargs["locale"] or "dutch").lower()
     options = CompareOptions(
@@ -3739,6 +3780,15 @@ def _compare_catalogue(kwargs: dict[str, Any]) -> None:
     "'.id' / '<field>/.id' to read the database id without writing.",
 )
 @click.option(
+    "--include-archived",
+    is_flag=True,
+    default=False,
+    help="Export archived records too. By default only active records are "
+    "exported (archived records are usually old test data on a "
+    "re-implementation). Sets 'active_test': False in the context unless the "
+    "context already sets it.",
+)
+@click.option(
     "--all-companies",
     is_flag=True,
     default=False,
@@ -3801,8 +3851,6 @@ def export_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
     # Handle --all-companies flag
     all_companies = kwargs.pop("all_companies", False)
     if all_companies:
-        import ast
-
         from .lib.conf_lib import get_connection_from_config, get_connection_from_dict
         from .lib.odoo_lib import user_company_ids
 
@@ -3878,6 +3926,21 @@ def export_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
 
         # Pass context as dict (run_export will handle both str and dict)
         kwargs["context"] = context
+
+    # --include-archived exports archived records too by setting active_test:
+    # False in the context. The default stays active-only. An explicit
+    # active_test already in --context wins over the flag. Pop the flag either
+    # way so it never reaches run_export, which does not accept it. The context
+    # is parsed with the shared JSON-or-Python helper, so a JSON context (with
+    # true/false/null) is accepted and an invalid one is a hard error — never
+    # silently dropped.
+    if kwargs.pop("include_archived", False):
+        ctx = kwargs.get("context", "{}")
+        if isinstance(ctx, str):
+            ctx = _literal_option(ctx, "--context", dict) or {}
+        if "active_test" not in ctx:
+            ctx = {**ctx, "active_test": False}
+        kwargs["context"] = ctx
 
     # Handle --sudo flag: temporarily disable record rules for the model
     sudo = kwargs.pop("sudo", False)

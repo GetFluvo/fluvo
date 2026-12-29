@@ -360,3 +360,44 @@ def test_the_file_locale_default_is_unchanged(tmp_path: Path) -> None:
     options = run_compare.call_args.kwargs["options"]
     assert options.locale.decimal_sep == ","
     assert options.date_order == "dmy"
+
+
+def test_the_default_reads_active_records_only(tmp_path: Path) -> None:
+    """No --include-archived: active_test is not set, so Odoo hides archived."""
+    _, run_compare = _invoke(tmp_path)
+    assert "active_test" not in run_compare.call_args.kwargs["context"]
+
+
+def test_include_archived_sets_active_test_false(tmp_path: Path) -> None:
+    """The flag opts the comparison into archived records on the target side."""
+    _, run_compare = _invoke(tmp_path, "--include-archived")
+    assert run_compare.call_args.kwargs["context"]["active_test"] is False
+
+
+def test_include_archived_sets_both_sides_for_two_odoo_instances(
+    tmp_path: Path,
+) -> None:
+    """A replica wants archived on both sides when --against-context is explicit."""
+    _, run_compare = _invoke_against(
+        tmp_path, "--include-archived", "--against-context", "{'lang': 'nl_NL'}"
+    )
+    kwargs = run_compare.call_args.kwargs
+    assert kwargs["context"]["active_test"] is False
+    assert kwargs["against_context"]["active_test"] is False
+    assert kwargs["against_context"]["lang"] == "nl_NL"
+
+
+def test_include_archived_leaves_against_context_to_fall_back(tmp_path: Path) -> None:
+    """Without --against-context the source side reuses context, which carries it."""
+    _, run_compare = _invoke_against(tmp_path, "--include-archived")
+    kwargs = run_compare.call_args.kwargs
+    assert kwargs["context"]["active_test"] is False
+    assert kwargs["against_context"] is None
+
+
+def test_an_explicit_active_test_wins_over_include_archived(tmp_path: Path) -> None:
+    """A hand-set active_test is never overridden by the flag."""
+    _, run_compare = _invoke(
+        tmp_path, "--include-archived", "--context", "{'active_test': True}"
+    )
+    assert run_compare.call_args.kwargs["context"]["active_test"] is True

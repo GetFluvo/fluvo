@@ -9,6 +9,17 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Added
 
+- **`--include-archived` for `fluvo export` and the plain `fluvo compare`.** Both
+  already read only **active** records (Odoo's default); the new flag opts into
+  reading archived records too — a true replica check wants them, while on a
+  re-implementation or clean-up they are usually old test data and best left out.
+  It sets `active_test: False` in the context, on both sides for a compare, and
+  leaves an `active_test` you set yourself in `--context` / `--against-context`
+  untouched. No default changes. The same flag name as `fluvo adopt`. Two reads
+  already include archived records and are unaffected: `compare --catalogue`
+  (configuration models legitimately keep archived rows a settings compare must
+  see) and the audit-file account match (an archived account still owns its code,
+  so matching against it is what prevents a duplicate).
 - **A relation that differs only on its external id is now explained and
   fixable.** In the difference report, two records that share a display name
   (`Sales` on both sides, but a different record) used to read as a baffling
