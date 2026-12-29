@@ -2795,26 +2795,30 @@ def import_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
     "matching on a natural key. The file needs an 'id' column (the external id "
     "to add) and a '.id' column (the target database id). Use this when a "
     "scalar key cannot express the match (a relational key, or a map computed "
-    "elsewhere). Mutually exclusive with --adopt-by.",
+    "elsewhere). Mutually exclusive with --adopt-by; the key-matching options "
+    "(--adopt-empty-key, --company-id, --all-companies, --include-archived) do "
+    "not apply with --by-id and are refused if combined with it.",
 )
 @click.option(
     "--adopt-empty-key",
     type=click.Choice(["create", "fail"], case_sensitive=False),
     default="create",
     help="A row with an empty key value is left to create (default) or sent to "
-    "the fail file ('fail').",
+    "the fail file ('fail'). Does not apply with --by-id.",
 )
 @click.option(
     "--company-id",
     default=None,
     help="Scope matching to this company (database id or XML id). Required on a "
-    "multi-company database for a company-specific model.",
+    "multi-company database for a company-specific model. Does not apply with "
+    "--by-id.",
 )
 @click.option(
     "--all-companies",
     is_flag=True,
     default=False,
-    help="Scope matching to every company the connecting user can access.",
+    help="Scope matching to every company the connecting user can access. Does "
+    "not apply with --by-id.",
 )
 @click.option(
     "--include-archived",
@@ -2823,7 +2827,8 @@ def import_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
     help="Match archived records too. By default only active records are "
     "matched (archived records are usually old test data on a "
     "re-implementation); any archived record sharing a key with a row is "
-    "reported so a silent duplicate or unique-constraint error is avoided.",
+    "reported so a silent duplicate or unique-constraint error is avoided. Does "
+    "not apply with --by-id.",
 )
 @click.option("-s", "--sep", "separator", default=";", help="CSV separator character.")
 @click.option("--encoding", default="utf-8", help="File encoding (default utf-8).")
