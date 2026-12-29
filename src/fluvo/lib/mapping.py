@@ -9,9 +9,12 @@ the existing :class:`~fluvo.lib.transform.Processor`, which writes a transformed
 file the import then loads.
 
 This first increment supports four primitives — ``copy``, ``const``, ``xmlid``
-and ``substitute`` — on ``import`` steps only. ``relation`` (needs a live
-connection), ``py:`` (code execution from YAML needs its own opt-in design) and
-``write`` are deliberately deferred.
+and ``substitute`` — on ``import`` steps only. A bare string is shorthand for
+``copy`` (``name: Name`` ≡ ``name: {copy: Name}``). ``substitute`` accepts its
+table under either ``map`` or ``table``, and an ``on_missing: default`` with a
+``default:`` value. ``relation`` (needs a live connection), ``py:`` (code
+execution from YAML needs its own opt-in design) and ``write`` are deliberately
+deferred and rejected with a message saying so, not implemented here.
 
 Validation happens in two phases so a mistake is caught early and precisely:
 
@@ -37,7 +40,13 @@ from .core import InputError
 MapperFunc = Callable[..., Any]
 
 _PRIMITIVES = ("copy", "const", "xmlid", "substitute")
-_ON_MISSING = ("error", "blank", "keep")
+_ON_MISSING = ("error", "blank", "keep", "default")
+#: Primitives named in the spec but deliberately not implemented yet, with why.
+_DEFERRED = {
+    "relation": "needs a live connection; use an `xmlid`/`.id` column for now",
+    "py": "running code from YAML needs its own opt-in design",
+    "write": "not implemented yet",
+}
 _TOP_KEYS = {"version", "model", "id", "columns", "ignore"}
 
 
@@ -52,7 +61,8 @@ class ColumnRule:
         prefix: The external-id prefix (``xmlid`` only).
         table: The value→value substitution table (``substitute`` only).
         on_missing: How ``substitute`` treats an unmapped value
-            (``error``/``blank``/``keep``).
+            (``error``/``blank``/``keep``/``default``).
+        default: The fallback value for ``on_missing: default`` (``substitute``).
     """
 
     kind: str
@@ -61,6 +71,7 @@ class ColumnRule:
     prefix: str | None = None
     table: dict[str, str] | None = None
     on_missing: str | None = None
+    default: str | None = None
 
 
 @dataclass(frozen=True)
@@ -110,12 +121,27 @@ def _parse_column(col: str, raw: Any, where: str) -> ColumnRule:  # noqa: C901
     """
     if col == "id":
         _fail(where, "column 'id' is reserved; use the `id:` block.")
+    # Bare-string shorthand: `name: Name` means copy the `Name` source column.
+    if isinstance(raw, str):
+        if not raw:
+            _fail(where, f"column '{col}': an empty value is not a source column.")
+        return ColumnRule(kind="copy", source=raw)
     if not isinstance(raw, dict):
-        _fail(where, f"column '{col}': must be a mapping with one primitive.")
+        _fail(
+            where,
+            f"column '{col}': must be a source column name or a mapping with one "
+            "primitive.",
+        )
     present = [k for k in raw if k in _PRIMITIVES]
     unknown = [k for k in raw if k not in _PRIMITIVES]
     if unknown:
-        _fail(where, f"column '{col}': unknown primitive '{unknown[0]}'.")
+        bad = unknown[0]
+        if bad in _DEFERRED:
+            _fail(
+                where,
+                f"column '{col}': `{bad}` is not supported yet ({_DEFERRED[bad]}).",
+            )
+        _fail(where, f"column '{col}': unknown primitive '{bad}'.")
     if len(present) != 1:
         _fail(
             where,
@@ -139,25 +165,45 @@ def _parse_column(col: str, raw: Any, where: str) -> ColumnRule:  # noqa: C901
         )
     # substitute
     if not isinstance(arg, dict):
-        _fail(where, f"column '{col}': `substitute` needs `from` and `map`.")
-    unknown_sub = set(arg) - {"from", "map", "on_missing"}
+        _fail(where, f"column '{col}': `substitute` needs `from` and `map`/`table`.")
+    unknown_sub = set(arg) - {"from", "map", "table", "on_missing", "default"}
     if unknown_sub:
         _fail(
             where, f"column '{col}': substitute unknown key '{sorted(unknown_sub)[0]}'."
         )
-    if "from" not in arg or "map" not in arg:
-        _fail(where, f"column '{col}': `substitute` needs `from` and `map`.")
-    if not isinstance(arg["map"], dict):
-        _fail(where, f"column '{col}': substitute `map` must be a value table.")
+    # The substitution table is given under `map` (or its alias `table`), one of them.
+    if "map" in arg and "table" in arg:
+        _fail(where, f"column '{col}': give the substitution table once, as `map`.")
+    table_key = "map" if "map" in arg else "table"
+    if "from" not in arg or table_key not in arg:
+        _fail(where, f"column '{col}': `substitute` needs `from` and `map`/`table`.")
+    if not isinstance(arg[table_key], dict):
+        _fail(where, f"column '{col}': substitute `{table_key}` must be a value table.")
     on_missing = arg.get("on_missing", "error")
     if on_missing not in _ON_MISSING:
         _fail(
             where,
             f"column '{col}': substitute.on_missing must be {'|'.join(_ON_MISSING)}.",
         )
-    table = {str(k): str(v) for k, v in arg["map"].items()}
+    # `on_missing: default` and a `default:` value go together.
+    if on_missing == "default" and "default" not in arg:
+        _fail(
+            where,
+            f"column '{col}': substitute `on_missing: default` needs a `default:`.",
+        )
+    if "default" in arg and on_missing != "default":
+        _fail(
+            where,
+            f"column '{col}': substitute `default:` needs `on_missing: default`.",
+        )
+    table = {str(k): str(v) for k, v in arg[table_key].items()}
+    default = str(arg["default"]) if "default" in arg else None
     return ColumnRule(
-        kind="substitute", source=str(arg["from"]), table=table, on_missing=on_missing
+        kind="substitute",
+        source=str(arg["from"]),
+        table=table,
+        on_missing=on_missing,
+        default=default,
     )
 
 
@@ -281,18 +327,23 @@ def validate_against_source(spec: MappingSpec, source: pl.DataFrame) -> None:
             )
 
 
-def _substitute(table: dict[str, str], source: str, on_missing: str) -> MapperFunc:
+def _substitute(
+    table: dict[str, str], source: str, on_missing: str, default: str | None = None
+) -> MapperFunc:
     """Build a substitution mapper honouring ``on_missing``.
 
     Args:
         table: The value→value lookup.
         source: The source column to read.
-        on_missing: ``error`` (raise), ``blank`` (empty) or ``keep`` (original).
+        on_missing: ``error`` (raise), ``blank`` (empty), ``keep`` (original) or
+            ``default`` (the ``default`` argument).
+        default: The fallback value for ``on_missing: default``.
 
     Returns:
         MapperFunc: The substitution mapper.
     """
     key = mapper.val(source)
+    fallback = default or ""
 
     def substitute_fun(line: dict[str, Any], state: dict[str, Any]) -> Any:
         raw = key(line, state)
@@ -303,6 +354,8 @@ def _substitute(table: dict[str, str], source: str, on_missing: str) -> MapperFu
             return ""
         if on_missing == "keep":
             return value
+        if on_missing == "default":
+            return fallback
         # on_missing == "error": validation should have caught this, but never
         # emit a silently wrong value if a row slips through.
         raise InputError(f"substitute: unmapped value '{value}' in column '{source}'")
@@ -333,5 +386,6 @@ def compile_mapping(spec: MappingSpec) -> dict[str, MapperFunc]:
                 cast("dict[str, str]", rule.table),
                 cast(str, rule.source),
                 rule.on_missing or "error",
+                rule.default,
             )
     return out

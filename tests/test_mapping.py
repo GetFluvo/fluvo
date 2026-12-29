@@ -79,10 +79,17 @@ class TestParseMapping:
             _spec(columns=cols)
 
     def test_unknown_primitive_rejected(self) -> None:
-        """An unknown primitive name is rejected (relation/py are deferred)."""
-        cols = {"street": {"relation": {"from": "X"}}}
-        with pytest.raises(FlowError, match="unknown primitive 'relation'"):
+        """A primitive name that is not recognised at all is rejected."""
+        cols = {"street": {"frobnicate": {"from": "X"}}}
+        with pytest.raises(FlowError, match="unknown primitive 'frobnicate'"):
             _spec(columns=cols)
+
+    def test_deferred_primitive_rejected_with_reason(self) -> None:
+        """A deliberately-deferred primitive is named as not-yet-supported."""
+        with pytest.raises(FlowError, match="`relation` is not supported yet"):
+            _spec(columns={"street": {"relation": {"from": "X"}}})
+        with pytest.raises(FlowError, match="`py` is not supported yet"):
+            _spec(columns={"street": {"py": "mod:fn"}})
 
     def test_bad_on_missing_rejected(self) -> None:
         """substitute.on_missing must be one of the three policies."""
@@ -185,6 +192,73 @@ class TestCompileMapping:
         strict = m._substitute({"C": "contact"}, "Kind", "error")
         with pytest.raises(InputError, match="unmapped value 'Z'"):
             strict({"Kind": "Z"}, {})
+
+    def test_substitute_default_returns_the_fallback(self) -> None:
+        """on_missing=default returns the given fallback for an unmapped value."""
+        default = m._substitute({"C": "contact"}, "Kind", "default", "other")
+        assert default({"Kind": "Z"}, {}) == "other"
+        assert default({"Kind": "C"}, {}) == "contact"
+
+
+class TestSpecV1Ergonomics:
+    """The spec-v1 ergonomic forms: bare string, `table:` alias, `default`."""
+
+    def test_bare_string_column_is_a_copy(self) -> None:
+        """`col: Source` is shorthand for `col: {copy: Source}`."""
+        spec = _spec(columns={"name": "Name"})
+        assert spec.columns["name"] == m.ColumnRule(kind="copy", source="Name")
+
+    def test_empty_bare_string_rejected(self) -> None:
+        """An empty bare string is not a usable source column."""
+        with pytest.raises(FlowError, match="not a source column"):
+            _spec(columns={"name": ""})
+
+    def test_substitute_accepts_table_as_alias_for_map(self) -> None:
+        """`substitute` reads its table from `table:` as well as `map:`."""
+        cols = {"type": {"substitute": {"from": "Kind", "table": {"C": "contact"}}}}
+        spec = _spec(columns=cols)
+        assert spec.columns["type"].table == {"C": "contact"}
+
+    def test_substitute_rejects_both_map_and_table(self) -> None:
+        """Giving the table under both keys is ambiguous."""
+        cols = {
+            "type": {
+                "substitute": {"from": "Kind", "map": {"C": "contact"}, "table": {}}
+            }
+        }
+        with pytest.raises(FlowError, match="give the substitution table once"):
+            _spec(columns=cols)
+
+    def test_substitute_default_needs_a_default_value(self) -> None:
+        """on_missing=default without a default: value is rejected."""
+        cols = {
+            "type": {"substitute": {"from": "Kind", "map": {}, "on_missing": "default"}}
+        }
+        with pytest.raises(FlowError, match="needs a `default:`"):
+            _spec(columns=cols)
+
+    def test_substitute_default_value_needs_on_missing_default(self) -> None:
+        """A default: value without on_missing: default is rejected."""
+        cols = {"type": {"substitute": {"from": "Kind", "map": {}, "default": "x"}}}
+        with pytest.raises(FlowError, match="needs `on_missing: default`"):
+            _spec(columns=cols)
+
+    def test_substitute_default_compiles_and_runs(self) -> None:
+        """A parsed on_missing=default rule carries its fallback through compile."""
+        cols = {
+            "type": {
+                "substitute": {
+                    "from": "Kind",
+                    "map": {"C": "contact"},
+                    "on_missing": "default",
+                    "default": "other",
+                }
+            }
+        }
+        spec = _spec(columns=cols)
+        assert spec.columns["type"].default == "other"
+        compiled = m.compile_mapping(spec)
+        assert compiled["type"]({"Kind": "Z"}, {}) == "other"
 
     def test_end_to_end_through_processor(self) -> None:
         """The compiled mapping transforms a frame to the expected columns."""
