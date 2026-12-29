@@ -330,12 +330,46 @@ def _chunked(values: list[str], size: int = _READ_CHUNK) -> list[list[str]]:
     return [values[i : i + size] for i in range(0, len(values), size)]
 
 
+def _warn_archived_matches(
+    archived: list[dict[str, Any]],
+    key_cols: list[str],
+    rows: list[dict[str, Any]],
+) -> None:
+    """Warn about archived records that share an adoption key with a file row.
+
+    These are excluded from matching by default, so their rows become CREATEs:
+    naming the count points at a possible unique-constraint collision or
+    duplicate before it happens, and at the option that would adopt them.
+
+    Args:
+        archived: The archived candidate records (with their key columns).
+        key_cols: The scalar key columns.
+        rows: The file rows.
+    """
+    file_keys = {tuple(_as_str(r.get(col)) for col in key_cols) for r in rows}
+    file_keys.discard(tuple("" for _ in key_cols))
+    colliding = sum(
+        1
+        for rec in archived
+        if tuple(_as_str(rec.get(col)) for col in key_cols) in file_keys
+    )
+    if colliding:
+        log.warning(
+            "%d archived record(s) match the adoption key but are excluded by "
+            "default; those rows will be created as new records, which can hit a "
+            "unique constraint or make a duplicate. Pass --include-archived to "
+            "adopt the archived records instead.",
+            colliding,
+        )
+
+
 def build_target_index(
     connection: Any,
     model: str,
     key_cols: list[str],
     rows: list[dict[str, Any]],
     companies: list[int] | None,
+    include_archived: bool = False,
 ) -> tuple[dict[tuple[str, ...], list[TargetRecord]], dict[str, int]]:
     """Read candidate records and the file ids the target already holds.
 
@@ -346,12 +380,21 @@ def build_target_index(
     ``companies`` is given and the model is company-aware, the read is scoped to
     those companies plus records shared across companies.
 
+    Archived records are **excluded** from the index by default: on a
+    re-implementation or clean-up they are usually old test rows and clutter, so
+    adopting them would be wrong. ``include_archived`` keeps them in (for a
+    faithful replica). Either way both states are read, so that when archived
+    records are excluded any that share an adoption key with a file row are
+    counted and reported — a silent collision on a unique rule or a duplicate
+    would otherwise be the first sign of them.
+
     Args:
         connection: The Odoo connection.
         model: The target model.
         key_cols: The scalar key columns.
         rows: The file rows.
         companies: The chosen company database ids, or None for no scoping.
+        include_archived: Match archived (``active = False``) records too.
 
     Returns:
         tuple[dict[tuple[str, ...], list[TargetRecord]], dict[str, int]]:
@@ -362,6 +405,7 @@ def build_target_index(
     model_obj = connection.get_model(model)
     fields_meta = model_obj.fields_get([*key_cols, "company_id", "active"], ["type"])
     company_aware = "company_id" in fields_meta
+    has_active = "active" in fields_meta
 
     first = key_cols[0]
     first_values = sorted(
@@ -369,11 +413,9 @@ def build_target_index(
     )
 
     base_domain: list[Any] = []
-    # An archived record still occupies its key (ADR 0004 §3). Odoo's search
-    # hides ``active = False`` records by default, which would make an archived
-    # match invisible and turn the row into a duplicate-creating CREATE; include
-    # both states explicitly on a model that has the ``active`` field.
-    if "active" in fields_meta:
+    # Read both active and archived states (Odoo's search hides archived by
+    # default); the policy below decides which are indexed and reports the rest.
+    if has_active:
         base_domain.append(("active", "in", [True, False]))
     if model == "res.partner":
         base_domain.append(("parent_id", "=", False))
@@ -384,14 +426,23 @@ def build_target_index(
             ("company_id", "in", companies),
         ]
 
+    read_fields = ["id", *key_cols] + (["active"] if has_active else [])
     records: list[dict[str, Any]] = []
     for chunk in _chunked(first_values):
         domain = [*base_domain, (first, "in", chunk)]
-        records += model_obj.search_read(domain, ["id", *key_cols])
+        records += model_obj.search_read(domain, read_fields)
+
+    def _is_archived(rec: dict[str, Any]) -> bool:
+        return has_active and rec.get("active") is False
+
+    if not include_archived:
+        _warn_archived_matches([r for r in records if _is_archived(r)], key_cols, rows)
 
     # Index by full key tuple; a candidate's external ids are filled in below.
     index: dict[tuple[str, ...], list[int]] = defaultdict(list)
     for rec in records:
+        if _is_archived(rec) and not include_archived:
+            continue
         key = tuple(_as_str(rec.get(col)) for col in key_cols)
         index[key].append(int(rec["id"]))
 
@@ -631,6 +682,7 @@ def run_adopt(
     *,
     context: dict[str, Any] | None = None,
     empty_key_policy: str = "create",
+    include_archived: bool = False,
     dry_run: bool = False,
     fail_file: str,
     log_file: str,
@@ -645,6 +697,7 @@ def run_adopt(
         key_cols: The ``--adopt-by`` columns.
         context: The import context (for the company scope).
         empty_key_policy: ``create`` or ``fail``.
+        include_archived: Match archived records too (default: active only).
         dry_run: Report only; write nothing.
         fail_file: Where to write rows that cannot be adopted.
         log_file: Where to write the adoption log.
@@ -660,7 +713,7 @@ def run_adopt(
     resolve_key_columns(key_cols, header)
     companies = _companies_for_scope(connection, context or {}, model)
     target_index, known_id_dbid = build_target_index(
-        connection, model, key_cols, rows, companies
+        connection, model, key_cols, rows, companies, include_archived
     )
     plan = plan_adoption(rows, key_cols, target_index, known_id_dbid, empty_key_policy)
 

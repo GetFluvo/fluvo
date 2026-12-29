@@ -45,8 +45,12 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   `vat`/`ref` to contacts); each target is adopted at most once; matching is
   company-scoped; `--dry-run` reports per-bucket counts and writes nothing; an
   adoption log lists every id added so the adoption can be undone. Refuses an
-  external id under an installed module's name before writing. Relational key
-  columns and folding `--adopt-by` into `import` are deferred to a follow-up.
+  external id under an installed module's name before writing. Archived records
+  are excluded by default (on a re-implementation they are usually old test
+  data); `--include-archived` matches them too, and any archived record sharing
+  a key with a row is counted and reported so a silent duplicate or
+  unique-constraint collision is avoided. Relational key columns and folding
+  `--adopt-by` into `import` are deferred to a follow-up.
 
 - **`compare` decides relation fields on the external id between two Odoo
   instances.** With `--against-connection`, a relation field is read with its

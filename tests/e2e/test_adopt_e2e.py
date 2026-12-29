@@ -150,17 +150,20 @@ def test_an_ambiguous_key_goes_to_the_fail_file(rpc: Any, tmp_path: Any) -> None
     assert "_ADOPT_REASON" in failed[0]
 
 
-def test_an_archived_record_is_matched_not_duplicated(rpc: Any, tmp_path: Any) -> None:
-    """Scenario: an archived record still occupies its key and is adopted (§3).
+def test_an_archived_record_is_excluded_by_default_included_on_opt_in(
+    rpc: Any, tmp_path: Any
+) -> None:
+    """Scenario: archived records are excluded by default, opt-in to include (§3).
 
-    Odoo's search hides archived records by default; adoption must still see the
-    archived partner, adopt it, and not create a live duplicate.
+    On a re-implementation an archived record is usually old test data, so by
+    default it is not matched (the row stays a create). ``include_archived``
+    opts in and adopts it, without creating a live duplicate.
     """
     vat = "E2EADOPT_arch"
     archived = rpc.get_model("res.partner").create(
         {"name": "E2E adopt archived", "vat": vat, "is_company": True, "active": False}
     )
-    # Invisible to a default search, proving the point of the active_test handling.
+    # Invisible to a default search; present when archived records are included.
     assert A.count(rpc, "res.partner", _vat_domain(vat)) == 0
     assert (
         A.count(
@@ -171,7 +174,9 @@ def test_an_archived_record_is_matched_not_duplicated(rpc: Any, tmp_path: Any) -
 
     ext_id = "__import__.e2e_adopt_arch"
     rows = [{"id": ext_id, "name": "E2E adopt archived", "vat": vat}]
-    result = adopt.run_adopt(
+
+    # Default: the archived record is not matched, so nothing is adopted for it.
+    default_result = adopt.run_adopt(
         rpc,
         "res.partner",
         rows,
@@ -181,9 +186,22 @@ def test_an_archived_record_is_matched_not_duplicated(rpc: Any, tmp_path: Any) -
         fail_file=str(tmp_path / "adopt_fail.csv"),
         log_file=str(tmp_path / "adopt_log.csv"),
     )
+    assert ext_id not in default_result
+
+    # Opt in: the archived record is matched and adopted; no live duplicate.
+    result = adopt.run_adopt(
+        rpc,
+        "res.partner",
+        rows,
+        ["id", "name", "vat"],
+        ["vat"],
+        context=_scope(rpc),
+        include_archived=True,
+        fail_file=str(tmp_path / "adopt_fail.csv"),
+        log_file=str(tmp_path / "adopt_log.csv"),
+    )
     assert result == {ext_id: archived}
     assert A.xmlid_to_res_id(rpc, ext_id) == archived
-    # No live duplicate was created.
     assert A.count(rpc, "res.partner", _vat_domain(vat)) == 0
 
 

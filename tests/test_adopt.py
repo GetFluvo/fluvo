@@ -203,8 +203,11 @@ class FakeConnection:
         self._next_id = 1000
 
     def add(self, model_name: str, **vals: Any) -> int:
-        """Insert a record directly (test setup) and return its id."""
-        rec = {"id": self._next_id, **vals}
+        """Insert a record directly (test setup) and return its id.
+
+        ``active`` defaults to ``True`` as Odoo does, unless given explicitly.
+        """
+        rec = {"id": self._next_id, "active": True, **vals}
         self.records.setdefault(model_name, []).append(rec)
         self._next_id += 1
         return int(rec["id"])
@@ -305,14 +308,62 @@ class TestBuildTargetIndex:
         assert ("NL03",) in index  # own company
         assert ("NL02",) not in index  # other company
 
-    def test_archived_records_are_matched(self, conn: FakeConnection) -> None:
-        """An archived record still occupies its key and is a candidate (§3)."""
-        archived = conn.add(
+    def test_archived_records_are_excluded_by_default(
+        self, conn: FakeConnection
+    ) -> None:
+        """An archived record is not a candidate by default (§3)."""
+        conn.add(
             "res.partner", vat="NL01", parent_id=False, company_id=False, active=False
         )
         rows = [{"id": "mig.p1", "vat": "NL01"}]
         index, _ = adopt.build_target_index(conn, "res.partner", ["vat"], rows, None)
+        assert ("NL01",) not in index
+
+    def test_include_archived_matches_an_archived_record(
+        self, conn: FakeConnection
+    ) -> None:
+        """--include-archived keeps an archived record as a candidate (§3)."""
+        archived = conn.add(
+            "res.partner", vat="NL01", parent_id=False, company_id=False, active=False
+        )
+        rows = [{"id": "mig.p1", "vat": "NL01"}]
+        index, _ = adopt.build_target_index(
+            conn, "res.partner", ["vat"], rows, None, include_archived=True
+        )
         assert index[("NL01",)] == [adopt.TargetRecord(archived, frozenset())]
+
+    def test_excluded_archived_matches_are_warned(
+        self, conn: FakeConnection, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An archived record sharing a row's key is counted in a warning."""
+        conn.add(
+            "res.partner", vat="NL01", parent_id=False, company_id=False, active=False
+        )
+        rows = [{"id": "mig.p1", "vat": "NL01"}]
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            "fluvo.lib.adopt.log.warning", lambda msg, *a: warnings.append(msg % a)
+        )
+        adopt.build_target_index(conn, "res.partner", ["vat"], rows, None)
+        assert len(warnings) == 1
+        assert "1 archived record" in warnings[0]
+        assert "--include-archived" in warnings[0]
+
+    def test_an_archived_key_not_in_the_file_is_not_warned(
+        self, conn: FakeConnection, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Archived records whose key no row carries raise no warning."""
+        conn.add(
+            "res.partner", vat="NL99", parent_id=False, company_id=False, active=False
+        )
+        conn.add("res.partner", vat="NL01", parent_id=False, company_id=False)
+        rows = [{"id": "mig.p1", "vat": "NL01"}]
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            "fluvo.lib.adopt.log.warning", lambda msg, *a: warnings.append(msg % a)
+        )
+        adopt.build_target_index(conn, "res.partner", ["vat"], rows, None)
+        assert warnings == []
 
     def test_known_ids_are_read(self, conn: FakeConnection) -> None:
         """A file id the target already holds is returned with its db id."""

@@ -104,8 +104,15 @@ run finds the file's id directly and needs no `--adopt-by`.
 - **Relational key columns compare by record.** A key column such as
   `partner_id` is resolved to the record it refers to first. If that reference
   cannot be resolved, the row is not adopted and fails as it does today.
-- **Archived records are matched.** An archived record still occupies its key.
-  Adoption does not change its `active` state; the file decides that.
+- **Archived records are excluded by default; `--include-archived` opts in.**
+  On a re-implementation or a clean-up — the projects adoption is for — archived
+  records are usually old test rows and clutter, so matching them would adopt
+  the wrong record. Only active records are matched by default; a faithful
+  replica that must keep archived records too passes `--include-archived`.
+  Either way, when archived records are excluded, any that share an adoption key
+  with a file row are counted and reported, so a later collision on a unique
+  rule or a silent duplicate is not the first sign of them. Adoption never
+  changes a record's `active` state; the file decides that.
 
 ### 4. Company boundary
 

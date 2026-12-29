@@ -177,6 +177,12 @@ Notes:
   company-specific model, so matching stays inside the right company.
 - A row with an empty key value is created by default; `--adopt-empty-key fail`
   sends it to the fail file instead.
+- **Archived records are excluded by default.** On a re-implementation or a
+  clean-up they are usually old test rows, so matching them would adopt the
+  wrong record. Pass `--include-archived` to match them too (for a faithful
+  replica). Either way, any archived record that shares a key with a row is
+  counted and reported, so a later unique-constraint collision or a silent
+  duplicate is not the first sign of them.
 
 See [ADR 0004](../adr/0004-adopt-existing-records-by-natural-key.md) for the full
 design.

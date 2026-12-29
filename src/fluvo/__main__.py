@@ -2797,6 +2797,15 @@ def import_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
     default=False,
     help="Scope matching to every company the connecting user can access.",
 )
+@click.option(
+    "--include-archived",
+    is_flag=True,
+    default=False,
+    help="Match archived records too. By default only active records are "
+    "matched (archived records are usually old test data on a "
+    "re-implementation); any archived record sharing a key with a row is "
+    "reported so a silent duplicate or unique-constraint error is avoided.",
+)
 @click.option("-s", "--sep", "separator", default=";", help="CSV separator character.")
 @click.option("--encoding", default="utf-8", help="File encoding (default utf-8).")
 @click.option(
@@ -2858,6 +2867,7 @@ def adopt_cmd(**kwargs: Any) -> None:
             key_cols,
             context=context,
             empty_key_policy=kwargs["adopt_empty_key"].lower(),
+            include_archived=kwargs["include_archived"],
             dry_run=kwargs["dry_run"],
             fail_file=fail_file,
             log_file=log_file,
