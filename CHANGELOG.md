@@ -7,6 +7,29 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ## [Unreleased]
 
+## [0.3.1] — 2026-12-29
+
+A fix release that makes `write` fail loudly. A `write` that was aborted, left
+failed records, or never ran because its source was missing or malformed used to
+finish green: a scripted pipeline and a flow step both saw success where there
+was none, and an external id in the `id` column aborted a whole batch while
+writing nothing to the fail file. `write` now reports these as failures.
+
+> **Upgrade note — behaviour change: `fluvo write` and flow `write` steps now
+> exit non-zero when a write is aborted, leaves failed records, or cannot run.**
+> Previously `write` returned no status, so a wrapping flow step was always
+> marked `ok` and a scripted `fluvo write` exited 0 even when the write was
+> aborted or left failed rows, or when its source file was missing, unreadable,
+> or had no `id` column (each was read as an empty no-op). All of those now end
+> with a non-zero exit, and in a flow `on_error` drives the run as it already
+> does for `import` and `post`.
+>
+> **Upgrade:** a pipeline or flow that depended on `write` always succeeding will
+> now stop on a failure it used to swallow — that is the point; inspect the
+> `<model>_write_fail.csv` the step now surfaces. A genuinely empty or
+> header-only source is still a clean success, so a conditional no-op write is
+> unaffected.
+
 ### Fixed
 
 - **A flow `write` step whose write fails is no longer reported as done, and its
