@@ -154,7 +154,15 @@ To handle relational data and updates by database ID, the tool uses special colu
 
 * **`/id` Suffix (for External IDs)**: When mapping to a `Many2one` or `Many2many` field, you must append `/id` to the field name (e.g., `partner_id/id`). This tells Odoo to look up the related record using the provided External ID.
 
-* **`.id` Field Name (for Database IDs)**: To update a record using its existing database ID (an integer, not an external ID), use the special field name `.id`. When you use this, you should also provide an empty `id` column to tell Odoo you are updating, not creating a new record.
+* **`.id` Field Name (for Database IDs)**: To update a record using its existing database ID (an integer, not an external ID), use the special field name `.id` (or `<field>/.id` for a related record). When you use this, you should also provide an empty `id` column to tell Odoo you are updating, not creating a new record.
+
+  ```{warning}
+  A database ID is only meaningful on the database it came from. A `.id` value
+  exported from another instance points at a *different* record here, so moving
+  records between databases must use the external ID (`id` / `<field>/id`), not
+  `.id`. Preflight warns when a file carries `.id` columns, and a `/.id` suffix
+  is only accepted on a relational field.
+  ```
 
 * **`@<lang>` Suffix (for translations)**: To import a translation of a translatable field, append `@` and the language code (e.g. `name@nl_NL`, `description@fr_FR`). You can mix the untranslated column and any number of translated columns in the same file:
 
