@@ -3929,16 +3929,15 @@ def export_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
 
     # --include-archived exports archived records too by setting active_test:
     # False in the context. The default stays active-only. An explicit
-    # active_test already in --context wins over the flag. Pop it either way so
-    # it never reaches run_export, which does not accept it.
+    # active_test already in --context wins over the flag. Pop the flag either
+    # way so it never reaches run_export, which does not accept it. The context
+    # is parsed with the shared JSON-or-Python helper, so a JSON context (with
+    # true/false/null) is accepted and an invalid one is a hard error — never
+    # silently dropped.
     if kwargs.pop("include_archived", False):
         ctx = kwargs.get("context", "{}")
         if isinstance(ctx, str):
-            try:
-                parsed = ast.literal_eval(ctx)
-                ctx = parsed if isinstance(parsed, dict) else {}
-            except (ValueError, SyntaxError):
-                ctx = {}
+            ctx = _literal_option(ctx, "--context", dict) or {}
         if "active_test" not in ctx:
             ctx = {**ctx, "active_test": False}
         kwargs["context"] = ctx

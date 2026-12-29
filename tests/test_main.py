@@ -289,6 +289,49 @@ def test_export_include_archived_keeps_an_explicit_active_test(
     assert call_kwargs["context"]["active_test"] is True
 
 
+def test_export_include_archived_accepts_a_json_context(runner: CliRunner) -> None:
+    """A JSON context with true/false is parsed (not silently dropped) and kept.
+
+    Regression: the flag path used to ast.literal_eval the context and fall back
+    to {} on failure, so a JSON context (true is not a Python literal) was thrown
+    away without an error.
+    """
+    mock_run_export = _invoke_export(
+        runner, "--include-archived", "--context", '{"tracking_disable": true}'
+    )
+    ctx = mock_run_export.call_args[1]["context"]
+    assert ctx["tracking_disable"] is True
+    assert ctx["active_test"] is False
+
+
+def test_export_include_archived_rejects_an_invalid_context(runner: CliRunner) -> None:
+    """An unparseable context is a hard error, never a silent empty dict."""
+    with runner.isolated_filesystem():
+        with open("conn.conf", "w") as f:
+            f.write("[Connection]")
+        with patch("fluvo.__main__.run_export") as mock_run_export:
+            result = runner.invoke(
+                __main__.cli,
+                [
+                    "export",
+                    "--connection-file",
+                    "conn.conf",
+                    "--output",
+                    "my.csv",
+                    "--model",
+                    "res.partner",
+                    "--fields",
+                    "id,name",
+                    "--include-archived",
+                    "--context",
+                    "{not valid",
+                ],
+            )
+    assert result.exit_code != 0
+    assert "--context" in result.output
+    mock_run_export.assert_not_called()
+
+
 @patch("fluvo.__main__.run_module_installation")
 def test_module_install_command(mock_run_install: MagicMock, runner: CliRunner) -> None:
     """Tests the 'module install' command with the new connection file."""
