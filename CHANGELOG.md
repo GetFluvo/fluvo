@@ -5,6 +5,23 @@ All notable changes to `fluvo` are recorded here. This project follows
 in `0.0.x` beta. The published notes for each tagged release also appear on the
 [GitHub releases page](https://github.com/getfluvo/fluvo/releases).
 
+## [Unreleased]
+
+### Fixed
+
+- **A flow `write` step whose write fails is no longer reported as done, and its
+  fail file is surfaced.** `write` returned no status, so a flow step wrapping it
+  was always marked `ok` even when the write was aborted or left failed records —
+  the run finished green and a downstream check saw nothing. `write` now exits
+  non-zero when the write is aborted or leaves failed records (an empty source or
+  a no-op `--fail` run still succeeds), so a scripted pipeline and a flow step
+  both see the failure; `on_error` drives the run as for `import` and `post`. The
+  flow runner also now locates a `write` step's `<model>_write_fail.csv` next to
+  its source, so its failed rows are counted and listed in the summary. A `write`
+  whose source is missing, unreadable, or has no `id` column now fails too (it
+  was read as an empty no-op and reported success); a genuinely empty or
+  header-only source is still a clean no-op.
+
 ## [0.3.0] — 2026-12-29
 
 A feature release built around `fluvo adopt` — adopting existing target records

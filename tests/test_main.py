@@ -1701,6 +1701,71 @@ def test_write_calls_runner(mock_fn: MagicMock, runner: CliRunner) -> None:
         mock_fn.assert_called_once()
 
 
+@patch("fluvo.__main__.run_write")
+def test_write_exits_nonzero_when_the_write_fails(
+    mock_fn: MagicMock, runner: CliRunner
+) -> None:
+    """`write` exits non-zero when run_write reports failure (finding C)."""
+    mock_fn.return_value = False
+    with runner.isolated_filesystem():
+        _conn()
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "write",
+                "--connection-file",
+                "conn.conf",
+                "--file",
+                "x.csv",
+                "--model",
+                "res.partner",
+            ],
+        )
+        assert result.exit_code != 0
+
+
+@patch("fluvo.__main__.run_write")
+def test_write_exits_zero_when_the_write_succeeds(
+    mock_fn: MagicMock, runner: CliRunner
+) -> None:
+    """`write` exits zero when run_write reports success (finding C)."""
+    mock_fn.return_value = True
+    with runner.isolated_filesystem():
+        _conn()
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "write",
+                "--connection-file",
+                "conn.conf",
+                "--file",
+                "x.csv",
+                "--model",
+                "res.partner",
+            ],
+        )
+        assert result.exit_code == 0
+
+
+def test_write_missing_file_exits_nonzero(runner: CliRunner) -> None:
+    """A `write` with a typo'd / missing path exits non-zero, not silently ok."""
+    with runner.isolated_filesystem():
+        _conn()
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "write",
+                "--connection-file",
+                "conn.conf",
+                "--file",
+                "nope.csv",
+                "--model",
+                "res.partner",
+            ],
+        )
+        assert result.exit_code != 0
+
+
 @patch("fluvo.__main__.run_migration")
 def test_migrate_calls_runner(mock_fn: MagicMock, runner: CliRunner) -> None:
     """`migrate` delegates to run_migration."""
@@ -2238,6 +2303,31 @@ def test_run_flow_step_reports_fail_file(tmp_path: "Path") -> None:
         )
     assert outcome.fail_file == str(fail)
     assert outcome.fail_rows == 2
+
+
+def test_run_flow_step_reports_write_fail_file(tmp_path: "Path") -> None:
+    """A `write` step surfaces its `<model>_write_fail.csv` rows (finding C)."""
+    src = tmp_path / "updates.csv"
+    src.write_text("id;standard_price\n1;600\n")
+    fail = tmp_path / "product_product_write_fail.csv"
+    fail.write_text("id,_ERROR_REASON\n1,boom\n2,bad\n")
+
+    cmd = __main__.cli.commands["write"]
+    with patch.object(cmd, "main", return_value=None):
+        outcome = __main__._run_flow_step(
+            "write",
+            {"model": "product.product", "filename": str(src), "connection_file": ""},
+        )
+    assert outcome.fail_file == str(fail)
+    assert outcome.fail_rows == 2
+
+
+def test_step_fail_file_locates_the_write_fail_file() -> None:
+    """`_step_fail_file` names the write fail file next to the source (finding C)."""
+    path = __main__._step_fail_file(
+        "write", {"model": "product.product", "filename": "/data/updates.csv"}
+    )
+    assert path == str(Path("/data") / "product_product_write_fail.csv")
 
 
 def test_render_flow_summary_lists_fail_files(

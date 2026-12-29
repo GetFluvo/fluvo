@@ -5,10 +5,12 @@ from typing import Any
 from unittest.mock import MagicMock, call, mock_open, patch
 
 import httpx
+import pytest
 from rich.panel import Panel
 from rich.progress import Progress, TaskID
 
 from fluvo import writer
+from fluvo.lib.core import InputError
 from fluvo.lib.writer import (
     _get_env_from_config,
     write_relational_failures_to_csv,
@@ -27,8 +29,9 @@ class TestRunWrite:
         """Tests the standard, successful execution path of run_write."""
         source_file = tmp_path / "updates.csv"
         source_file.write_text("id,name\n101,New Name")
+        mock_write_data.return_value = True
 
-        run_write(
+        result = run_write(
             config="dummy.conf",
             filename=str(source_file),
             model="res.partner",
@@ -40,6 +43,8 @@ class TestRunWrite:
         call_kwargs = mock_write_data.call_args.kwargs
         assert call_kwargs["model"] == "res.partner"
         assert call_kwargs["is_fail_run"] is False
+        # A clean write returns True so the caller can report success (finding C).
+        assert result is True
 
     @patch("fluvo.writer.write_threaded.write_data")
     def test_run_write_fail_mode(
@@ -110,16 +115,12 @@ class TestRunWrite:
         assert "Nothing to retry" in str(panel.renderable)
 
     def test_read_data_file_no_id_column(self, tmp_path: Path) -> None:
-        """Tests that _read_data_file raises ValueError if 'id' column is missing."""
+        """_read_data_file raises InputError when the 'id' column is missing."""
         source_file = tmp_path / "no_id.csv"
         source_file.write_text("name,value\nTest,100")
 
-        with patch("fluvo.writer.log.error") as mock_log:
-            header, data = _read_data_file(str(source_file), ",", "utf-8")
-            assert header == []
-            assert data == []
-            mock_log.assert_called_once()
-            assert "must contain an 'id' column" in mock_log.call_args[0][0]
+        with pytest.raises(InputError, match="must contain an 'id' column"):
+            _read_data_file(str(source_file), ",", "utf-8")
 
     @patch("fluvo.writer._read_data_file")
     @patch("fluvo.writer.write_threaded.write_data")
@@ -163,7 +164,7 @@ class TestRunWrite:
         mock_write_data.return_value = False
 
         # ACT
-        writer.run_write(
+        result = writer.run_write(
             config="conf.ini",
             filename="data.csv",
             model="res.partner",
@@ -181,6 +182,10 @@ class TestRunWrite:
 
         assert final_output.title is not None
         assert "Write Failed" in final_output.title
+
+        # A failed write returns False so the CLI exits non-zero and a flow step
+        # is not reported as done (finding C).
+        assert result is False
 
     @patch("builtins.open", new_callable=mock_open, read_data="")
     def test_read_data_file_empty(self, mock_file: MagicMock) -> None:
@@ -282,13 +287,9 @@ class TestRPCThreadWrite:
         assert "Last Error: An Error" in update_kwargs["last_error"]
 
     def test_read_data_file_not_found(self) -> None:
-        """Tests that _read_data_file handles a FileNotFoundError."""
-        with patch("fluvo.writer.log.error") as mock_log:
-            header, data = _read_data_file("non_existent_file.csv", ",", "utf-8")
-            assert header == []
-            assert data == []
-            mock_log.assert_called_once()
-            assert "Source file not found" in mock_log.call_args[0][0]
+        """_read_data_file raises InputError on a missing file."""
+        with pytest.raises(InputError, match="Source file not found"):
+            _read_data_file("non_existent_file.csv", ",", "utf-8")
 
     @patch("fluvo.writer.write_threaded.write_data")
     def test_run_write_empty_file(
@@ -298,7 +299,7 @@ class TestRPCThreadWrite:
         source_file = tmp_path / "updates.csv"
         source_file.write_text("id,name\n")  # Header only
 
-        run_write(
+        result = run_write(
             config="dummy.conf",
             filename=str(source_file),
             model="res.partner",
@@ -306,6 +307,41 @@ class TestRPCThreadWrite:
             separator=",",
         )
         mock_write_data.assert_not_called()
+        # A header-only (genuinely empty) file is a no-op success, not a failure.
+        assert result is True
+
+    @patch("fluvo.writer.write_threaded.write_data")
+    def test_run_write_missing_file_returns_false(
+        self, mock_write_data: MagicMock, tmp_path: Path
+    ) -> None:
+        """A typo'd / missing path fails (False), not a silent empty no-op."""
+        result = run_write(
+            config="dummy.conf",
+            filename=str(tmp_path / "does_not_exist.csv"),
+            model="res.partner",
+            fail=False,
+            separator=",",
+        )
+        mock_write_data.assert_not_called()
+        assert result is False
+
+    @patch("fluvo.writer.write_threaded.write_data")
+    def test_run_write_no_id_column_returns_false(
+        self, mock_write_data: MagicMock, tmp_path: Path
+    ) -> None:
+        """A source file with no 'id' column fails (False), nothing is written."""
+        source_file = tmp_path / "no_id.csv"
+        source_file.write_text("name,value\nTest,100\n")
+
+        result = run_write(
+            config="dummy.conf",
+            filename=str(source_file),
+            model="res.partner",
+            fail=False,
+            separator=",",
+        )
+        mock_write_data.assert_not_called()
+        assert result is False
 
     @patch("fluvo.writer.Console")
     @patch("fluvo.writer.write_threaded.write_data", return_value=False)
@@ -441,16 +477,12 @@ class TestReadDataFileEdgeCases:
     """Additional edge case tests for _read_data_file."""
 
     def test_read_data_file_generic_exception(self) -> None:
-        """Test that _read_data_file handles generic exceptions."""
+        """_read_data_file raises InputError on a generic read error."""
         with (
             patch("builtins.open", side_effect=PermissionError("Access denied")),
-            patch("fluvo.writer.log.error") as mock_log,
+            pytest.raises(InputError, match="Failed to read file"),
         ):
-            header, data = _read_data_file("permission_error.csv", ",", "utf-8")
-            assert header == []
-            assert data == []
-            mock_log.assert_called_once()
-            assert "Failed to read file" in mock_log.call_args[0][0]
+            _read_data_file("permission_error.csv", ",", "utf-8")
 
 
 class TestRunWriteEdgeCases:

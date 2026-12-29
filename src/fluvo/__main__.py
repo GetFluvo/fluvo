@@ -855,6 +855,13 @@ def _step_fail_file(command: str, with_: dict[str, Any]) -> str | None:
             separator=with_.get("separator", ","),
             encoding=with_.get("encoding", "utf-8"),
         )
+    if command == "write" and with_.get("model") and with_.get("filename"):
+        # `write` always lands its fail file next to the source file as
+        # `<model>_write_fail.csv` (writer.run_write), with no env/connection
+        # subfolder — so a failing `write` step surfaces its fail rows in the
+        # flow summary and drives on_error, like import and post (finding C).
+        model_filename = str(with_["model"]).replace(".", "_")
+        return str(Path(with_["filename"]).parent / f"{model_filename}_write_fail.csv")
     if command == "post" and with_.get("file"):
         from .lib.actions.move_poster import post_fail_file_for
 
@@ -2991,7 +2998,11 @@ def write_cmd(connection_file: str | None = None, **kwargs: Any) -> None:
         context["mail_activity_automation_skip"] = True
         kwargs["context"] = context
 
-    run_write(**kwargs)
+    # Exit non-zero when the write was aborted or left failed records, so a
+    # scripted pipeline — and a flow `write` step — sees the failure instead of
+    # the command reporting success (ops-odoo finding C).
+    if not run_write(**kwargs):
+        raise SystemExit(1)
 
 
 # --- Post Command ---
