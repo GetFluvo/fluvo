@@ -79,7 +79,8 @@ The `export` command is built for scalability. To handle massive datasets, it us
 | `--model` | **Required**. The technical name of the Odoo model to export (e.g., `res.partner`). |
 | `--fields` | **Required**. A comma-separated list of fields to export, with support for special ID specifiers. |
 | `--output` | **Required**. The path and filename for the output CSV file. |
-| `--domain` | A filter to select which records to export, using Odoo's domain syntax as a string. Defaults to `[]` (all records). |
+| `--domain` | A filter to select which records to export, using Odoo's domain syntax as a string. Defaults to `[]` (all active records). |
+| `--include-archived` | Export archived records too. By default only active records are exported (on a re-implementation, archived records are usually old test data). Sets `active_test: False` in the context, unless the context already sets it. |
 | `--worker` | The number of parallel processes to use. Defaults to `1`. |
 | `--size` | The number of records to fetch in a single batch. Defaults to `1000`. |
 | `--sep` | The character separating columns. Defaults to a semicolon (`;`). |

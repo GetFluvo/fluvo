@@ -334,11 +334,16 @@ the accounts already there, not re-created. Two ways, which combine:
   ```
 
   The read is **scoped to `--company`** (a code is unique only within a company)
-  and captures each account's type and reconcile flag, not just its code. Only
-  codes that are **unique** in the target and already carry an external id are
-  matched; matched accounts are **referenced, never modified** — the connector
-  does not touch the name, type or any other field of an account that already
-  exists. The reads are the only time `stage` talks to Odoo, and it only reads.
+  and captures each account's type and reconcile flag, not just its code. It
+  reads **active and archived** accounts alike: an archived account still owns
+  its code, so matching against it is what stops `stage` from re-creating a
+  duplicate code. (This is deliberately unlike `fluvo export` and the plain
+  `fluvo compare`, which read active records only unless you pass
+  `--include-archived`.) Only codes that are **unique** in the target and already
+  carry an external id are matched; matched accounts are **referenced, never
+  modified** — the connector does not touch the name, type or any other field of
+  an account that already exists. The reads are the only time `stage` talks to
+  Odoo, and it only reads.
 
   The match is then **verified**: a matched pair whose target type differs from
   the source typing is a warning, and a matched receivable/payable account the

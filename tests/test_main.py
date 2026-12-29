@@ -234,6 +234,61 @@ def test_export_command_calls_runner(
         assert call_kwargs["config"] == "conn.conf"
 
 
+def _invoke_export(runner: CliRunner, *extra: str) -> MagicMock:
+    """Run `fluvo export` with run_export stubbed; return the mock."""
+    with runner.isolated_filesystem():
+        with open("conn.conf", "w") as f:
+            f.write("[Connection]")
+        with patch("fluvo.__main__.run_export") as mock_run_export:
+            result = runner.invoke(
+                __main__.cli,
+                [
+                    "export",
+                    "--connection-file",
+                    "conn.conf",
+                    "--output",
+                    "my.csv",
+                    "--model",
+                    "res.partner",
+                    "--fields",
+                    "id,name",
+                    *extra,
+                ],
+            )
+            assert result.exit_code == 0, result.output
+            mock_run_export.assert_called_once()
+    return mock_run_export
+
+
+def test_export_default_does_not_set_active_test(runner: CliRunner) -> None:
+    """Without the flag, no active_test is set and run_export sees no such kwarg."""
+    mock_run_export = _invoke_export(runner)
+    call_kwargs = mock_run_export.call_args[1]
+    assert "include_archived" not in call_kwargs
+    # The default context string is left as-is (no active_test folded in).
+    assert "active_test" not in str(call_kwargs["context"])
+
+
+def test_export_include_archived_sets_active_test_false(runner: CliRunner) -> None:
+    """The flag folds active_test: False into the context as a dict."""
+    mock_run_export = _invoke_export(runner, "--include-archived")
+    call_kwargs = mock_run_export.call_args[1]
+    assert "include_archived" not in call_kwargs
+    assert isinstance(call_kwargs["context"], dict)
+    assert call_kwargs["context"]["active_test"] is False
+
+
+def test_export_include_archived_keeps_an_explicit_active_test(
+    runner: CliRunner,
+) -> None:
+    """A hand-set active_test in --context is never overridden by the flag."""
+    mock_run_export = _invoke_export(
+        runner, "--include-archived", "--context", "{'active_test': True}"
+    )
+    call_kwargs = mock_run_export.call_args[1]
+    assert call_kwargs["context"]["active_test"] is True
+
+
 @patch("fluvo.__main__.run_module_installation")
 def test_module_install_command(mock_run_install: MagicMock, runner: CliRunner) -> None:
     """Tests the 'module install' command with the new connection file."""
