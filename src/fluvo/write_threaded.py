@@ -56,6 +56,49 @@ class RPCThreadWrite(RpcThread):
         self.task_id = task_id
         self.abort_flag = False
 
+    def _group_updates(
+        self, lines: list[list[Any]], id_index: int
+    ) -> tuple[dict[frozenset[tuple[str, Any]], list[int]], int]:
+        """Group rows with identical values by their database id.
+
+        A row whose ``id`` is not a database id (an integer) is routed to the
+        fail file on its own, with a clear reason, instead of a bare
+        ``int()`` error aborting the whole batch (ops-odoo finding B).
+
+        Args:
+            lines: The batch's rows.
+            id_index: The position of the ``id`` column in the header.
+
+        Returns:
+            tuple[dict[frozenset[tuple[str, Any]], list[int]], int]: the grouped
+            updates (shared value-set -> database ids) and the count of rows
+            refused for a non-integer id.
+        """
+        grouped_updates: dict[frozenset[tuple[str, Any]], list[int]] = defaultdict(list)
+        bad_ids = 0
+        for row in lines:
+            raw_id = row[id_index]
+            try:
+                record_id = int(raw_id)
+            except (ValueError, TypeError):
+                reason = (
+                    f"'id' must be a database id (an integer), got '{raw_id}'. "
+                    "write identifies records by database id; use the '.id' / "
+                    "'<field>/.id' columns, or import to resolve an external id."
+                )
+                log.error(f"Skipping row with id '{raw_id}': {reason}")
+                bad_ids += 1
+                if self.writer:
+                    self.writer.writerow([raw_id, reason])
+                continue
+            values_dict = {
+                self.header[i]: val
+                for i, val in enumerate(row)
+                if self.header[i] != "id"
+            }
+            grouped_updates[frozenset(values_dict.items())].append(record_id)
+        return grouped_updates, bad_ids
+
     def _execute_batch(self, lines: list[list[Any]], num: Any) -> dict[str, Any]:
         """Executes the write operation for a single batch of records."""
         if self.abort_flag:
@@ -76,19 +119,8 @@ class RPCThreadWrite(RpcThread):
 
         try:
             id_index = self.header.index("id")
-            grouped_updates: dict[frozenset[tuple[str, Any]], list[int]] = defaultdict(
-                list
-            )
-
-            for row in lines:
-                record_id = int(row[id_index])
-                values_dict = {
-                    self.header[i]: val
-                    for i, val in enumerate(row)
-                    if self.header[i] != "id"
-                }
-                dict_key = frozenset(values_dict.items())
-                grouped_updates[dict_key].append(record_id)
+            grouped_updates, bad_ids = self._group_updates(lines, id_index)
+            summary["failed"] += bad_ids
 
             log.debug(
                 f"Batch {num}: Grouped {len(lines)} updates into "
