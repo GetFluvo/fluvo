@@ -17,7 +17,10 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   a no-op `--fail` run still succeeds), so a scripted pipeline and a flow step
   both see the failure; `on_error` drives the run as for `import` and `post`. The
   flow runner also now locates a `write` step's `<model>_write_fail.csv` next to
-  its source, so its failed rows are counted and listed in the summary.
+  its source, so its failed rows are counted and listed in the summary. A `write`
+  whose source is missing, unreadable, or has no `id` column now fails too (it
+  was read as an empty no-op and reported success); a genuinely empty or
+  header-only source is still a clean no-op.
 
 ## [0.3.0] — 2026-12-29
 

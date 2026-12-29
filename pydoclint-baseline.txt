@@ -372,9 +372,6 @@ src/fluvo/write_threaded.py
     DOC105: Function `write_data`: Argument names match, but type hints in these args do not match: config_file, model, header, data, fail_file, max_connection, batch_size, is_fail_run, context, ignore, check
     DOC203: Function `write_data` return type(s) in docstring not consistent with the return annotation. Return annotation types: ['bool']; docstring return section types: ['']
 --------------------
-src/fluvo/writer.py
-    DOC203: Function `_read_data_file` return type(s) in docstring not consistent with the return annotation. Return annotation types: ['tuple[list[str], list[list[Any]]]']; docstring return section types: ['']
---------------------
 tests/e2e/_runtime.py
     DOC203: Function `compose_base` return type(s) in docstring not consistent with the return annotation. Return annotation types: ['list[str]']; docstring return section types: ['']
 --------------------

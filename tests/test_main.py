@@ -1747,6 +1747,25 @@ def test_write_exits_zero_when_the_write_succeeds(
         assert result.exit_code == 0
 
 
+def test_write_missing_file_exits_nonzero(runner: CliRunner) -> None:
+    """A `write` with a typo'd / missing path exits non-zero, not silently ok."""
+    with runner.isolated_filesystem():
+        _conn()
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "write",
+                "--connection-file",
+                "conn.conf",
+                "--file",
+                "nope.csv",
+                "--model",
+                "res.partner",
+            ],
+        )
+        assert result.exit_code != 0
+
+
 @patch("fluvo.__main__.run_migration")
 def test_migrate_calls_runner(mock_fn: MagicMock, runner: CliRunner) -> None:
     """`migrate` delegates to run_migration."""

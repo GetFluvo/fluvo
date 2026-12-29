@@ -11,6 +11,7 @@ from rich.console import Console
 from rich.panel import Panel
 
 from . import write_threaded
+from .lib.core import InputError
 from .logging_config import log
 
 
@@ -23,14 +24,24 @@ def _read_data_file(
     column, and returns the header and data rows. It handles potential BOM
     characters at the start of the file.
 
+    A completely empty file returns ``([], [])`` — there is simply nothing to
+    write, which is not an error. The genuine problems — the file is missing,
+    cannot be read, or has no ``id`` column — raise :class:`InputError` so the
+    caller can report the failure instead of treating it as an empty no-op
+    (ops-odoo follow-up to finding C).
+
     Args:
         file_path: The full path to the CSV file.
         separator: The delimiter character used in the CSV file.
         encoding: The file encoding to use when reading.
 
     Returns:
-        A tuple containing the list of header columns and a list of data rows.
-        Returns ([], []) if the file is not found or an error occurs.
+        tuple[list[str], list[list[Any]]]: The header columns and the data rows.
+        ``([], [])`` only when the file is completely empty.
+
+    Raises:
+        InputError: The file is not found, cannot be read, or has no ``id``
+            column.
     """
     log.info(f"Reading data from file: {file_path}")
     try:
@@ -39,30 +50,23 @@ def _read_data_file(
             try:
                 # Read and clean the header in one step
                 raw_header = next(reader)
-                header = [h.strip() for h in raw_header]
             except StopIteration:
-                # This handles the case where the file is completely empty
+                # A completely empty file: nothing to write, not an error.
                 return [], []
-
-            # The single, definitive check for the 'id' column
-            if "id" not in header:
-                log.error(
-                    "Failed to read file %s: Source file for writing must "
-                    "contain an 'id' column.",
-                    file_path,
-                )
-                return [], []
-
-            # If the header is valid, read the rest of the data
+            header = [h.strip() for h in raw_header]
             data = [row for row in reader]
-            return header, data
+    except FileNotFoundError as exc:
+        raise InputError(f"Source file not found: {file_path}") from exc
+    except Exception as exc:
+        raise InputError(f"Failed to read file {file_path}: {exc}") from exc
 
-    except FileNotFoundError:
-        log.error(f"Source file not found: {file_path}")
-        return [], []
-    except Exception as e:
-        log.error(f"Failed to read file {file_path}: {e}")
-        return [], []
+    # The single, definitive check for the 'id' column (raised outside the read
+    # so it is not re-wrapped as a generic read error).
+    if "id" not in header:
+        raise InputError(
+            f"Source file '{file_path}' for writing must contain an 'id' column."
+        )
+    return header, data
 
 
 def run_write(
@@ -128,11 +132,25 @@ def run_write(
         log.info(f"Running in --fail mode. Retrying records from: {fail_file_path}")
         source_file = str(fail_file_path)
 
-    header, data = _read_data_file(
-        source_file,
-        kwargs.get("separator", ";"),
-        kwargs.get("encoding", "utf-8"),
-    )
+    try:
+        header, data = _read_data_file(
+            source_file,
+            kwargs.get("separator", ";"),
+            kwargs.get("encoding", "utf-8"),
+        )
+    except InputError as exc:
+        # A missing path, an unreadable file, or a file with no 'id' column is a
+        # real failure — not an empty no-op — so the CLI exits non-zero and a
+        # flow step is not reported as done (ops-odoo follow-up to finding C).
+        log.error(str(exc))
+        Console().print(
+            Panel(
+                str(exc),
+                title="[bold red]Write Failed[/bold red]",
+                border_style="red",
+            )
+        )
+        return False
 
     if not data:
         log.warning("No data rows found in the source file. Nothing to write.")
