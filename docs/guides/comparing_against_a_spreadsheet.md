@@ -196,6 +196,10 @@ against `Operations / Sales`), or after a rename, is counted equal — reported 
 share a display name are a difference even though the labels match. Where either
 side's record has no external id, the comparison falls back to the display label
 (and the leaf-name match above), and only there do identical labels stay equal.
+When two records share a display name but differ on their external id, the report
+shows the id that differs (`Sales [mig.c_a] → Sales [mig.c_b]`) rather than a
+baffling `Sales → Sales`, and the fix file (below) writes that id to repoint the
+relation.
 
 A many2many is matched on the *set* of its members' external ids, so a different
 ordering or different raw database ids do not read as a difference, and a
@@ -243,6 +247,15 @@ Values are written in the form Odoo's import accepts:
 - the key of a selection field
 - the label of a related record (a many2one is matched by name, not by
   database id)
+- the external id (`country_id/id`) of a related record when the comparison
+  decided it on that id — so a difference that is only on the id (same label,
+  different record) is actually repointed, which writing the label back would
+  not do. This is used only when every row in the fix has a real external id for
+  the field — and, for a many2many, only when every *member* carries one, since
+  writing fewer ids than the cell has members would drop the rest. Otherwise a
+  many2one keeps its label; a many2many is left out of the fix altogether and
+  its differences stay open for review (its value column holds raw database ids
+  that mean nothing in the target). Give the records external ids to close them.
 
 A database id from the source is never written, because it means nothing in
 the target.

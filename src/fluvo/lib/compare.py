@@ -282,6 +282,11 @@ class CompareResult:
         unkeyed_source: Original source rows with an empty or partial key.
         unkeyed_target: The same, on the target side.
         stats: The counts.
+        only_in_source_rows: The source-frame row indices behind
+            ``only_in_source``. The reported frame has the external-id columns
+            stripped (they are a comparison lever, not user-facing data), but
+            the fix builder needs those columns to write a create's relations by
+            id, so it re-reads these rows from the full source frame.
     """
 
     differences: pl.DataFrame
@@ -292,6 +297,7 @@ class CompareResult:
     unkeyed_source: pl.DataFrame
     unkeyed_target: pl.DataFrame
     stats: CompareStats = field(default_factory=CompareStats)
+    only_in_source_rows: list[int] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------
@@ -902,12 +908,31 @@ def _build_differences(
         hits = matched.filter(~equal[i])
         if hits.is_empty():
             continue
+        source_value: pl.Expr = pl.col(f"s_r{i}")
+        target_value: pl.Expr = pl.col(f"t_r{i}")
+        if spec.id_field is not None:
+            # A relation can differ on identity while its labels read the same
+            # (two distinct records both shown as "Sales"). Reported as the bare
+            # labels that is a baffling "Sales -> Sales"; so where the labels match
+            # and an external id is present, show the id that actually differs.
+            same_label = pl.col(f"s_r{i}") == pl.col(f"t_r{i}")
+            s_id, t_id = pl.col(f"s_x{i}"), pl.col(f"t_x{i}")
+            source_value = (
+                pl.when(same_label & (s_id.fill_null("") != ""))
+                .then(pl.col(f"s_r{i}") + pl.lit(" [") + s_id + pl.lit("]"))
+                .otherwise(pl.col(f"s_r{i}"))
+            )
+            target_value = (
+                pl.when(same_label & (t_id.fill_null("") != ""))
+                .then(pl.col(f"t_r{i}") + pl.lit(" [") + t_id + pl.lit("]"))
+                .otherwise(pl.col(f"t_r{i}"))
+            )
         parts.append(
             hits.select(
                 *[pl.col(f"s_k{j}").alias(name) for j, name in enumerate(key_names)],
                 pl.lit(spec.name).alias("field"),
-                pl.col(f"s_r{i}").alias("source_value"),
-                pl.col(f"t_r{i}").alias("target_value"),
+                source_value.alias("source_value"),
+                target_value.alias("target_value"),
                 pl.col(f"s_n{i}").alias("source_normalised"),
                 pl.col(f"t_n{i}").alias("target_normalised"),
                 pl.col("t_row").alias("target_row"),
@@ -1038,6 +1063,7 @@ def compare_frames(
         unkeyed_source=_shown(source, src_unkeyed),
         unkeyed_target=_shown(target, tgt_unkeyed),
         stats=stats,
+        only_in_source_rows=only_source,
     )
 
 
@@ -1591,6 +1617,52 @@ def _create_xmlid(model: str, key_values: list[str]) -> str:
     return f"__import__.fluvo_{model.replace('.', '_')}_{slug}_{digest}"
 
 
+def _fixable_relation_ids(
+    written: pl.DataFrame, specs: list[FieldSpec]
+) -> dict[str, str]:
+    """Which relation fields the fix writes by external id, mapped name -> id col.
+
+    A relation compared on its external id is written as ``field/id`` (the
+    source's stable xmlid) rather than its label: an id-only difference (same
+    label, different record) cannot be closed by writing the label back — Odoo
+    would match the label to the target's own record and change nothing. But an
+    empty ``field/id`` would *clear* the relation, so a field is written by id
+    only when every row the fix writes carries a real xmlid for it (not blank, not
+    a synthetic ``__export__``/``__import__`` id); otherwise the label is kept and
+    that field's id-only differences stay open for review. For a many2many every
+    *member* must carry one too: writing ``field/id`` with fewer ids than the
+    cell has members would silently drop the members that lack an external id.
+
+    Args:
+        written: The source rows the fix will write (updates and creates).
+        specs: The compared field specs.
+
+    Returns:
+        dict[str, str]: For each field written by id, its name mapped to its
+        ``field/id`` column; fields kept on the label are absent.
+    """
+    id_for: dict[str, str] = {}
+    for s in specs:
+        if s.id_field and s.id_field in written.columns and written.height:
+            col = written[s.id_field].cast(pl.String, strict=False).fill_null("")
+            real = (col != "") & ~col.str.contains(r"__export__\.|__import__\.")
+            ok = real
+            if s.is_list and s.name in written.columns:
+                # A many2many is a set of members. Writing ``field/id`` with fewer
+                # ids than the cell has members would drop the members that lack
+                # an external id (silent data loss on import), so a many2many is
+                # written by id only when *every* member carries one — the same
+                # "fully" condition the comparison uses (#469). Rows passing
+                # ``real`` carry no synthetic id, so the real-id count is just the
+                # id column's member count.
+                members = written.select(_member_count(s.name)).to_series()
+                ids = written.select(_member_count(s.id_field)).to_series()
+                ok = ok & (members == ids)
+            if bool(ok.all()):
+                id_for[s.name] = s.id_field
+    return id_for
+
+
 def build_fix_frame(
     result: CompareResult,
     target: pl.DataFrame,
@@ -1620,6 +1692,12 @@ def build_fix_frame(
       since a new record needs them.
     * A source database id is never written: ``.id``-style columns are dropped,
       because an id from one database means nothing in another.
+    * A relation compared on its external id is written as ``field/id`` (the
+      source's xmlid), not its label, so an id-only difference actually updates on
+      import — but only when every written row has a real xmlid for it, since an
+      empty ``field/id`` would clear the relation. Otherwise a many2one keeps its
+      label; a many2many is left out of the fix for review, because its value
+      column holds raw source database ids that mean nothing in the target.
 
     ``_ACTION`` says which kind each row is; ``_APPLY`` (default ``1``) lets a
     reviewer switch a row off. ``fluvo import`` honours and drops both.
@@ -1658,7 +1736,51 @@ def build_fix_frame(
     specs = [f for f in fields if not f.name.endswith("/.id") and f.name != ".id"]
     key_names = [k for k in key if not k.endswith("/.id") and k != ".id"]
     key_specs = {s.name: s for s in fields}
-    value_cols = list(dict.fromkeys(key_names + [s.name for s in specs]))
+
+    rows = (
+        result.differences.select("target_row", "source_row").unique(
+            subset=["target_row"], keep="first", maintain_order=True
+        )
+        if not result.differences.is_empty()
+        else None
+    )
+    src_rows = rows["source_row"].to_list() if rows is not None else []
+    # Creates are read from the full source frame, not result.only_in_source,
+    # which has the external-id columns stripped for reporting. Reading them here
+    # keeps the create part's schema identical to the update part's (so the
+    # concat below cannot raise on differing lengths) and lets a create's
+    # relations be written by id, exactly like an update's.
+    create_rows = result.only_in_source_rows if include_creates else []
+    create_src = source[create_rows] if create_rows else source.head(0)
+
+    written_parts = [source[src_rows]] if src_rows else []
+    if create_rows:
+        written_parts.append(create_src)
+    written = (
+        pl.concat(written_parts, how="vertical_relaxed")
+        if written_parts
+        else source.head(0)
+    )
+    id_for = _fixable_relation_ids(written, specs)
+
+    # A many2many compared on its external id that cannot be written by id (not
+    # every member carries an xmlid) is left out of the fix entirely, open for
+    # review. Its value column holds the source's raw database ids on the read
+    # path (``11,12,13`` — see #469/#473), which mean nothing in the target and
+    # which the fix never writes; the label fallback that a many2one uses is not
+    # available, because a many2many has no display label to fall back to.
+    omit = {
+        s.name
+        for s in specs
+        if s.is_list and s.id_field is not None and s.name not in id_for
+    }
+
+    value_cols = list(
+        dict.fromkeys(
+            key_names
+            + [id_for.get(s.name, s.name) for s in specs if s.name not in omit]
+        )
+    )
 
     def values() -> list[pl.Expr]:
         out = []
@@ -1668,11 +1790,7 @@ def build_fix_frame(
         return out
 
     parts: list[pl.DataFrame] = []
-    if not result.differences.is_empty():
-        rows = result.differences.select("target_row", "source_row").unique(
-            subset=["target_row"], keep="first", maintain_order=True
-        )
-        src_rows = rows["source_row"].to_list()
+    if rows is not None:
         tgt_rows = rows["target_row"].to_list()
         addr = _address_rows(target[tgt_rows], column, both)
         upd = source[src_rows].select(values())
@@ -1681,9 +1799,9 @@ def build_fix_frame(
                 pl.lit("update").alias(ACTION_COLUMN)
             )
         )
-    if include_creates and result.only_in_source.height:
-        new = result.only_in_source.select(values())
-        raw_keys = result.only_in_source.select(
+    if create_rows:
+        new = create_src.select(values())
+        raw_keys = create_src.select(
             [pl.col(k).cast(pl.String, strict=False).fill_null("") for k in key]
         ).rows()
         ids = (

@@ -334,6 +334,28 @@ def test_relation_identical_label_with_different_ids_is_a_difference() -> None:
     assert result.stats.leaf_equal_cells == 0
 
 
+def test_an_id_only_difference_shows_the_external_ids_in_the_report() -> None:
+    """A "Sales -> Sales" row is baffling; show the ids that actually differ.
+
+    When the labels read the same but the records differ, the reported values
+    carry the external id so the reader can see why it is a difference at all.
+    """
+    spec = FieldSpec("categ_id", "relation")
+    result = _one_with_ids("Sales", "Sales", "base.cat_a", "base.cat_b", spec)
+    row = result.differences.row(0, named=True)
+    assert row["source_value"] == "Sales [base.cat_a]"
+    assert row["target_value"] == "Sales [base.cat_b]"
+
+
+def test_a_label_difference_is_not_annotated_with_the_id() -> None:
+    """When the labels already differ, they explain themselves — leave them plain."""
+    spec = FieldSpec("categ_id", "relation")
+    result = _one_with_ids("Sales", "Revenue", "base.cat_a", "base.cat_b", spec)
+    row = result.differences.row(0, named=True)
+    assert row["source_value"] == "Sales"
+    assert row["target_value"] == "Revenue"
+
+
 def test_relation_falls_back_to_leaf_when_an_id_is_missing() -> None:
     """With one side lacking an external id, the leaf-name match still applies."""
     spec = FieldSpec("categ_id", "relation")
@@ -807,6 +829,201 @@ def test_fix_frame_falls_back_to_the_database_id() -> None:
     fixes = build_fix_frame(result, target)
     assert fixes.columns == [".id", "name"]
     assert fixes.to_dicts() == [{".id": "10", "name": "a"}]
+
+
+def _rel_fix(
+    source: pl.DataFrame, target: pl.DataFrame, spec: FieldSpec
+) -> pl.DataFrame:
+    """A full-signature fix frame for one relation field compared on its id.
+
+    ``source`` and ``target`` are keyed on ``ref``; ``target`` also carries ``id``
+    (the xmlid the fix addresses the record by).
+    """
+    spec = replace(spec, id_field=f"{spec.name}/id")
+    result = compare_frames(source, target, key="ref", fields=[spec])
+    return build_fix_frame(
+        result,
+        target,
+        source=source,
+        key=["ref"],
+        fields=[spec],
+        model="res.partner",
+    )
+
+
+def test_the_fix_writes_the_source_external_id_for_a_relation_id_difference() -> None:
+    """An id-only difference is closed by writing field/id, not the label.
+
+    Writing the label ``Sales`` back would make Odoo match the target's own
+    ``Sales`` and change nothing, leaving the difference open. The source's stable
+    xmlid in ``country_id/id`` is what actually repoints the relation.
+    """
+    source = pl.DataFrame(
+        {"ref": ["A"], "country_id": ["Sales"], "country_id/id": ["mig.c_a"]}
+    )
+    target = pl.DataFrame(
+        {
+            "id": ["p.a"],
+            "ref": ["A"],
+            "country_id": ["Sales"],
+            "country_id/id": ["mig.c_b"],
+        }
+    )
+    fixes = _rel_fix(source, target, FieldSpec("country_id", "relation"))
+    assert "country_id" not in fixes.columns  # the label column is not written
+    assert fixes.select("id", "ref", "country_id/id").to_dicts() == [
+        {"id": "p.a", "ref": "A", "country_id/id": "mig.c_a"}
+    ]
+
+
+def test_the_fix_keeps_the_label_when_a_written_row_lacks_an_external_id() -> None:
+    """An empty field/id would clear the relation, so there the label is kept.
+
+    One record has no xmlid for its relation; switching the whole column to
+    ``country_id/id`` would write a blank for it and clear the field on import. So
+    the fix falls back to the label column for the field as a whole.
+    """
+    source = pl.DataFrame(
+        {
+            "ref": ["A", "B"],
+            "country_id": ["Sales", "Europe"],
+            "country_id/id": ["mig.c_a", ""],  # B has no external id
+        }
+    )
+    target = pl.DataFrame(
+        {
+            "id": ["p.a", "p.b"],
+            "ref": ["A", "B"],
+            "country_id": ["Revenue", "Asia"],
+            "country_id/id": ["mig.c_b", ""],
+        }
+    )
+    fixes = _rel_fix(source, target, FieldSpec("country_id", "relation"))
+    assert "country_id" in fixes.columns
+    assert "country_id/id" not in fixes.columns
+
+
+def test_the_fix_does_not_write_a_synthetic_export_id() -> None:
+    """A ``__export__`` id names a record by database id, so it is not written."""
+    source = pl.DataFrame(
+        {
+            "ref": ["A"],
+            "country_id": ["Sales"],
+            "country_id/id": ["__export__.res_country_7"],
+        }
+    )
+    target = pl.DataFrame(
+        {
+            "id": ["p.a"],
+            "ref": ["A"],
+            "country_id": ["Revenue"],
+            "country_id/id": ["mig.c_b"],
+        }
+    )
+    fixes = _rel_fix(source, target, FieldSpec("country_id", "relation"))
+    assert "country_id" in fixes.columns
+    assert "country_id/id" not in fixes.columns
+
+
+def test_a_relation_update_and_a_create_together_do_not_crash() -> None:
+    """An id-field relation with both an update and a create builds one frame.
+
+    The update rows carry the ``field/id`` column; the create rows are read from
+    the source (not the id-stripped ``only_in_source``), so the two parts share a
+    schema and the concat cannot raise ``schema lengths differ``.
+    """
+    source = pl.DataFrame(
+        {
+            "ref": ["A", "B"],
+            "team_id": ["Sales", "Sales"],
+            "team_id/id": ["x.sales1", "x.sales1"],
+        }
+    )
+    target = pl.DataFrame(
+        {
+            "id": ["p.a"],
+            "ref": ["A"],
+            "team_id": ["Sales"],
+            "team_id/id": ["x.sales2"],  # A differs on the id → an update
+        }
+    )
+    fixes = _rel_fix(source, target, FieldSpec("team_id", "relation"))
+    assert fixes["_ACTION"].to_list() == ["update", "create"]
+    assert "team_id/id" in fixes.columns  # written by id, every row has a real one
+    assert "team_id" not in fixes.columns
+
+
+def test_a_create_writes_the_relation_by_its_source_external_id() -> None:
+    """A created record's relation is written by id, not its label.
+
+    The create rows now carry the id columns, so a create is written exactly like
+    an update — ``team_id/id`` repoints the relation instead of the label
+    ``Sales`` matching the target's own record and changing nothing.
+    """
+    source = pl.DataFrame(
+        {
+            "ref": ["A", "B"],
+            "team_id": ["Sales", "Sales"],
+            "team_id/id": ["x.sales1", "x.sales1"],
+        }
+    )
+    target = pl.DataFrame(
+        {"id": ["p.a"], "ref": ["A"], "team_id": ["Sales"], "team_id/id": ["x.sales2"]}
+    )
+    fixes = _rel_fix(source, target, FieldSpec("team_id", "relation"))
+    created = fixes.filter(pl.col("_ACTION") == "create")
+    assert created["team_id/id"].to_list() == ["x.sales1"]
+
+
+def test_a_many2many_missing_a_member_id_is_left_open_for_review() -> None:
+    """A many2many with fewer ids than members is written neither way.
+
+    The source names three members but carries only two external ids. Writing
+    ``tag_ids/id`` with those two would drop the third member on import, and the
+    value column ``tag_ids`` holds the source's raw database ids (which mean
+    nothing in the target), so neither is written: the field is left out of the
+    fix, open for review.
+    """
+    source = pl.DataFrame(
+        {
+            "ref": ["A"],
+            "tag_ids": ["11,12,13"],  # three members, raw source database ids
+            "tag_ids/id": ["t.one,t.two"],  # only two external ids
+        }
+    )
+    target = pl.DataFrame(
+        {
+            "id": ["p.a"],
+            "ref": ["A"],
+            "tag_ids": ["21,22"],
+            "tag_ids/id": ["t.one,t.three"],
+        }
+    )
+    fixes = _rel_fix(source, target, FieldSpec("tag_ids", "relation", is_list=True))
+    assert "tag_ids/id" not in fixes.columns  # the lossy id set is not written
+    assert "tag_ids" not in fixes.columns  # nor the raw source database ids
+
+
+def test_a_many2many_with_every_member_id_is_written_by_id() -> None:
+    """When every member carries an external id, the many2many is written by id."""
+    source = pl.DataFrame(
+        {
+            "ref": ["A"],
+            "tag_ids": ["11,12"],
+            "tag_ids/id": ["t.one,t.two"],  # one id per member
+        }
+    )
+    target = pl.DataFrame(
+        {
+            "id": ["p.a"],
+            "ref": ["A"],
+            "tag_ids": ["21,22"],
+            "tag_ids/id": ["t.one,t.three"],
+        }
+    )
+    fixes = _rel_fix(source, target, FieldSpec("tag_ids", "relation", is_list=True))
+    assert "tag_ids/id" in fixes.columns
+    assert "tag_ids" not in fixes.columns
 
 
 def test_reports_render_and_hide_the_machine_facing_columns() -> None:
