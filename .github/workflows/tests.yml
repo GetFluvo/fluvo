@@ -2,9 +2,9 @@ name: Tests
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, "release/**"]
   pull_request:
-    branches: [main, master]
+    branches: [main, master, "release/**"]
 
 permissions:
   contents: read
@@ -33,6 +33,13 @@ jobs:
           # when runners return.
           - { python: "3.12", os: "windows-latest", session: "tests" }
           - { python: "3.12", os: "ubuntu-latest", session: "typeguard" }
+          # Runs the suite against the mypyc-compiled build. The release wheel is
+          # compiled, and mypyc enforces annotations at runtime, so a type that
+          # only the compiled build rejects (a str passed where an int is
+          # annotated) slips past every pure-Python leg — exactly how a batch
+          # sub-split crash in the wheel went unnoticed. This leg exercises the
+          # compiled code so that class of bug fails here, not in a release.
+          - { python: "3.12", os: "ubuntu-latest", session: "tests_compiled" }
           - { python: "3.13", os: "windows-latest", session: "tests" }
           - { python: "3.13", os: "ubuntu-latest", session: "xdoctest" }
           - { python: "3.13", os: "ubuntu-latest", session: "docs-build" }

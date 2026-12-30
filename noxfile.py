@@ -252,16 +252,40 @@ def e2e(session: nox.Session) -> None:
     )
 
 
+#: The tests that drive the real import orchestration against a fake connection,
+#: so they exercise the mypyc-compiled batch/throttle/load path through the public
+#: interface rather than by monkeypatching module internals. These are the ones
+#: worth running against the compiled build (see ``tests_compiled``).
+compiled_import_tests = [
+    "tests/test_o2m_parent_boundary.py",
+]
+
+
 @nox.session(python=python_versions[0])
 def tests_compiled(session: nox.Session) -> None:
-    """Run tests against the compiled C extension code."""
+    """Run the import tests against the mypyc-compiled C extension build.
+
+    The release wheel is compiled with mypyc, which enforces annotations at
+    runtime, so a type only the compiled build rejects (a ``str`` passed where an
+    ``int`` is annotated — e.g. a split sub-batch label) slips past every
+    pure-Python test leg. This leg exercises the compiled code so that class of
+    bug fails in CI, not in a release.
+
+    It does *not* run the full suite: many unit tests monkeypatch module globals,
+    which mypyc freezes in a compiled module, so they cannot pass here. It runs
+    the import tests that drive the real orchestration against a fake connection
+    (``compiled_import_tests``), which reach the compiled batch/throttle/load
+    path. ``--doctest-modules`` is dropped (``addopts`` reset) because doctest
+    cannot introspect a compiled ``.so`` module.
+    """
     session.run("python", "-c", CLEAN_COMMAND)
     session.install("pytest", "pytest-mock")
 
     # Install the project WITH the env var to trigger mypyc compilation
     session.install("-e", ".[flows,images]", env={"FLUVO_COMPILE_MYPYC": "1"})
 
-    session.run("pytest", *session.posargs)
+    args = session.posargs or ["-o", "addopts=", *compiled_import_tests]
+    session.run("pytest", *args)
 
 
 @nox.session(python=python_versions[0])
