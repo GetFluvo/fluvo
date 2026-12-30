@@ -132,6 +132,25 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Fixed
 
+- **An `--o2m` import no longer splits a move across two server loads.** The
+  adaptive-throttle sub-split in the threaded pass chunked a batch by row count,
+  but in `--o2m` mode a batch is a parent (move) row followed by its line rows
+  and the batch size counts *parents*. A row-based cut fell in the middle of a
+  move: one load got an unbalanced move, the next got the orphan line (which
+  Odoo attaches to the following move, failing on its missing journal). The
+  sub-split now reduces by whole parents, never below one parent with all its
+  lines, through a shared "cut only on a parent boundary" helper. This bit
+  whenever the throttle recommendation fell below a batch's row count: the
+  default path once `--o2m` bundling made batches many rows wide, a small
+  explicit `--size` (for example `--size 2` on a move with three lines), and a
+  slow server whose adaptive throttle reduced the batch — the last two reaching
+  back to `0.5.0` and earlier, where the same row-based split predated bundling.
+  The `--groupby` group-affinity (chain) path never had this sub-split, so it was
+  unaffected. A test drives the real import against a fake Odoo that records
+  every load payload and asserts no load ever receives a line without its parent,
+  across the default, small `--size`, `--groupby`, and a forced slow-server
+  throttle; a property test covers the helper for arbitrary sizes and line
+  counts.
 - **`--groupby` with a column the file does not have no longer imports nothing
   and reports success.** The missing column was swallowed deep in batch creation,
   which yielded no batches, so the import "completed" with zero records and exit

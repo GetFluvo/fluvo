@@ -3,6 +3,7 @@
 from fluvo.lib.internal.tools import (
     AttributeLineDict,
     batch,
+    batch_on_parent_boundary,
     to_m2m,
     to_m2o,
     to_xmlid,
@@ -42,6 +43,34 @@ def test_batch() -> None:
     assert list(batch(range(5), 5)) == [[0, 1, 2, 3, 4]]
     assert list(batch(range(3), 5)) == [[0, 1, 2]]
     assert list(batch([], 5)) == []
+
+
+def test_batch_on_parent_boundary() -> None:
+    """Chunks hold whole parent records (a parent row plus its id-less lines)."""
+    # id in column 0; "" marks a continuation line. Two parents, 2 and 3 rows.
+    rows = [
+        ["p1", "a"],
+        ["", "b"],
+        ["p2", "c"],
+        ["", "d"],
+        ["", "e"],
+    ]
+    # size counts parents: 1 parent per chunk keeps each move whole.
+    assert list(batch_on_parent_boundary(rows, 1, 0)) == [
+        [["p1", "a"], ["", "b"]],
+        [["p2", "c"], ["", "d"], ["", "e"]],
+    ]
+    # size 2 fits both parents in one chunk.
+    assert list(batch_on_parent_boundary(rows, 2, 0)) == [rows]
+    # size 0 is clamped to 1 (never an empty or line-splitting chunk).
+    assert list(batch_on_parent_boundary(rows, 0, 0)) == list(
+        batch_on_parent_boundary(rows, 1, 0)
+    )
+    # leading id-less rows stay with the first chunk rather than being dropped.
+    assert list(batch_on_parent_boundary([["", "x"], ["p1", "y"]], 1, 0)) == [
+        [["", "x"], ["p1", "y"]]
+    ]
+    assert list(batch_on_parent_boundary([], 3, 0)) == []
 
 
 def test_attribute_line_dict() -> None:
