@@ -34,6 +34,13 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   informational note (never blocks) once `--default-payment-days` is set
   explicitly: deriving the due date is then the operator's deliberate choice.
   Preflight reports gain an `info` severity and count for such notes.
+- **`fluvo auditfile stage` can set the import parallelism and batch size of the
+  generated flow.** New `--import-worker N` and `--import-batch-size N` options
+  write `worker: N` / `batch_size: N` onto every import step of the generated
+  `flows.yml`, so a staged load can be tuned without hand-editing the file. Both
+  default to the import command's own defaults (single worker). A parallel
+  `account.move` load can contend on database locks — the import command warns
+  when that parallelism is asked for.
 - **Flows can resolve relative paths against the flow file, and generated
   audit-file stages are portable.** A new optional top-level `paths:` key chooses
   how a relative path option is resolved: the default `cwd` keeps the historical

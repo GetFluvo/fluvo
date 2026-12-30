@@ -2012,6 +2012,23 @@ def _auditfile_target_fields(
     "stage posts the journal entries too. Posting is one-way; the default "
     "stays draft (load only).",
 )
+@click.option(
+    "--import-worker",
+    "import_worker",
+    type=int,
+    default=None,
+    help="Write worker: N on every import step of the generated flows.yml, so "
+    "the load runs with that parallelism (default: single worker). A parallel "
+    "account.move load can contend on locks; the import command warns when asked.",
+)
+@click.option(
+    "--import-batch-size",
+    "import_batch_size",
+    type=int,
+    default=None,
+    help="Write batch_size: N on every import step of the generated flows.yml "
+    "(default: the import command's own batch size).",
+)
 def auditfile_stage_cmd(
     file: str,
     out_dir: str,
@@ -2032,6 +2049,8 @@ def auditfile_stage_cmd(
     accept_warning: tuple[str, ...],
     fmt: str | None,
     post: bool,
+    import_worker: int | None,
+    import_batch_size: int | None,
 ) -> None:
     """Compile an audit file into a loadable stage directory.
 
@@ -2097,6 +2116,8 @@ def auditfile_stage_cmd(
             open_sale_journal=open_sale_journal,
             open_purchase_journal=open_purchase_journal,
             post=post,
+            import_worker=import_worker,
+            import_batch_size=import_batch_size,
             **_auditfile_target_fields(connection_file, prefix),
         )
     except FluvoError as exc:

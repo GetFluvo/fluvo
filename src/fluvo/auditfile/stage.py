@@ -263,6 +263,8 @@ def _flows_yaml(
     company: str | None,
     out_dir: str,
     post: bool = False,
+    import_worker: int | None = None,
+    import_batch_size: int | None = None,
 ) -> str:
     """Render the generated ``flows.yml`` for the staged CSVs.
 
@@ -280,6 +282,11 @@ def _flows_yaml(
         post: When True, append a `post` step for each ``account.move`` file so
             the generated flow also posts the loaded entries (#358). The default
             stays draft: loading never posts unless this is asked for.
+        import_worker: When set, every import step carries ``worker: N`` so the
+            generated flow loads with that parallelism; None leaves the import
+            command's default (single worker).
+        import_batch_size: When set, every import step carries ``batch_size: N``;
+            None leaves the import command's default.
 
     Returns:
         str: The YAML document.
@@ -324,6 +331,10 @@ def _flows_yaml(
         lines.append(f"          model: {model}")
         if company:
             lines.append(f"          company_id: {_yaml_quote(company)}")
+        if import_worker is not None:
+            lines.append(f"          worker: {import_worker}")
+        if import_batch_size is not None:
+            lines.append(f"          batch_size: {import_batch_size}")
         if is_o2m:
             lines.append("          o2m: true")
     if post:
@@ -493,6 +504,8 @@ def stage(
     partner_registry_field: str | None = PARTNER_REGISTRY_FIELD,
     partner_bank_number_field: str = PARTNER_BANK_NUMBER_FIELD,
     partner_identifiers: Mapping[str, Mapping[str, Any]] | None = None,
+    import_worker: int | None = None,
+    import_batch_size: int | None = None,
 ) -> StageResult:
     """Transform a ledger and write a loadable stage directory.
 
@@ -541,6 +554,13 @@ def stage(
         partner_identifiers: On Odoo 20, the identifiers the target's partners
             already carry, keyed by external id. Odoo replaces the whole JSON
             on write, so the KvK number is merged into these.
+        import_worker: When set, every generated import step carries
+            ``worker: N`` so the flow loads with that parallelism; None leaves
+            the import command's single-worker default. A parallel
+            ``account.move`` load can contend on database locks — the import
+            command warns when that is asked for.
+        import_batch_size: When set, every generated import step carries
+            ``batch_size: N``; None leaves the import command's default.
 
     Returns:
         StageResult: What was written and the preflight report.
@@ -650,6 +670,8 @@ def stage(
                 company,
                 str(directory.resolve()),
                 post=post,
+                import_worker=import_worker,
+                import_batch_size=import_batch_size,
             ),
             encoding="utf-8",
         )

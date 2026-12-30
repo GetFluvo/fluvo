@@ -297,6 +297,24 @@ created together. Because every record carries a deterministic external id, a
 second run **updates** rather than duplicates — re-running a failed load
 converges.
 
+### Tuning the load (`--import-worker`, `--import-batch-size`)
+
+By default each import step runs single-worker. To tune the generated flow
+without hand-editing it, stage with `--import-worker N` and/or
+`--import-batch-size N` — they write `worker: N` / `batch_size: N` onto every
+import step:
+
+```bash
+fluvo auditfile stage file.xaf --out ./stage --connection-file odoo.conf \
+  --import-worker 2 --import-batch-size 500
+```
+
+A parallel `account.move` load can contend on database locks (a batch that hits
+a lock sends its rows to the step's fail file, recoverable with a `--fail`
+re-run); the import command warns when a worker count above one is asked for.
+Measure before raising the worker count, and prefer the single-worker default
+for the move steps unless a measurement shows a gain.
+
 ### Posting the entries (`stage --post`)
 
 By default the load lands everything as **draft** and stops there. To also post
