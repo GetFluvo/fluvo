@@ -34,6 +34,19 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   informational note (never blocks) once `--default-payment-days` is set
   explicitly: deriving the due date is then the operator's deliberate choice.
   Preflight reports gain an `info` severity and count for such notes.
+- **Flows can resolve relative paths against the flow file, and generated
+  audit-file stages are portable.** A new optional top-level `paths:` key chooses
+  how a relative `filename`, `file`, or `connection_file` is resolved: the
+  default `cwd` keeps the historical behaviour (resolved against the process
+  working directory), and `flow_dir` resolves them against the flow file's own
+  directory, so a flow and its data move together and run from anywhere. Existing
+  flows are unaffected (the default is `cwd`). `fluvo auditfile stage` now writes
+  `paths: flow_dir` plus relative CSV paths into the generated `flows.yml`, and
+  the connection file as a `{{ vars.conf }}` variable (default: a path relative
+  to the stage when it lives under it, else the absolute path) which
+  `--var conf=...` can override to select another environment at load time — so a
+  staged directory is portable across machines. An absolute path is always left
+  as written.
 
 ### Fixed
 

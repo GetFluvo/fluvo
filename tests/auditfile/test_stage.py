@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import polars as pl
@@ -130,6 +131,55 @@ def test_flows_header_documents_the_fail_file_path(tmp_path: Path) -> None:
     assert "<connection-stem>/<csv-stem>_<model>_fail.csv" in header
     assert "fail_rows" in header
     assert "--summary-json" in header
+
+
+def test_flows_use_relative_paths(tmp_path: Path) -> None:
+    """The generated flows.yml names CSVs relative to itself, not absolutely."""
+    out = tmp_path / "stage"
+    stage(_ledger(tmp_path, "3.2"), str(out), allow_warnings=True)
+    flows = (out / "flows.yml").read_text()
+    # The flow opts in to flow-file-relative resolution, a staged CSV is referenced
+    # by its bare name, and the absolute stage path never appears — so the
+    # directory can be moved or run from any working directory.
+    assert "paths: flow_dir" in flows
+    assert "partners.csv" in flows
+    assert str(out.resolve()) not in flows
+
+
+def test_flows_connection_is_a_conf_variable(tmp_path: Path) -> None:
+    """The connection file is a {{ vars.conf }} variable, overridable at load."""
+    out = tmp_path / "stage"
+    conn = tmp_path / "env" / "conn.conf"  # a sibling conf dir, outside the stage
+    stage(
+        _ledger(tmp_path, "3.2"),
+        str(out),
+        connection_file=str(conn),
+        allow_warnings=True,
+    )
+    flows = (out / "flows.yml").read_text()
+    assert "{{ vars.conf }}" in flows  # overridable with --var conf=...
+    assert "vars:" in flows
+    # Outside the stage: the default is the absolute path (no fragile ../.. path),
+    # written with forward slashes for portable YAML.
+    assert str(conn.resolve()).replace(os.sep, "/") in flows
+
+
+def test_flows_connection_default_is_relative_when_under_stage(tmp_path: Path) -> None:
+    """A connection file under the stage gets a relative default, so it travels."""
+    out = tmp_path / "stage"
+    conn = out / "conn.conf"
+    stage(
+        _ledger(tmp_path, "3.2"),
+        str(out),
+        connection_file=str(conn),
+        allow_warnings=True,
+    )
+    flows = (out / "flows.yml").read_text()
+    assert "{{ vars.conf }}" in flows
+    # The variable's default is the bare relative name, and the absolute stage
+    # path never appears — so the stage directory stays movable.
+    assert 'conf: "conn.conf"' in flows
+    assert str(out.resolve()) not in flows
 
 
 def test_cutover_writes_open_items(tmp_path: Path) -> None:

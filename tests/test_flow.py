@@ -1,5 +1,6 @@
 """Tests for the declarative flow-file parser/validator (#251)."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -48,6 +49,20 @@ def _write(tmp_path: Path, text: str) -> str:
     return str(path)
 
 
+def _resolved(tmp_path: Path, rel: str) -> str:
+    """The path a relative step option resolves to (against the flow's dir)."""
+    return os.path.normpath(os.path.join(str(tmp_path), rel))
+
+
+# An absolute path that stays absolute on every platform: POSIX `/abs/conn.conf`,
+# Windows `C:/abs/conn.conf`. A bare `/abs/...` is drive-relative on Windows under
+# Python 3.13+ (ntpath.isabs changed), so it must not be used as an "absolute"
+# literal in a cross-platform test.
+_ABS_CONN = os.path.abspath(os.path.join(os.sep, "abs", "conn.conf")).replace(
+    os.sep, "/"
+)
+
+
 def test_parses_valid_file(tmp_path: Path) -> None:
     """A well-formed file parses, resolves vars, and inherits on_error."""
     ff = parse_flow_file(_write(tmp_path, VALID))
@@ -58,7 +73,9 @@ def test_parses_valid_file(tmp_path: Path) -> None:
     partners, products = ff.flows
     assert partners.on_error == "abort"
     assert products.on_error == "continue"
-    # Interpolation reached into the step's `with`.
+    # Interpolation reached into the step's `with`. With the default `paths: cwd`
+    # the value is left as written (resolved against the working directory at run
+    # time), not rewritten here.
     assert partners.steps[0].with_["connection_file"] == "conf/uat_connection.conf"
     # Default vs explicit step id.
     assert partners.steps[0].id == "import-1"
@@ -396,6 +413,66 @@ flows:
 """
     ff = parse_flow_file(_write(tmp_path, text), cli_vars={"extra": "value"})
     assert ff.flows[0].steps[0].with_["file"] == "value"
+
+
+_PATHS_STEP = """
+version: 1
+paths: {mode}
+flows:
+  - name: f
+    steps:
+      - run: import
+        with:
+          filename: data/partners.csv
+          connection_file: "{conn}"
+          model: res.partner
+"""
+
+
+def test_paths_flow_dir_resolves_relative_options(tmp_path: Path) -> None:
+    """`paths: flow_dir` resolves a relative path option against the flow file."""
+    text = _PATHS_STEP.format(mode="flow_dir", conn=_ABS_CONN)
+    step = parse_flow_file(_write(tmp_path, text)).flows[0].steps[0]
+    # A relative path option resolves against the flow file's directory, so a
+    # moved stage and a run from any working directory both find the file.
+    assert step.with_["filename"] == _resolved(tmp_path, "data/partners.csv")
+    # An absolute path option is left exactly as written.
+    assert step.with_["connection_file"] == _ABS_CONN
+    # A non-path option is never path-resolved, even with no separator.
+    assert step.with_["model"] == "res.partner"
+
+
+def test_paths_cwd_is_the_default_and_leaves_paths_untouched(tmp_path: Path) -> None:
+    """The default `paths: cwd` leaves every relative option as written."""
+    default = parse_flow_file(
+        _write(tmp_path, _PATHS_STEP.format(mode="cwd", conn=_ABS_CONN))
+    )
+    assert default.paths == "cwd"
+    step = default.flows[0].steps[0]
+    assert step.with_["filename"] == "data/partners.csv"
+    # Omitting the key entirely is the same as `cwd`.
+    no_key = """
+version: 1
+flows:
+  - name: f
+    steps: [{run: import, with: {filename: data/partners.csv, model: x}}]
+"""
+    parsed = parse_flow_file(_write(tmp_path, no_key))
+    assert parsed.paths == "cwd"
+    assert parsed.flows[0].steps[0].with_["filename"] == "data/partners.csv"
+
+
+def test_invalid_paths_mode_is_rejected(tmp_path: Path) -> None:
+    """An unknown `paths` value is a clear error, not silently ignored."""
+    text = """
+version: 1
+paths: wherever
+flows:
+  - name: f
+    steps: [{run: import, with: {model: x}}]
+"""
+    with pytest.raises(FlowError, match="`paths` must be one of"):
+        parse_flow_file(_write(tmp_path, text))
 
 
 def test_bad_var_name(tmp_path: Path) -> None:
