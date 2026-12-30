@@ -94,16 +94,18 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   `groupby: journal_id/id` so each journal's moves stay on one worker — the
   measured safe path, which is also the condition under which the lock-contention
   warning stays silent. A single-worker stage writes no grouping.
-- **`--o2m` imports now load several parent records per `load()` call instead of
-  one, and `--size` counts parent records in `--o2m` mode.** An `--o2m` import
-  previously sent one parent record (with its lines) per `load()` regardless of
-  `--size`, which made the per-record server round-trips the dominant cost. In
-  `--o2m` mode `--size` now counts **parent records** (e.g. journal entries) per
-  call — a record is never split across calls — so a run issues far fewer, larger
-  `load()` calls, cutting those round-trips. Because the per-row `--size` default
-  is far too many whole records for one atomic call, an `--o2m` import left without
-  an explicit `--size` uses a smaller default (200 parent records) instead; an
-  explicit `--size` always wins. Because `load()` is atomic, a batch that fails
+- **`--o2m` can now bundle several parent records per `load()` call via `--size`,
+  which counts parent records in `--o2m` mode.** An `--o2m` import sends one parent
+  record (with its lines) per `load()`, which makes the per-record server
+  round-trips the dominant cost. Passing `--size` now bundles that many **parent
+  records** (e.g. journal entries) per call — a record is never split across calls
+  — so a run issues far fewer, larger `load()` calls, cutting those round-trips.
+  Bundling is **opt-in**: left without an explicit `--size`, an `--o2m` import
+  still loads one parent per call (the 0.5.0 behaviour), because a bundle that
+  spans several journals without `--groupby` was measured to fail and slow a real
+  `account.move` import; that regression is under investigation. (A paired
+  `--groupby`, as the stage generates for a parallel run, keeps each bundle to one
+  journal.) Because `load()` is atomic, a batch that fails
   wholesale on a **content** error is split on record boundaries and retried until
   the bad record is isolated, so exactly that record lands in the fail file while
   every other record still imports (the fail message is unchanged). A **transient**
