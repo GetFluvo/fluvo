@@ -29,7 +29,7 @@ from .lib.actions.vies_manager import (
     restore_vat_validation_settings,
     run_vies_validation,
 )
-from .lib.flow_runner import StepOutcome, StepResult
+from .lib.flow_runner import EXIT_PARTIAL, StepOutcome, StepResult
 
 if TYPE_CHECKING:
     from .auditfile.match import MatchResult
@@ -3099,8 +3099,11 @@ def import_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
 
     # Opt-in strict exit: by default a partial import (Odoo rejected some rows to
     # the fail file) keeps exit 0 and the fail file is the signal (#247). With
-    # --fail-on-partial, surface a partial as a non-zero exit for automation,
-    # using the same fail-row count as a flow run so "partial" means one thing.
+    # --fail-on-partial, surface a partial with the flow runner's EXIT_PARTIAL (3) —
+    # distinct from a fatal abort's 1 — using the same fail-row count as a flow run
+    # so "partial" means one thing. A clean run truncates its own fail file to a
+    # header first (_setup_fail_file opens it "w"), so a stale file from an earlier
+    # failed run never counts here.
     if kwargs.get("fail_on_partial"):
         # Resolve the model the same way run_import does (explicit or inferred from
         # the filename) so the fail-file path matches the one the import wrote. We
@@ -3120,9 +3123,9 @@ def import_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
         if fail_rows > 0:
             log.warning(
                 f"--fail-on-partial: {fail_rows} row(s) were rejected to "
-                f"{fail_path}; exiting non-zero."
+                f"{fail_path}; exiting {EXIT_PARTIAL} (partial)."
             )
-            raise SystemExit(1)
+            raise SystemExit(EXIT_PARTIAL)
 
 
 @cli.command(name="adopt")
