@@ -12,6 +12,7 @@ from fluvo.import_threaded import (
     _count_parent_rows,
     _create_batch_individually,
     _create_batches,
+    _create_group_chains,
     _execute_load_batch,
     _execute_write_batch,
     _extract_per_row_errors,
@@ -23,6 +24,7 @@ from fluvo.import_threaded import (
     _prepare_pass_2_data,
     _read_data_file,
     _record_counts,
+    _run_grouped_pass,
     _setup_fail_file,
     _stream_csv_batches,
     _warn_empty_ids,
@@ -3116,3 +3118,177 @@ def test_binary_fallback_happy_path_loads_batch() -> None:
     model.load.assert_called_once()
     assert result["success"] is True
     assert not result["failed_lines"]
+
+
+class TestGroupAffinityScheduler:
+    """The o2m + --groupby scheduler: one group per worker, groups parallel."""
+
+    def test_create_group_chains_one_chain_per_journal_in_source_order(self) -> None:
+        """Each journal's moves form one chain, in source order; no cross-group mix.
+
+        A one-to-many move is a parent row (id set) followed by its line rows
+        (empty id, empty group — they inherit the parent's journal, #513), so each
+        move is its own batch and all of a journal's batches land in one chain.
+        """
+        header = ["id", "journal_id", "name"]
+        data = [
+            ["a1", "JA", "move a1"],
+            ["", "", "line a1"],
+            ["a2", "JA", "move a2"],
+            ["", "", "line a2"],
+            ["b1", "JB", "move b1"],
+            ["", "", "line b1"],
+        ]
+        chains = _create_group_chains(data, ["journal_id"], header, 100, o2m=True)
+
+        # Two groups -> two chains; JA has two moves, JB has one.
+        assert len(chains) == 2
+        chain_ids = [[batch[0][0] for _, batch in chain] for chain in chains]
+        assert ["a1", "a2"] in chain_ids  # JA, in source order
+        assert ["b1"] in chain_ids  # JB
+        # Every line row stays attached to its own move's batch.
+        for chain in chains:
+            for _, batch in chain:
+                assert batch[0][0]  # the first row of a batch is its parent (id set)
+
+    def test_no_two_batches_of_one_group_run_at_once(self) -> None:
+        """Measure overlap, not just the final result.
+
+        Within a group, batches run serially and in source order; different groups
+        run in parallel on separate workers (worker 2, two groups).
+        """
+        import threading
+        import time
+
+        from fluvo.import_threaded import RPCThreadImport
+
+        header = ["id", "journal_id", "name"]
+        # Journal JA: three moves; journal JB: two moves. Each move is one batch.
+        data = [
+            ["a1", "JA", "m"],
+            ["a2", "JA", "m"],
+            ["a3", "JA", "m"],
+            ["b1", "JB", "m"],
+            ["b2", "JB", "m"],
+        ]
+        chains = _create_group_chains(data, ["journal_id"], header, 100, o2m=True)
+        assert sorted(len(c) for c in chains) == [2, 3]
+
+        lock = threading.Lock()
+        active: dict[str, int] = {}
+        same_group_overlap: list[str] = []
+        max_parallel_groups = 0
+        order: dict[str, list[str]] = {}
+
+        def fake_batch(
+            _state: dict[str, Any], batch: list[list[Any]], _hdr: Any, _num: int
+        ) -> dict[str, Any]:
+            nonlocal max_parallel_groups
+            group = batch[0][1]  # the journal of the parent row
+            move_id = batch[0][0]
+            with lock:
+                if active.get(group, 0) > 0:
+                    same_group_overlap.append(group)  # two of one group at once
+                active[group] = active.get(group, 0) + 1
+                order.setdefault(group, []).append(move_id)
+                live = sum(1 for n in active.values() if n > 0)
+                max_parallel_groups = max(max_parallel_groups, live)
+            time.sleep(0.03)  # hold the worker so any overlap is observable
+            with lock:
+                active[group] -= 1
+            return {"success": True}
+
+        fake_batch.__name__ = "fake_batch"  # not _execute_write_batch
+
+        rpc_thread = RPCThreadImport(2, Progress(), MagicMock())
+        rpc_thread.task_id = rpc_thread.progress.add_task("test", total=5)
+        thread_state = {"batch_header": header}
+
+        _, aborted = _run_grouped_pass(
+            rpc_thread, fake_batch, chains, thread_state, batch_delay=0.0
+        )
+
+        assert aborted is False
+        # The core guarantee: a journal's writes never overlap themselves.
+        assert same_group_overlap == []
+        # Each journal is processed strictly in source order.
+        assert order["JA"] == ["a1", "a2", "a3"]
+        assert order["JB"] == ["b1", "b2"]
+        # And the two journals really did run in parallel (not serialised).
+        assert max_parallel_groups == 2
+
+    def test_chain_batch_failure_preserves_earlier_batches(self, tmp_path: Any) -> None:
+        """An unexpected crash in a later batch keeps earlier batches durable.
+
+        HQ review (1): results are folded in per batch, not per whole chain, so if
+        batch 3 of a chain throws, batch 1's failed rows are already in the fail
+        file and batch 1 and 2's ids are already in the aggregate. The run still
+        aborts (success False) and reports the failure — only the loss is avoided.
+        """
+        from fluvo.import_threaded import RPCThreadImport, _run_grouped_pass
+
+        header = ["id", "name"]
+        fail_path = tmp_path / "data_fail.csv"
+        writer, handle = _setup_fail_file(str(fail_path), header, ";", "utf-8")
+        assert handle is not None
+        rpc_thread = RPCThreadImport(2, Progress(), MagicMock(), writer, handle)
+        rpc_thread.task_id = rpc_thread.progress.add_task("t", total=3)
+
+        def target(
+            _state: dict[str, Any], batch: list[list[Any]], _hdr: Any, num: int
+        ) -> dict[str, Any]:
+            if num == 3:
+                raise RuntimeError("boom in batch 3")
+            if num == 1:  # a rejected row -> written to the fail file right away
+                return {
+                    "success": False,
+                    "id_map": {"x1": 1},
+                    "failed_lines": [["r1", "bad row"]],
+                }
+            return {"success": True, "id_map": {"x2": 2}}
+
+        target.__name__ = "target"
+
+        # One chain of three batches, so they run serially and the third throws.
+        chains = [[(1, [["a1", "n1"]]), (2, [["a2", "n2"]]), (3, [["a3", "n3"]])]]
+        aggregated, aborted = _run_grouped_pass(
+            rpc_thread, target, chains, {"batch_header": header}
+        )
+        handle.close()
+
+        assert aborted is True  # the unexpected crash aborts the pass
+        assert rpc_thread.abort_flag is True
+        # Batch 1 and 2's ids survived the crash in batch 3.
+        assert aggregated["id_map"] == {"x1": 1, "x2": 2}
+        # Batch 1's rejected row is already on disk in the fail file.
+        text = fail_path.read_text(encoding="utf-8")
+        rows = [line for line in text.splitlines() if line]
+        assert len(rows) == 2  # header + the one failed row
+        assert "bad row" in rows[1]
+
+    def test_group_chains_merge_noncontiguous_group_two_keys(self) -> None:
+        """Two groupby columns give a unique chain per leaf group.
+
+        This holds even when a group's rows are not adjacent in the source — the
+        stable sort in the batcher regroups them into one chain.
+        """
+        header = ["id", "country", "state", "name"]
+        data = [
+            ["m1", "NL", "ZH", "x"],
+            ["m2", "BE", "VL", "x"],
+            ["m3", "NL", "ZH", "x"],  # same (NL, ZH) as m1, but a BE row sits between
+            ["m4", "NL", "NB", "x"],
+        ]
+        chains = _create_group_chains(data, ["country", "state"], header, 100, o2m=True)
+        groups = [[batch[0][0] for _, batch in chain] for chain in chains]
+
+        # (NL, ZH) is a single chain holding BOTH m1 and m3 despite the gap.
+        assert ["m1", "m3"] in groups
+        # Three distinct leaf groups -> three chains; no two groups share a chain.
+        assert len(chains) == 3
+        assert sorted(move for group in groups for move in group) == [
+            "m1",
+            "m2",
+            "m3",
+            "m4",
+        ]

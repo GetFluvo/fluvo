@@ -46,6 +46,19 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   handled fails the suite, and a companion check guards every command that
   forwards its options to a worker this way. Only unreleased code was affected;
   no tagged release shipped the regression.
+- **`--o2m` with `--groupby` no longer deadlocks on parallel writes within a
+  group.** When a one-to-many load is grouped (e.g. by journal), every batch used
+  to go into one shared worker pool, so two moves of the same journal could post
+  at once and Odoo serialised them on the journal's number sequence — surfacing as
+  `could not serialize access due to concurrent update` and, at higher worker
+  counts, a large share of failed rows. Each group now gets its own chain on a
+  single worker, run in source order, while different groups run in parallel up to
+  `--worker`, so a group's writes never overlap themselves while groups still load
+  concurrently. On a set spanning four journals this imported 2.0x faster at
+  `--worker 2` and 4.4x faster at `--worker 4`, with no failed rows and no
+  deadlocks; the ceiling is the number of worker processes the Odoo server runs.
+  The scheduler is not o2m specific; extending the same isolation to all
+  `--groupby` loads is left for a follow-up.
 
 ## [0.5.0] — 2026-12-30
 
