@@ -7,6 +7,29 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ## [Unreleased]
 
+### Added
+
+- **Flow files accept `adopt` and `compare` steps.** A `flows.yml` step's `run:`
+  may now be `adopt` or `compare` as well as `import`/`export`/`write`/`migrate`/
+  `post`, so a whole domain — bind existing records with `adopt`, load with
+  `import`, reconcile with `compare` — is one flow instead of shell glue around
+  the CLI. A partial `adopt` (rows it cannot adopt land in `<stem>_adopt_fail.csv`)
+  counts as not-`ok` and drives `on_error` and the run exit code exactly like a
+  partial import, so a domain whose bindings went missing is never reported done.
+  `compare` exits non-zero in a flow only when the step sets `--fail-on-difference`,
+  which turns it into a reconciliation gate.
+
+### Fixed
+
+- **`adopt` and `post` clear a stale fail file on a clean run.** Both write their
+  fail file only when a row fails, rather than rewriting a header-only one every
+  run as `import` and `write` do. A flow step counts the rows of whatever fail
+  file it finds, so after a run left failures, fixing the source and re-running
+  cleanly used to keep reading `partial` (and, under `on_error: abort`, exiting
+  non-zero) until the old file was deleted by hand. A clean run now removes the
+  stale file, and a dry-run step — which writes nothing — no longer has its fail
+  file counted at all. (`post`'s gap predates the flow `adopt`/`compare` steps.)
+
 ## [0.4.0] — 2026-12-29
 
 Adds `fluvo adopt --by-id`: when a scalar natural key cannot express the match —

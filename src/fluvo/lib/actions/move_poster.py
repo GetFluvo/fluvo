@@ -33,7 +33,9 @@ the pre-check could not see).
 
 from __future__ import annotations
 
+import contextlib
 import csv
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -539,6 +541,13 @@ def run_post_moves(  # noqa: C901
         message = f"{len(failures)} move(s) not posted; see {path}."
         run_errors.append(RunError(kind="PostRefused", message=message))
         reporter.on_message(Level.WARNING, message)
+    elif not dry_run:
+        # Nothing failed this run: remove a fail file an earlier run left, so a
+        # clean re-run is not read as `partial` by a flow step that counts the
+        # rows of `<file>_post_fail.csv` (post, like adopt, writes that file only
+        # when a move fails, rather than rewriting a header-only one each run).
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(fail_file or post_fail_file_for(file))
 
     if cancelled:
         status = RunStatus.CANCELLED

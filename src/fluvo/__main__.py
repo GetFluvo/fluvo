@@ -628,6 +628,22 @@ def _command_option_specs(command: click.Command) -> dict[str, tuple[str, bool, 
     return specs
 
 
+def _step_flag_set(with_: dict[str, Any], name: str) -> bool:
+    """Whether a step's ``with`` sets a boolean flag, matching the argv builder.
+
+    Args:
+        with_: The step's resolved options.
+        name: The flag's parameter name (e.g. ``dry_run``).
+
+    Returns:
+        bool: True when the flag would be passed to the command, using the same
+        truthiness :func:`_build_step_argv` applies (YAML ``true`` or the strings
+        ``true``/``1``/``yes``).
+    """
+    value = with_.get(name)
+    return value is True or str(value).strip().lower() in ("true", "1", "yes")
+
+
 def _build_step_argv(
     with_: dict[str, Any], specs: dict[str, tuple[str, bool, bool]]
 ) -> list[str]:
@@ -772,6 +788,13 @@ def _invoke_step_command(command: str, with_: dict[str, Any]) -> StepOutcome:
         log.error(f"Step '{command}' raised an unexpected error: {exc}")
         ok, error = False, str(exc)
 
+    # A dry-run step writes nothing (adopt and post return before their fail
+    # file), so any `<stem>_fail.csv` present is stale from an earlier real run;
+    # a preview must never drive on_error or the exit code, so its fail file is
+    # not inspected.
+    if _step_flag_set(with_, "dry_run"):
+        return StepOutcome(ok=ok, error=error)
+
     fail_file: str | None = None
     fail_rows = 0
     # A partial step (command exited zero but left failed rows) must not read as
@@ -862,6 +885,15 @@ def _step_fail_file(command: str, with_: dict[str, Any]) -> str | None:
         # flow summary and drives on_error, like import and post (finding C).
         model_filename = str(with_["model"]).replace(".", "_")
         return str(Path(with_["filename"]).parent / f"{model_filename}_write_fail.csv")
+    if command == "adopt" and with_.get("filename"):
+        # `adopt` writes `<stem>_adopt_fail.csv` next to the source (adopt_cmd),
+        # where the stem is the source file without its extension. Rows it cannot
+        # adopt — an ambiguous key, a double claim, an id that already points
+        # elsewhere — land there, so a partial adopt drives on_error and the run
+        # exit code exactly like a partial import (#390), rather than reading `ok`
+        # while a domain's bindings silently went missing.
+        stem = os.path.splitext(str(with_["filename"]))[0]
+        return f"{stem}_adopt_fail.csv"
     if command == "post" and with_.get("file"):
         from .lib.actions.move_poster import post_fail_file_for
 
