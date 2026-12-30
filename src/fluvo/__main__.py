@@ -1147,10 +1147,22 @@ def run_project_flow(
 
     Raises:
         SystemExit: with code 1 if the file is invalid or any step failed.
+        click.UsageError: if ``--json`` is given without ``--list``/``--dry-run``.
     """
     from .lib.flow import VALID_COMMANDS, FlowError, parse_flow_file, select_flows
     from .lib.flow_runner import any_failed, run_flows
     from .lib.internal.ui import _show_error_panel
+
+    # `--json` is an OUTPUT FORMAT for --list / --dry-run, never a run modifier.
+    # Without one of them it would otherwise fall through to a real run, so
+    # someone passing --json to preview the plan would instead write to the
+    # target database. Reject the combination up front (exit 2), before parsing
+    # or running anything.
+    if as_json and not (list_flows or dry_run):
+        raise click.UsageError(
+            "--json only formats the output of --list or --dry-run; on its own it "
+            "does not run the flow. Add --list or --dry-run, or drop --json to run."
+        )
 
     # Source the set from flow.VALID_COMMANDS so a new command (e.g. `post`,
     # #358) cannot be added there yet forgotten here, leaving its `with:`
@@ -1232,7 +1244,8 @@ def run_project_flow(
     is_flag=True,
     default=False,
     help="Print the fully-resolved flow plan (the exact command per step) and "
-    "exit without executing anything.",
+    "exit without executing anything. Variables appear verbatim in the plan, so "
+    "keep secrets out of vars (reference connection files by path).",
 )
 @click.option(
     "--summary-json",

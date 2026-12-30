@@ -2603,6 +2603,23 @@ def test_dry_run_json_emits_the_resolved_plan(
     assert step["with"]["model"] == "res.partner"
 
 
+@patch("fluvo.__main__._run_flow_step")
+def test_json_without_list_or_dry_run_is_a_usage_error(
+    mock_step: MagicMock, runner: CliRunner
+) -> None:
+    """--json alone must not run the flow: it is an output format, not a modifier.
+
+    A preview flag silently writing to the target database would be dangerous, so
+    the combination is rejected (exit 2) and no step is ever invoked.
+    """
+    with runner.isolated_filesystem():
+        with open("flows.yml", "w") as f:
+            f.write(_DRY_RUN_FLOW)
+        result = runner.invoke(__main__.cli, ["--flow-file", "flows.yml", "--json"])
+    assert result.exit_code == 2  # click usage error
+    mock_step.assert_not_called()  # nothing ran
+
+
 def test_list_with_unknown_run_flow_exits_nonzero(runner: CliRunner) -> None:
     """--list --run of a flow not in the file exits non-zero."""
     with runner.isolated_filesystem():
