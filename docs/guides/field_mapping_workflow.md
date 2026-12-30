@@ -170,3 +170,23 @@ partner_migration_mapping = {
     > ```"
 
 The AI can generate a nearly complete mapping dictionary for you in seconds, which you can then review and refine. This combination of automated export and AI-assisted mapping can reduce the time it takes to create a migration plan from hours to minutes.
+
+---
+
+## Scaffolding a mapping with `fluvo mapgen`
+
+`fluvo mapgen` drafts a `mapping:` skeleton directly from a source file's columns and the target model's field schema, so you start from a reviewed draft instead of a blank file. It proposes a rule per column from the names alone — deterministic, no guessing at values:
+
+```bash
+fluvo mapgen --connection-file conf/dest.conf --model res.partner \
+  --file data/partners.csv -o mapping/partners.yml
+```
+
+For each source column it decides:
+
+- a **scalar** field (text, number, date, selection, …) with a matching name or label becomes a `copy`;
+- a **relational** field (`many2one`/`many2many`/`one2many`) becomes an `xmlid` suggestion — you set the prefix of the related external ids;
+- a column with no matching field is listed under `ignore` with a note;
+- the row's own external id comes from `--id-from`, or an id-like column name when omitted.
+
+The draft is a starting point, not a finished mapping: review every line, complete each relation's prefix, and add rules for the required fields it lists as having no source column. The output is valid mapping v1, so a flow `mapping:` step can read it as-is. Without `-o` the mapping goes to stdout (and the summary to stderr), so you can redirect it into a file or a pipeline.

@@ -233,8 +233,11 @@ def parse_mapping(raw: Any, *, where: str) -> MappingSpec:
     if not isinstance(id_block, dict) or set(id_block) != {"prefix", "from"}:
         _fail(where, "mapping: `id` needs `prefix` and `from`.")
     columns_raw = raw.get("columns")
-    if not isinstance(columns_raw, dict) or not columns_raw:
-        _fail(where, "mapping: `columns` must be a non-empty mapping.")
+    # An empty `columns: {}` is allowed (a draft, or an id-only mapping); the
+    # import/validate step reports an empty mapping that leaves source columns
+    # unaccounted. A missing or non-mapping `columns` is still rejected here.
+    if not isinstance(columns_raw, dict):
+        _fail(where, "mapping: `columns` must be a mapping (it may be empty: `{}`).")
     ignore_raw = raw.get("ignore", [])
     if not isinstance(ignore_raw, list) or not all(
         isinstance(c, str) for c in ignore_raw

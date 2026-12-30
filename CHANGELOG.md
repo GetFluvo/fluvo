@@ -9,6 +9,19 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Added
 
+- **`fluvo mapgen` drafts a mapping from a source file and a target model.**
+  It reads the source file's column headers and the model's field schema and
+  proposes a `mapping:` rule per column deterministically from the names: a
+  `copy` for a writable scalar field, an `xmlid` suggestion for a many2one or
+  many2many (you set the related external-id prefix), and `ignore` (with a note)
+  for a column with no match, a computed/read-only field, or a one2many. Column
+  and field names that YAML would misread (`No`, `123`, `null`, dates) are
+  quoted so they survive as strings. It lists required fields that no column
+  fills, split by whether the server supplies a default, and warns in the draft
+  when it had to guess the id column. The output is valid mapping v1, so a flow
+  `mapping:` step can read it directly. Without `-o` the mapping goes to stdout
+  and the summary to stderr, so it can be redirected cleanly. This is a draft to
+  review, not a finished mapping, and makes no value guesses (no AI).
 - **Flow files accept `adopt` and `compare` steps.** A `flows.yml` step's `run:`
   may now be `adopt` or `compare` as well as `import`/`export`/`write`/`migrate`/
   `post`, so a whole domain — bind existing records with `adopt`, load with
@@ -36,6 +49,14 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   JSON instead of formatted text, and `--list --json` does the same for the
   list. The payloads carry a `"schema"` tag (`fluvo.flow-list/1` /
   `fluvo.flow-plan/1`) and the fluvo version.
+
+### Changed
+
+- **A mapping's `columns:` may now be empty (`{}`).** `parse_mapping` previously
+  rejected an empty `columns` mapping; an id-only or just-generated draft is now
+  structurally valid, and the import/validate step still reports any source
+  column left neither mapped nor ignored. This lets `fluvo mapgen` emit a valid
+  draft even when no column matched a field.
 
 ### Fixed
 
