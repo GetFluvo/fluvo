@@ -114,6 +114,14 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Fixed
 
+- **`--groupby` with a column the file does not have no longer imports nothing
+  and reports success.** The missing column was swallowed deep in batch creation,
+  which yielded no batches, so the import "completed" with zero records and exit
+  code 0 — a succeeding run that silently did nothing. The grouping columns are
+  now validated against the CSV header before the import contacts the server: a
+  column the file lacks ends the run with a clear error that lists the columns the
+  file does have, and a non-zero exit (the invalid-input class). The check guards
+  both the plain batcher and the `--o2m` group-affinity chain path.
 - **Every `fluvo import` ran again.** The new `--fail-on-partial` flag (above)
   was left in the keyword arguments forwarded to the import worker, which does
   not accept it, so every `fluvo import` — with or without the flag — aborted

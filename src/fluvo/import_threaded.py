@@ -1314,6 +1314,30 @@ def _recursive_create_batches(  # noqa: C901
         )
 
 
+def _missing_group_columns(
+    split_by_cols: list[str] | None, header: list[str]
+) -> list[str]:
+    """Return the ``--groupby`` columns that are not present in the header.
+
+    A grouping column the file does not have would otherwise be caught deep in
+    batch creation, where it yields no batches and a silently "successful" run
+    that imports nothing. Validating against the header up front turns that into
+    a clear, non-zero failure before the import contacts the server.
+
+    Args:
+        split_by_cols: The grouping columns (``--groupby``), or None.
+        header: The CSV header the import will load.
+
+    Returns:
+        list[str]: The grouping columns missing from the header, in order; empty
+        when every column is present (or none were requested).
+    """
+    if not split_by_cols:
+        return []
+    present = set(header)
+    return [col for col in split_by_cols if col not in present]
+
+
 def _create_batches(
     data: list[list[Any]],
     split_by_cols: list[str] | None,
@@ -4387,6 +4411,24 @@ def import_data(  # noqa: C901
 
         # Warn about empty id values (in o2m these are expected line rows)
         o2m_line_rows = _warn_empty_ids(header, all_data, o2m=o2m)
+
+        # Validate the --groupby columns against the real header before contacting
+        # the server. A column the file does not have would otherwise be swallowed
+        # deep in batch creation, which yields no batches and a silently
+        # "successful" run that imports nothing. Fail loudly instead, listing the
+        # columns the file does have.
+        missing_group_cols = _missing_group_columns(split_by_cols, header)
+        if missing_group_cols:
+            from .lib.internal.ui import _show_error_panel
+
+            _show_error_panel(
+                "Invalid --groupby column",
+                f"The grouping column(s) {', '.join(missing_group_cols)} are not "
+                f"in [bold]{file_csv}[/bold]. Grouping on a column the file does "
+                "not have would import nothing.\n\n"
+                "[bold]Columns in the file:[/bold]\n  " + "\n  ".join(header),
+            )
+            return False, {}
 
         # --- ORM-minimizing: pre-resolve relations to xmlid/db-id in Polars ---
         # Joining natural keys against a cached id-map here means Odoo's load()

@@ -264,6 +264,59 @@ def test_import_data_groupby_imports_all_records(tmp_path: Path) -> None:
     assert {v["name"] for v in recs.values()} == {"A", "B", "C", "D"}
 
 
+def test_import_data_missing_groupby_column_fails_without_importing(
+    tmp_path: Path,
+) -> None:
+    """A --groupby column the file lacks fails the run instead of importing nothing.
+
+    Previously the missing column was swallowed in batch creation, which yielded
+    no batches and a silently "successful" run that loaded zero records.
+    """
+    csv = "id,name\na,A\nb,B\n"
+    result, store = _run(tmp_path, csv, split_by_cols=["country_id/id"])
+    success, _stats = result
+    assert success is False
+    assert not store.records.get("res.partner")  # nothing imported
+
+
+def test_import_data_missing_groupby_column_fails_on_o2m_chain_path(
+    tmp_path: Path,
+) -> None:
+    """The o2m group-chain path also fails on a missing --groupby column.
+
+    With o2m and a groupby the import uses the group-affinity chain builder; the
+    up-front header check must guard that path too, not only the plain batcher.
+    """
+    csv = "id,name\na,A\nb,B\n"
+    result, store = _run(tmp_path, csv, split_by_cols=["country_id/id"], o2m=True)
+    success, _stats = result
+    assert success is False
+    assert not store.records.get("res.partner")
+
+
+def test_import_data_missing_groupby_column_fails_even_on_header_only_csv(
+    tmp_path: Path,
+) -> None:
+    """A header-only CSV with a bad --groupby column still fails (header-based)."""
+    result, _store = _run(tmp_path, "id,name\n", split_by_cols=["country_id/id"])
+    success, _stats = result
+    assert success is False
+
+
+def test_import_data_header_only_csv_is_a_clean_empty_success(
+    tmp_path: Path,
+) -> None:
+    """A header-only CSV (no rows) is a clean no-op success, not a failure.
+
+    This pins the boundary: an empty-but-valid file legitimately imports nothing
+    and succeeds, unlike the missing-groupby-column case above.
+    """
+    result, store = _run(tmp_path, "id,name\n")
+    success, _stats = result
+    assert success is True
+    assert not store.records.get("res.partner")
+
+
 def test_import_data_groupby_with_deferred_no_loss(tmp_path: Path) -> None:
     """Grouping + a deferred self-ref still imports everything and resolves Pass 2."""
     csv = "id,name,country_id/id,parent_id/id\nco,Co,be,\na,A,be,co\nb,B,fr,co\n"
