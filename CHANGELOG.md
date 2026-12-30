@@ -74,6 +74,36 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   rows). `--fail` recovery runs single-connection, so the warning does not fire
   on them.
 
+### Changed
+
+- **`--o2m` imports now load several parent records per `load()` call instead of
+  one, and `--size` counts parent records in `--o2m` mode.** An `--o2m` import
+  previously sent one parent record (with its lines) per `load()` regardless of
+  `--size`, which made the per-record server round-trips the dominant cost. In
+  `--o2m` mode `--size` now counts **parent records** (e.g. journal entries) per
+  call — a record is never split across calls — so a run issues far fewer, larger
+  `load()` calls, cutting those round-trips. Because the per-row `--size` default
+  is far too many whole records for one atomic call, an `--o2m` import left without
+  an explicit `--size` uses a smaller default (200 parent records) instead; an
+  explicit `--size` always wins. Because `load()` is atomic, a batch that fails
+  wholesale on a **content** error is split on record boundaries and retried until
+  the bad record is isolated, so exactly that record lands in the fail file while
+  every other record still imports (the fail message is unchanged). A **transient**
+  failure (connection reset, timeout, server gone, `could not serialize access`)
+  is not bad data, so it is retried whole with backoff rather than split, and only
+  a persistent one sends the bundle to the fail file. Non-o2m batching is
+  unchanged.
+- **A batch that imports some records but not all now counts as progress, not a
+  failure.** The guards that abort an import — the "too many consecutive failures"
+  one and the end-of-pass "did anything import?" one — treated a batch with any
+  rejected row as a failed batch. With `--o2m` bundling, a bundle where one bad
+  record is isolated still imports the rest, so a run where each bundle has one bad
+  record (but imports the other 99%) would wrongly abort with nothing kept. The
+  guards now key on whether a batch imported anything: a partial batch counts as
+  progress and does not trip them, while a batch that imports nothing still does.
+  This also applies without `--o2m` (a batch partly salvaged by the per-record
+  fallback now counts as progress) — an improvement, but a behaviour change.
+
 ### Fixed
 
 - **Every `fluvo import` ran again.** The new `--fail-on-partial` flag (above)

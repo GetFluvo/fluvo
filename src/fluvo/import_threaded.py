@@ -1219,19 +1219,27 @@ def _recursive_create_batches(  # noqa: C901
                 yield (f"{batch_prefix}-{i}", list(data_batch))
             return
 
-        # The first tuple element is the batch's GROUP key, not the parent id: all
-        # batches of one leaf group share this prefix (it is "" when not grouping),
-        # so a group-affinity scheduler can keep a whole group on one worker. The
-        # sole other consumer, _create_batches, discards this element.
+        # In o2m mode a batch is whole moves: ``batch_size`` counts PARENT rows,
+        # never splitting a move (a parent keeps all its continuation rows), so one
+        # load() carries K moves instead of one — the dominant cost of an o2m
+        # import. Outside o2m every row is a record and the flush is by row count.
+        # The first tuple element is the batch's GROUP key (``batch_prefix``, "" when
+        # not grouping), shared by all batches of one leaf group so a group-affinity
+        # scheduler keeps a whole group on one worker; _create_batches discards it.
+        parents_in_batch = 0
         for row in current_data:
-            is_new_parent = o2m and row[id_index] and current_batch
-            is_batch_full = not o2m and len(current_batch) >= batch_size
-
-            if is_new_parent or is_batch_full:
+            is_parent = bool(o2m and row[id_index])
+            if o2m:
+                if is_parent and current_batch and parents_in_batch >= batch_size:
+                    yield (batch_prefix, current_batch)
+                    current_batch, parents_in_batch = [], 0
+            elif len(current_batch) >= batch_size:
                 yield (batch_prefix, current_batch)
                 current_batch = []
 
             current_batch.append(row)
+            if is_parent:
+                parents_in_batch += 1
 
         if current_batch:
             yield (batch_prefix, current_batch)
@@ -1347,7 +1355,7 @@ def _create_group_chains(
         split_by_cols: The grouping columns (``--groupby``). With none, every batch
             lands in a single chain.
         header: The CSV header.
-        batch_size: The batch size (parent moves per batch in o2m, else rows).
+        batch_size: The batch size (parent records per batch in o2m, else rows).
         o2m: Whether this is a one-to-many load.
 
     Returns:
@@ -2144,6 +2152,17 @@ def _execute_o2m_batch(  # noqa: C901
     * on failure the whole group (parent + its lines) is written to the fail file
       so a ``--fail`` re-run can rebuild the record (#368).
 
+    A batch may carry several parent records (``--size`` parents per ``load``).
+    Odoo's ``load`` is atomic: one bad record rolls back the whole call. So when a
+    multi-record batch fails wholesale on a *content* error (the call raises, or
+    returns a fatal error with no ids), the batch is split on record boundaries and
+    each half retried, isolating the genuinely bad record(s) to the fail file while
+    every other record still imports. The failure message is the same one the
+    record would have got on its own. A transient failure (connection reset,
+    timeout, server gone, "could not serialize access") is *not* bad data, so it is
+    re-raised whole onto the caller's retry/abort path instead of being split —
+    splitting it would fan one bundle into a storm of single loads.
+
     Args:
         model: The Odoo model proxy to ``load`` into.
         batch_lines: The batch's rows — one parent followed by its line rows.
@@ -2154,6 +2173,13 @@ def _execute_o2m_batch(  # noqa: C901
 
     Returns:
         dict[str, Any]: ``id_map``, ``failed_lines`` and ``success`` for the group.
+
+    Raises:
+        Exception: A transient failure (connection reset, timeout, server gone,
+            "could not serialize access") raised by ``load`` is re-raised whole so
+            the caller's retry/abort path handles it, instead of being bisected.
+        RuntimeError: A transient reported as a fatal result message (rather than
+            raised) is surfaced as a ``RuntimeError`` onto that same path.
     """
     if ignore_list:
         ignore_set = {f[:-3] if f.endswith("/id") else f for f in ignore_list}
@@ -2188,9 +2214,49 @@ def _execute_o2m_batch(  # noqa: C901
             "success": not failed_lines,
         }
 
+    # Parent (move) positions in the batch, so a wholesale failure can be split on
+    # a move boundary and retried half-and-half until the bad move is isolated.
+    parent_positions = [
+        i
+        for i, r in enumerate(batch_lines)
+        if uid_index < len(r) and str(r[uid_index]).strip()
+    ]
+
+    def _bisect_retry() -> dict[str, Any]:
+        """Retry the batch as two half-batches split on a move boundary.
+
+        Returns:
+            dict[str, Any]: The merged ``id_map``, ``failed_lines`` and
+            ``success`` of the two halves.
+        """
+        split_at = parent_positions[len(parent_positions) // 2]
+        first = _execute_o2m_batch(
+            model, batch_lines[:split_at], batch_header, uid_index, context, ignore_list
+        )
+        second = _execute_o2m_batch(
+            model, batch_lines[split_at:], batch_header, uid_index, context, ignore_list
+        )
+        return {
+            "id_map": {**first["id_map"], **second["id_map"]},
+            "failed_lines": first["failed_lines"] + second["failed_lines"],
+            "success": first["success"] and second["success"],
+        }
+
     try:
         res = model.load(load_header, load_lines, context=context)
-    except Exception as exc:  # whole group failed -> all its rows to the fail file
+    except Exception as exc:  # whole group failed
+        # Bisect only for a bad *record*. A transport / DB-contention failure
+        # (connection reset, timeout, server gone, "could not serialize access")
+        # is not bad data: splitting would fan one bundle into a storm of single
+        # loads that each wait on the same timeout. Re-raise it so the caller's
+        # retry/abort path handles it whole, exactly as the non-o2m path does.
+        category, _ = retry_lib.categorize_error(str(exc))
+        if category == retry_lib.ErrorCategory.TRANSIENT:
+            raise
+        if len(parent_positions) > 1:
+            return _bisect_retry()
+        # A single move (or a line-only group): nothing left to isolate, so its
+        # rows go to the fail file for a --fail re-run.
         for row in kept_rows:
             failed_lines.append([*list(row), f"Load failed: {exc}"])
         return {"id_map": {}, "failed_lines": failed_lines, "success": False}
@@ -2203,6 +2269,17 @@ def _execute_o2m_batch(  # noqa: C901
     )
     # A fatal server error aborts the whole load, so no parent was created.
     fatal = any(m.get("type") == "error" for m in messages)
+    if fatal:
+        # A transient fatal (e.g. the server reports "could not serialize access"
+        # in the result instead of raising) is not bad data either — raise it onto
+        # the retry/abort path rather than bisecting.
+        category, _ = retry_lib.categorize_error(error_msg)
+        if category == retry_lib.ErrorCategory.TRANSIENT:
+            raise RuntimeError(error_msg)
+        # A content error with more than one move: split so one bad move does not
+        # take the others down with it.
+        if len(parent_positions) > 1:
+            return _bisect_retry()
     created_ids: list[Any] = [] if fatal else res.get("ids", [])
 
     id_map: dict[str, int] = {}
@@ -2295,9 +2372,36 @@ def _execute_load_batch(  # noqa: C901
         # In o2m mode a batch is one parent + its line rows; load() returns one id
         # per parent, so the row-vs-id accounting of the standard path would flag
         # every line row as a failure. Handle the group atomically instead (#368).
-        return _execute_o2m_batch(
-            model, batch_lines, batch_header, uid_index, context, ignore_list
-        )
+        # _execute_o2m_batch bisects a bad *record* but re-raises a transient
+        # (transport / DB-contention) failure whole — retry the whole bundle with
+        # backoff here, as the non-o2m path does, rather than splitting it. Only
+        # once the retries are spent is the bundle a failure (whole, to the fail
+        # file, counted as a connection error so the --worker guard can speak up).
+        o2m_retry = retry_lib.RetryConfig(max_retries=3, base_delay=0.5, max_delay=10.0)
+        o2m_attempt = 0
+        while True:
+            try:
+                return _execute_o2m_batch(
+                    model, batch_lines, batch_header, uid_index, context, ignore_list
+                )
+            except Exception as o2m_exc:  # a transient error, re-raised whole
+                o2m_attempt += 1
+                if o2m_attempt > o2m_retry.max_retries:
+                    failed = [
+                        [*list(r), f"Load failed: {o2m_exc}"] for r in batch_lines
+                    ]
+                    return {
+                        "id_map": {},
+                        "failed_lines": failed,
+                        "success": False,
+                        "connection_errors": 1,
+                    }
+                delay = retry_lib.calculate_backoff_delay(o2m_attempt, o2m_retry)
+                log.warning(
+                    f"o2m bundle hit a transient error ({o2m_exc}); retry "
+                    f"{o2m_attempt}/{o2m_retry.max_retries} after {delay:.1f}s."
+                )
+                time.sleep(delay)
 
     lines_to_process = list(batch_lines)
     aggregated_id_map: dict[str, int] = {}
@@ -3179,12 +3283,23 @@ def _apply_batch_result(
     Args:
         result: One batch's result dict from the worker function.
         aggregated: The running aggregate to update in place.
-        counters: Mutable ``{"consecutive_failures", "successful_batches"}``.
+        counters: Mutable ``{"consecutive_failures", "successful_batches",
+            "batches_with_progress"}``.
         rpc_thread: The thread manager (fail file, progress bar, abort flag).
         thread_state: Shared state, read for the adaptive-throttle recovery hint.
     """
+    # A batch is a hard failure for the abort guard only when it made NO progress.
+    # With o2m bundling a batch is many parent records: when bisection isolates one
+    # bad record, the other records in the bundle still import (their ids are in
+    # id_map) and only the bad one goes to the fail file. That partial batch is not
+    # the systemic, nothing-works failure the "50 consecutive failures" abort
+    # watches for, so it must not count toward it — otherwise a low rate of
+    # scattered bad records (one per bundle) would falsely abort a run that is
+    # overwhelmingly succeeding.
+    made_progress = bool(result.get("id_map")) or result.get("successful_writes", 0) > 0
     if result.get("success", False):
         counters["successful_batches"] += 1
+        counters["batches_with_progress"] += 1
         counters["consecutive_failures"] = 0
         # Gradually reduce adaptive throttle after successful batches.
         current_throttle = thread_state.get("adaptive_throttle", 0.0)
@@ -3195,6 +3310,13 @@ def _apply_batch_result(
                 rpc_thread.progress.console.print(
                     "[green]INFO:[/green] Server recovered. Adaptive throttle disabled."
                 )
+    elif made_progress:
+        # Partial success (some records imported, some to the fail file): progress
+        # was made, so reset the consecutive-failure run without counting it clean.
+        # It still counts as progress for the pass's "did anything import?" guard,
+        # so a run of partial bundles is not mistaken for a total failure.
+        counters["batches_with_progress"] += 1
+        counters["consecutive_failures"] = 0
     else:
         counters["consecutive_failures"] += 1
         if counters["consecutive_failures"] >= 50:
@@ -3327,7 +3449,11 @@ def _run_threaded_pass(  # noqa: C901
             batch_count += 1
 
     aggregated = _new_aggregate()
-    counters = {"consecutive_failures": 0, "successful_batches": 0}
+    counters = {
+        "consecutive_failures": 0,
+        "successful_batches": 0,
+        "batches_with_progress": 0,
+    }
     original_description = rpc_thread.progress.tasks[rpc_thread.task_id].description
 
     try:
@@ -3363,8 +3489,11 @@ def _run_threaded_pass(  # noqa: C901
             refresh=True,
         )
     finally:
-        if futures and counters["successful_batches"] == 0:
-            log.error("Aborting import: All processed batches failed.")
+        if futures and counters["batches_with_progress"] == 0:
+            # No batch imported anything (not even partially) -> the whole pass
+            # failed. A partial batch counts as progress, so a run of bundles each
+            # with one bad record but the rest imported does NOT abort here.
+            log.error("Aborting import: no batch imported any records.")
             rpc_thread.abort_flag = True
         # Use console.print instead of log.info because logging is suppressed
         # during progress display (suppress_console_handler)
@@ -3445,7 +3574,11 @@ def _run_grouped_pass(  # noqa: C901
 
     futures = {rpc_thread.spawn_thread(run_chain, [chain]) for chain in chains}
     aggregated = _new_aggregate()
-    counters = {"consecutive_failures": 0, "successful_batches": 0}
+    counters = {
+        "consecutive_failures": 0,
+        "successful_batches": 0,
+        "batches_with_progress": 0,
+    }
     original_description = rpc_thread.progress.tasks[rpc_thread.task_id].description
     chains_remaining = len(chains)
 
@@ -3484,8 +3617,11 @@ def _run_grouped_pass(  # noqa: C901
         rpc_thread.abort_flag = True
         rpc_thread.progress.console.print("[bold yellow]Aborted by user[/bold yellow]")
     finally:
-        if futures and counters["successful_batches"] == 0:
-            log.error("Aborting import: All processed batches failed.")
+        if futures and counters["batches_with_progress"] == 0:
+            # No batch imported anything (not even partially) -> the whole pass
+            # failed. A partial batch counts as progress, so a run of bundles each
+            # with one bad record but the rest imported does NOT abort here.
+            log.error("Aborting import: no batch imported any records.")
             rpc_thread.abort_flag = True
         rpc_thread.executor.shutdown(wait=True, cancel_futures=True)
         rpc_thread.progress.update(

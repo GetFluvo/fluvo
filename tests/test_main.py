@@ -178,6 +178,52 @@ def test_import_command_calls_runner(
         assert call_kwargs["model"] == "res.partner"
 
 
+@pytest.mark.parametrize(
+    ("args", "expected_size"),
+    [
+        # --o2m, no --size: the per-row default is replaced by the o2m default.
+        (["--o2m"], __main__.O2M_DEFAULT_BATCH_SIZE),
+        # --o2m with an explicit --size (even one equal to the row default): honoured.
+        (["--o2m", "--size", "500"], 500),
+        (["--o2m", "--size", "50"], 50),
+        # No --o2m: the row default is passed through untouched.
+        ([], 500),
+    ],
+)
+@patch("fluvo.__main__.run_import")
+def test_import_o2m_uses_a_smaller_default_size_only_when_unset(
+    mock_run_import: MagicMock,
+    runner: CliRunner,
+    args: list[str],
+    expected_size: int,
+) -> None:
+    """--o2m without an explicit --size uses the measured o2m default, not 500.
+
+    A per-row --size default would make one load() carry hundreds of whole parent
+    records. So an --o2m import that does not set --size falls back to a smaller
+    o2m default; an explicit --size (detected via click's parameter source) always
+    wins, and a non-o2m import is unaffected.
+    """
+    with runner.isolated_filesystem():
+        with open("conn.conf", "w") as f:
+            f.write("[Connection]")
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "import",
+                "--connection-file",
+                "conn.conf",
+                "--file",
+                "my.csv",
+                "--model",
+                "account.move",
+                *args,
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert mock_run_import.call_args.kwargs["batch_size"] == expected_size
+
+
 @patch("fluvo.__main__.run_import")
 def test_import_command_exits_nonzero_on_fatal_abort(
     mock_run_import: MagicMock, runner: CliRunner
