@@ -336,6 +336,24 @@ A common source of import failures, especially with large or complex data, is th
 
 > **Tip:** If your imports are failing with "timeout" or "connection closed" errors, the first thing you should try is reducing the `--size` value (e.g., from `1000` down to `200` or `100`).
 
+### `--size` with `--o2m`
+
+An `--o2m` import loads a parent record together with all of its lines as one unit — for example a journal entry with its move lines. In `--o2m` mode `--size` counts **parent records per `load()` call**, not rows, so one call carries that many whole records (each with its lines). Left unset, an `--o2m` import uses a smaller default (200 parent records) than a row-counted import, because the ordinary default would put far too many whole records into a single transaction.
+
+A measured rule of thumb for `--o2m`:
+
+- **Throughput flattens above a moderate batch size.** Raising `--size` past roughly a couple of hundred parent records per call buys no more speed — the round-trip overhead is already amortised — while it keeps making each transaction proportionally longer.
+- **A bigger batch is a longer single transaction.** The time for one `load()` call grows roughly in proportion to the number of parent records in it. A very large `--size` can push a single transaction past the Odoo server's `limit-time-real` (see above) or an intervening proxy's read timeout, which fails the whole batch. Keep `--size` modest so each transaction finishes well inside those limits.
+- **Parallelism scales per group, up to the server's worker count.** Combined with `--groupby journal_id` (see *Solving Concurrent Updates with `--groupby`* above), `--worker N` keeps each journal on one worker; the speed-up rises with `N` only up to the number of worker processes the Odoo server actually runs — beyond that the extra workers simply queue.
+
+> **Tip:** For `--o2m`, leave `--size` at its default and set `--worker` to match your server's worker count, grouped by journal. Raise `--size` only with a reason, and check that one transaction still finishes inside `limit-time-real`.
+
+### Re-running an import
+
+Re-running the same import on a database where the records already exist is **slower than the first run**, often noticeably, and each transaction takes longer. This is expected: it is the Odoo server's cost of **updating** existing records rather than creating them. On a re-run Fluvo sends the same payload, Odoo matches each record by its external id and rewrites it, and for journal entries that rewrite re-runs the balance and amount recomputations a fresh create only does once. Fluvo does no extra work on the re-run — it is not doing anything twice.
+
+If you are restarting an interrupted import and only want the records that are not yet loaded, use `--skip-existing`, which skips records whose external id already exists (in `--o2m` mode it keeps each skipped record's lines with it). Note that `--skip-unchanged` does **not** help an `--o2m` import: it has no per-line change detection for one-to-many records, so in `--o2m` mode it skips nothing and reloads every record.
+
 ---
 
 ## Adaptive Throttling (`--adaptive-throttle`)
