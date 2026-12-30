@@ -3334,6 +3334,19 @@ def mapgen_cmd(connection_file: Any = None, **kwargs: Any) -> None:
         )
         raise SystemExit(1) from exc
 
+    # Ask the server which required fields it fills with a default, so the draft
+    # does not claim a defaulted field (company_id and the like) will reject the
+    # row. If the call is unsupported, leave defaults unknown (phrased as "may").
+    required = [f for f, a in fields.items() if a.get("required") and f != "id"]
+    defaults: dict[str, Any] | None = None
+    if required:
+        try:
+            defaults = cast(
+                "dict[str, Any]", conn.get_model(model).default_get(required)
+            )
+        except Exception:  # default_get unsupported or errored: treat as unknown
+            defaults = None
+
     try:
         text, report = mapgen_lib.generate_mapping(
             columns,
@@ -3341,6 +3354,7 @@ def mapgen_cmd(connection_file: Any = None, **kwargs: Any) -> None:
             model=model,
             id_prefix=kwargs["id_prefix"],
             id_from=kwargs["id_from"],
+            defaults=defaults,
         )
     except ValueError as exc:
         _show_error_panel("Cannot generate a mapping", str(exc))
@@ -3377,15 +3391,23 @@ def _report_mapgen(
         f"complete, {len(report.ignored)} ignored, id from "
         f"'{report.id_from}'."
     )
+    if report.id_from_guessed:
+        console.print(
+            f"[yellow]No id-like column found; guessed '{report.id_from}' (the "
+            "first column) as the external-id key. Set --id-from if that is "
+            "wrong.[/yellow]"
+        )
     if report.relational:
         console.print(
             "[yellow]Set the external-id prefix on each relation before you load "
             "it.[/yellow]"
         )
     if report.missing_required:
+        qualifier = "" if report.defaults_known else " (defaults not checked)"
         console.print(
             f"[yellow]{len(report.missing_required)} required field(s) have no "
-            f"source column:[/yellow] {', '.join(report.missing_required)}"
+            f"source column and no default{qualifier}:[/yellow] "
+            f"{', '.join(report.missing_required)}"
         )
 
 
