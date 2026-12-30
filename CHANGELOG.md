@@ -7,6 +7,18 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ## [Unreleased]
 
+### Added
+
+- **Flow files accept `adopt` and `compare` steps.** A `flows.yml` step's `run:`
+  may now be `adopt` or `compare` as well as `import`/`export`/`write`/`migrate`/
+  `post`, so a whole domain — bind existing records with `adopt`, load with
+  `import`, reconcile with `compare` — is one flow instead of shell glue around
+  the CLI. A partial `adopt` (rows it cannot adopt land in `<stem>_adopt_fail.csv`)
+  counts as not-`ok` and drives `on_error` and the run exit code exactly like a
+  partial import, so a domain whose bindings went missing is never reported done.
+  `compare` exits non-zero in a flow only when the step sets `--fail-on-difference`,
+  which turns it into a reconciliation gate.
+
 ## [0.4.0] — 2026-12-29
 
 Adds `fluvo adopt --by-id`: when a scalar natural key cannot express the match —

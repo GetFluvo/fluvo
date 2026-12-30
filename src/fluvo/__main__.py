@@ -862,6 +862,15 @@ def _step_fail_file(command: str, with_: dict[str, Any]) -> str | None:
         # flow summary and drives on_error, like import and post (finding C).
         model_filename = str(with_["model"]).replace(".", "_")
         return str(Path(with_["filename"]).parent / f"{model_filename}_write_fail.csv")
+    if command == "adopt" and with_.get("filename"):
+        # `adopt` writes `<stem>_adopt_fail.csv` next to the source (adopt_cmd),
+        # where the stem is the source file without its extension. Rows it cannot
+        # adopt — an ambiguous key, a double claim, an id that already points
+        # elsewhere — land there, so a partial adopt drives on_error and the run
+        # exit code exactly like a partial import (#390), rather than reading `ok`
+        # while a domain's bindings silently went missing.
+        stem = os.path.splitext(str(with_["filename"]))[0]
+        return f"{stem}_adopt_fail.csv"
     if command == "post" and with_.get("file"):
         from .lib.actions.move_poster import post_fail_file_for
 

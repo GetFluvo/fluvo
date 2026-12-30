@@ -192,6 +192,24 @@ flows:
         parse_flow_file(_write(tmp_path, text))
 
 
+def test_adopt_and_compare_are_valid_step_commands(tmp_path: Path) -> None:
+    """`adopt` and `compare` are flow step types, so a domain is one flow (#2)."""
+    text = """
+version: 1
+flows:
+  - name: partners
+    steps:
+      - run: adopt
+        with: {model: res.partner, filename: bind.csv, by_id: true}
+      - run: import
+        with: {model: res.partner, filename: partners.csv}
+      - run: compare
+        with: {model: res.partner, against_connection: target.conf}
+"""
+    ff = parse_flow_file(_write(tmp_path, text))
+    assert [s.run for s in ff.flows[0].steps] == ["adopt", "import", "compare"]
+
+
 def test_with_must_be_mapping(tmp_path: Path) -> None:
     """`with` must be a mapping."""
     text = """
