@@ -35,6 +35,18 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   explicitly: deriving the due date is then the operator's deliberate choice.
   Preflight reports gain an `info` severity and count for such notes.
 
+### Fixed
+
+- **Every `fluvo import` ran again.** The new `--fail-on-partial` flag (above)
+  was left in the keyword arguments forwarded to the import worker, which does
+  not accept it, so every `fluvo import` — with or without the flag — aborted
+  with `run_import() got an unexpected keyword argument 'fail_on_partial'`
+  before any work began. The flag is now consumed before the worker call. A new
+  test drives the real import worker (no mock) so a future option that is not
+  handled fails the suite, and a companion check guards every command that
+  forwards its options to a worker this way. Only unreleased code was affected;
+  no tagged release shipped the regression.
+
 ## [0.5.0] — 2026-12-30
 
 ### Added
