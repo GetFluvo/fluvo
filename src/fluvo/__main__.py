@@ -3412,7 +3412,7 @@ def _report_mapgen(
 
 
 @cli.command(name="mapcheck")
-@_connection_options()
+@_connection_options(required=False)
 @click.option(
     "--protocol",
     type=click.Choice(
@@ -3444,6 +3444,13 @@ def _report_mapgen(
     default=False,
     help="Treat warnings as errors (exit non-zero), for a CI gate.",
 )
+@click.option(
+    "--offline",
+    is_flag=True,
+    default=False,
+    help="Check structure and source fit only, without a connection to the "
+    "target model. Useful in CI where no Odoo is reachable.",
+)
 def mapcheck_cmd(connection_file: Any = None, **kwargs: Any) -> None:
     """Validate a mapping against its source file and the target model.
 
@@ -3452,20 +3459,16 @@ def mapcheck_cmd(connection_file: Any = None, **kwargs: Any) -> None:
     column is left neither mapped nor ignored, the id key is never empty, an
     `error` substitution covers every value); and its fit to the target model
     (every field written exists and is writable, and required fields are either
-    mapped or server-defaulted). Exits non-zero on any error — or, with
-    `--strict`, on any warning too — so a flow or CI step can gate on it.
+    mapped or server-defaulted). `--offline` skips the target seam so no
+    connection is needed. Exits non-zero on any error — or, with `--strict`, on
+    any warning too — so a flow or CI step can gate on it.
     """
     import polars as pl
 
-    from .lib.conf_lib import get_connection_from_config, get_connection_from_dict
     from .lib.core import InputError
     from .lib.flow import FlowError, _load_mapping_file
     from .lib.internal.ui import _show_error_panel
-    from .lib.mapping import (
-        parse_mapping,
-        validate_against_source,
-        validate_against_target,
-    )
+    from .lib.mapping import parse_mapping, validate_against_source
 
     try:
         raw = _load_mapping_file(kwargs["mapping_file"], "mapcheck")
@@ -3486,12 +3489,55 @@ def mapcheck_cmd(connection_file: Any = None, **kwargs: Any) -> None:
         raise SystemExit(1) from exc
 
     errors: list[str] = []
+    warnings: list[str] = []
     try:
         validate_against_source(spec, source)
     except InputError as exc:
         errors.append(str(exc))
 
-    config = _compose_protocol(connection_file, kwargs["protocol"])
+    if kwargs["offline"]:
+        _report_mapcheck(spec.model, errors, warnings, offline=True)
+        if errors or (warnings and kwargs["strict"]):
+            raise SystemExit(1)
+        return
+
+    if connection_file is None:
+        raise click.UsageError(
+            "mapcheck needs a connection to check the target model. Pass "
+            "--connection-file/--connection, or --offline to skip that seam."
+        )
+    target_errors, target_warnings = _mapcheck_target(
+        connection_file, kwargs["protocol"], spec
+    )
+    errors.extend(target_errors)
+    warnings.extend(target_warnings)
+
+    _report_mapcheck(spec.model, errors, warnings)
+    if errors or (warnings and kwargs["strict"]):
+        raise SystemExit(1)
+
+
+def _mapcheck_target(
+    connection_file: Any, protocol: str | None, spec: "MappingSpec"
+) -> tuple[list[str], list[str]]:
+    """Validate a mapping against the target model over a connection.
+
+    Args:
+        connection_file: The resolved connection config (path or dict).
+        protocol: The ``--protocol`` override, if any.
+        spec: The parsed mapping.
+
+    Returns:
+        tuple[list[str], list[str]]: The target errors and warnings.
+
+    Raises:
+        SystemExit: If the model's fields cannot be read over the connection.
+    """
+    from .lib.conf_lib import get_connection_from_config, get_connection_from_dict
+    from .lib.internal.ui import _show_error_panel
+    from .lib.mapping import validate_against_target
+
+    config = _compose_protocol(connection_file, protocol)
     conn = (
         get_connection_from_dict(config)
         if isinstance(config, dict)
@@ -3512,26 +3558,23 @@ def mapcheck_cmd(connection_file: Any = None, **kwargs: Any) -> None:
     defaulted: frozenset[str] = frozenset()
     if required:
         try:
-            defaults = conn.get_model(spec.model).default_get(required)
-            defaulted = frozenset(defaults)
+            defaulted = frozenset(conn.get_model(spec.model).default_get(required))
         except Exception:  # default_get unsupported: warn about every required
             defaulted = frozenset()
 
-    target_errors, warnings = validate_against_target(spec, fields, defaulted=defaulted)
-    errors.extend(target_errors)
-
-    _report_mapcheck(spec.model, errors, warnings)
-    if errors or (warnings and kwargs["strict"]):
-        raise SystemExit(1)
+    return validate_against_target(spec, fields, defaulted=defaulted)
 
 
-def _report_mapcheck(model: str, errors: list[str], warnings: list[str]) -> None:
+def _report_mapcheck(
+    model: str, errors: list[str], warnings: list[str], *, offline: bool = False
+) -> None:
     """Print the mapcheck result: errors, warnings, and a verdict line.
 
     Args:
         model: The target model (for the verdict line).
         errors: Fatal problems (empty means the mapping can be imported).
         warnings: Non-fatal problems worth a look.
+        offline: Whether the target seam was skipped (no connection).
     """
     from rich.console import Console
 
@@ -3540,14 +3583,15 @@ def _report_mapcheck(model: str, errors: list[str], warnings: list[str]) -> None
         console.print(f"[yellow]warning:[/yellow] {warning}")
     for error in errors:
         console.print(f"[red]error:[/red] {error}")
+    scope = " (offline: structure and source only)" if offline else ""
     if errors:
         console.print(
-            f"[bold red]mapcheck failed[/bold red] for '{model}': "
+            f"[bold red]mapcheck failed[/bold red] for '{model}'{scope}: "
             f"{len(errors)} error(s), {len(warnings)} warning(s)."
         )
     else:
         console.print(
-            f"[bold green]mapcheck passed[/bold green] for '{model}'"
+            f"[bold green]mapcheck passed[/bold green] for '{model}'{scope}"
             + (f" with {len(warnings)} warning(s)." if warnings else ".")
         )
 

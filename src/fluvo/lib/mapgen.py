@@ -29,6 +29,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from .mapping import field_writability
+
 #: Odoo field types a plain ``copy`` can carry to the import unchanged.
 _SCALAR_TYPES = frozenset(
     {
@@ -194,22 +196,15 @@ def _choose_id_from(columns: list[str], id_from: str | None) -> tuple[str, bool]
     return columns[0], True
 
 
-def _is_writable(attrs: dict[str, object]) -> bool:
-    """Whether an import can set this field (stored and not read-only).
-
-    Args:
-        attrs: The field's ``fields_get`` attributes.
-
-    Returns:
-        bool: False for a computed/related non-stored field or a read-only one.
-    """
-    return attrs.get("store", True) is not False and attrs.get("readonly") is not True
-
-
 def _classify_match(
     col: str, match: str, attrs: dict[str, object], id_prefix: str
 ) -> tuple[str, str]:
     """Decide the rule for a source column matched to a field.
+
+    A relation is written as ``<field>/id`` (not ``<field>``), so Odoo resolves
+    the value as an external id rather than importing it as a name. A field that
+    is read-only but stored is still importable (via RPC); only a computed field
+    with no inverse is dropped.
 
     Args:
         col: The source column name.
@@ -223,20 +218,29 @@ def _classify_match(
         note explaining why).
     """
     ftype = str(attrs.get("type", ""))
-    if not _is_writable(attrs):
-        return "ignore", f"field '{match}' is computed/read-only; not writable"
+    state = field_writability(attrs)
+    if state == "blocked":
+        return "ignore", f"field '{match}' is computed with no inverse; not writable"
+    warn = (
+        "; read-only but stored (importable via RPC)"
+        if state == "readonly_warn"
+        else ""
+    )
     if ftype in _XMLID_TYPES:
         relation = str(attrs.get("relation", "") or "")
         note = f"{ftype} -> {relation}; set the prefix of the related external ids"
         line = (
-            f"  {_yaml_scalar(match)}: {{xmlid: {{prefix: {id_prefix}, "
-            f"from: {_yaml_scalar(col)}}}}}  # {note}"
+            f"  {match}/id: {{xmlid: {{prefix: {id_prefix}, "
+            f"from: {_yaml_scalar(col)}}}}}  # {note}{warn}"
         )
         return "xmlid", line
     if ftype == "one2many":
         return "ignore", f"field '{match}' is one2many; rarely maps from one column"
     if ftype in _SCALAR_TYPES:
-        return "copy", f"  {_yaml_scalar(match)}: {_yaml_scalar(col)}  # copy ({ftype})"
+        return (
+            "copy",
+            f"  {_yaml_scalar(match)}: {_yaml_scalar(col)}  # copy ({ftype}){warn}",
+        )
     return "ignore", f"field '{match}' is {ftype}; needs a dedicated rule"
 
 
