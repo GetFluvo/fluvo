@@ -136,6 +136,16 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   flows yet (for example an audit-file-only setup) still has a valid `flows.yml`;
   running it executes no step and exits 0. A missing or non-list `flows`, or a
   bare `flows:` (null), is still rejected.
+- **The `--summary-json` `mapping_sets` entries are now self-describing and leak
+  no absolute paths.** A sidecar set's `label` is the path *as written* in the
+  mapping (relative stays relative), not the absolute resolved path, so a shared
+  run summary does not expose a client directory. Each entry also carries the
+  `key`/`value` columns and `match` mode, since the same file read on different
+  columns or match mode is a different effective table (and is now listed
+  separately, where before the content hash alone would collapse them). The block
+  lists the sets *declared* by the selected steps — a step an abort kept from
+  running still contributes its declared sets — so the docs say "declared", not
+  "used".
 
 ### Fixed
 
