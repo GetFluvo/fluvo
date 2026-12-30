@@ -178,12 +178,22 @@ def test_import_command_calls_runner(
         assert call_kwargs["model"] == "res.partner"
 
 
+def test_o2m_default_batch_size_is_one_parent_per_load() -> None:
+    """Without --size, --o2m loads one parent per call (0.5.0 behaviour).
+
+    Bundling several parents per load() is opt-in via an explicit --size while the
+    no-groupby bundle regression is investigated, so the default must be 1.
+    """
+    assert __main__.O2M_DEFAULT_BATCH_SIZE == 1
+
+
 @pytest.mark.parametrize(
     ("args", "expected_size"),
     [
-        # --o2m, no --size: the per-row default is replaced by the o2m default.
+        # --o2m, no --size: falls back to one parent per load() (the 0.5.0 default).
         (["--o2m"], __main__.O2M_DEFAULT_BATCH_SIZE),
-        # --o2m with an explicit --size (even one equal to the row default): honoured.
+        # --o2m with an explicit --size (even one equal to the row default): honoured,
+        # and bundles that many parents per call.
         (["--o2m", "--size", "500"], 500),
         (["--o2m", "--size", "50"], 50),
         # No --o2m: the row default is passed through untouched.
@@ -191,18 +201,18 @@ def test_import_command_calls_runner(
     ],
 )
 @patch("fluvo.__main__.run_import")
-def test_import_o2m_uses_a_smaller_default_size_only_when_unset(
+def test_import_o2m_defaults_to_one_parent_per_load_unless_size_set(
     mock_run_import: MagicMock,
     runner: CliRunner,
     args: list[str],
     expected_size: int,
 ) -> None:
-    """--o2m without an explicit --size uses the measured o2m default, not 500.
+    """--o2m without an explicit --size loads one parent per call, not the row 500.
 
     A per-row --size default would make one load() carry hundreds of whole parent
-    records. So an --o2m import that does not set --size falls back to a smaller
-    o2m default; an explicit --size (detected via click's parameter source) always
-    wins, and a non-o2m import is unaffected.
+    records. So an --o2m import that does not set --size falls back to one parent
+    per load() (bundling is opt-in); an explicit --size (detected via click's
+    parameter source) always wins, and a non-o2m import is unaffected.
     """
     with runner.isolated_filesystem():
         with open("conn.conf", "w") as f:

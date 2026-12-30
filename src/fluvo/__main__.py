@@ -44,11 +44,13 @@ from .workflow_runner import run_invoice_v9_workflow
 from .writer import run_write
 
 #: Parent records per ``load()`` for an ``--o2m`` import when ``--size`` is left at
-#: its default. The per-row ``--size`` default is far too many whole parent records
-#: for one atomic load(); this smaller value keeps the transaction, its duration and
-#: the memory per call modest. Provisional pending a 50/200/1000 measurement; an
-#: explicit ``--size`` always overrides it.
-O2M_DEFAULT_BATCH_SIZE = 200
+#: its default: one, i.e. a single parent (with its lines) per call, the historical
+#: 0.5.0 behaviour. Bundling several parents per load() is faster but, without
+#: ``--groupby``, a bundle spanning several journals was measured to fail and slow a
+#: real account.move import, so bundling is opt-in via an explicit ``--size`` while
+#: that is investigated. The per-row ``--size`` default is far too many whole parent
+#: records for one atomic load(), so it is never used as the o2m default.
+O2M_DEFAULT_BATCH_SIZE = 1
 
 
 def _parse_resolve_relation_specs(specs: tuple[str, ...]) -> list[dict[str, Any]]:
@@ -2520,7 +2522,8 @@ def vat_validate_cmd(
     type=int,
     help="Records per load() call. With --o2m this counts parent records (e.g. "
     "journal entries), keeping each parent's lines with it; without --o2m it "
-    "counts rows. Left unset with --o2m, a smaller measured default is used.",
+    "counts rows. Left unset with --o2m, one parent is loaded per call; pass a "
+    "value to bundle several parents per call.",
 )
 @click.option(
     "--delay",
@@ -3044,20 +3047,21 @@ def import_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
     fail_on_partial = kwargs.pop("fail_on_partial", False)
 
     # --size is a per-row default; an --o2m import loads whole parent records, so
-    # that default would make one load() carry hundreds of parents — a large jump
-    # in transaction size, call duration and memory from the historical one-record
-    # o2m load(). When --o2m is set and --size was left at its default, use a
-    # smaller measured default tuned for o2m instead. An explicit --size always
-    # wins (detected via click's parameter source, so a value equal to the default
-    # typed on purpose is still honoured).
+    # that default would make one load() carry hundreds of parents. When --o2m is
+    # set and --size was left at its default, fall back to one parent per load()
+    # (O2M_DEFAULT_BATCH_SIZE), the historical 0.5.0 behaviour: bundling several
+    # parents per call is opt-in via an explicit --size while the no-groupby bundle
+    # regression is investigated. An explicit --size always wins (detected via
+    # click's parameter source, so a value equal to the default typed on purpose is
+    # still honoured and does bundle).
     if kwargs.get("o2m"):
         ctx = click.get_current_context(silent=True)
         source = ctx.get_parameter_source("batch_size") if ctx is not None else None
         if source == click.core.ParameterSource.DEFAULT:
             kwargs["batch_size"] = O2M_DEFAULT_BATCH_SIZE
             log.info(
-                "--o2m without an explicit --size: using the o2m default batch "
-                f"size of {O2M_DEFAULT_BATCH_SIZE} parent records per load()."
+                "--o2m without an explicit --size: loading one parent record per "
+                "load(). Pass --size to bundle several parents per call."
             )
 
     # Handle --sudo flag: temporarily disable record rules for the model

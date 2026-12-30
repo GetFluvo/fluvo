@@ -338,7 +338,7 @@ A common source of import failures, especially with large or complex data, is th
 
 ### `--size` with `--o2m`
 
-An `--o2m` import loads a parent record together with all of its lines as one unit — for example a journal entry with its move lines. In `--o2m` mode `--size` counts **parent records per `load()` call**, not rows, so one call carries that many whole records (each with its lines). Left unset, an `--o2m` import uses a smaller default (200 parent records) than a row-counted import, because the ordinary default would put far too many whole records into a single transaction.
+An `--o2m` import loads a parent record together with all of its lines as one unit — for example a journal entry with its move lines. By default it loads **one parent per `load()` call**. Passing `--size` bundles that many **parent records** per call (never splitting a record across calls), so a run issues far fewer, larger `load()` calls. Bundling is opt-in because, without `--groupby`, a bundle that spans several journals was measured to fail and slow a real `account.move` import; pair `--size` with `--groupby journal_id` (see below) so each bundle stays within one journal.
 
 A measured rule of thumb for `--o2m`:
 
@@ -346,7 +346,7 @@ A measured rule of thumb for `--o2m`:
 - **A bigger batch is a longer single transaction.** The time for one `load()` call grows roughly in proportion to the number of parent records in it. A very large `--size` can push a single transaction past the Odoo server's `limit-time-real` (see above) or an intervening proxy's read timeout, which fails the whole batch. Keep `--size` modest so each transaction finishes well inside those limits.
 - **Parallelism scales per group, up to the server's worker count.** Combined with `--groupby journal_id` (see *Solving Concurrent Updates with `--groupby`* above), `--worker N` keeps each journal on one worker; the speed-up rises with `N` only up to the number of worker processes the Odoo server actually runs — beyond that the extra workers simply queue.
 
-> **Tip:** For `--o2m`, leave `--size` at its default and set `--worker` to match your server's worker count, grouped by journal. Raise `--size` only with a reason, and check that one transaction still finishes inside `limit-time-real`.
+> **Tip:** To speed up a large `--o2m` import, pass `--size` **together with** `--groupby journal_id` and set `--worker` to match your server's worker count. Keep `--size` modest (a couple of hundred) so one transaction finishes inside `limit-time-real`. Without `--groupby`, leave `--size` unset (one parent per call) until the no-groupby bundle regression is resolved.
 
 ### Re-running an import
 
