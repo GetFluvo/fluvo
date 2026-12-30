@@ -95,6 +95,12 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Changed
 
+- **The audit-file route now documents where rejected rows land.** The generated
+  `flows.yml` header, the `auditfile stage` help, and the audit-file guide all
+  state the fail-file path (`<out>/<connection-stem>/<csv-stem>_<model>_fail.csv`)
+  and point at the `--summary-json` `fail_file`/`fail_rows` fields, since a fail
+  file is always written (header-only when nothing failed) and its mere presence
+  means nothing. No behaviour changed beyond the generated header text.
 - **BREAKING: the flow runner exits `3` when a step rejected rows and no command
   failed, where it exited `1` before.** Exit `0` still means every step
   converged. Exit `3` means no step's command failed but at least one step

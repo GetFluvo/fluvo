@@ -120,6 +120,18 @@ def test_full_history_has_no_open_invoices_step(tmp_path: Path) -> None:
     assert (out / "flows.yml").read_text().count("account.move") == 1
 
 
+def test_flows_header_documents_the_fail_file_path(tmp_path: Path) -> None:
+    """The generated flows.yml header names where rejected rows land."""
+    out = tmp_path / "stage"
+    stage(_ledger(tmp_path, "3.2"), str(out), allow_warnings=True)
+    header = (out / "flows.yml").read_text()
+    # The fail-file path pattern and the summary-json pointer are both stated,
+    # so a reader never has to guess the path or count CSV rows by hand.
+    assert "<connection-stem>/<csv-stem>_<model>_fail.csv" in header
+    assert "fail_rows" in header
+    assert "--summary-json" in header
+
+
 def test_cutover_writes_open_items(tmp_path: Path) -> None:
     """Cutover staging records at least one open item."""
     out = tmp_path / "stage"
