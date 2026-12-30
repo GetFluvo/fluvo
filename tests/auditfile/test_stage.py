@@ -182,6 +182,31 @@ def test_flows_connection_default_is_relative_when_under_stage(tmp_path: Path) -
     assert str(out.resolve()) not in flows
 
 
+def test_flows_carry_import_tuning_when_requested(tmp_path: Path) -> None:
+    """--import-worker / --import-batch-size land on every generated import step."""
+    out = tmp_path / "stage"
+    stage(
+        _ledger(tmp_path, "3.2"),
+        str(out),
+        allow_warnings=True,
+        import_worker=2,
+        import_batch_size=500,
+    )
+    flows = (out / "flows.yml").read_text()
+    # One per import step; there is more than one staged model.
+    assert flows.count("worker: 2") >= 2
+    assert flows.count("batch_size: 500") >= 2
+
+
+def test_flows_omit_import_tuning_by_default(tmp_path: Path) -> None:
+    """Without the knobs the generated flow carries no worker/batch_size."""
+    out = tmp_path / "stage"
+    stage(_ledger(tmp_path, "3.2"), str(out), allow_warnings=True)
+    flows = (out / "flows.yml").read_text()
+    assert "worker:" not in flows
+    assert "batch_size:" not in flows
+
+
 def test_cutover_writes_open_items(tmp_path: Path) -> None:
     """Cutover staging records at least one open item."""
     out = tmp_path / "stage"
