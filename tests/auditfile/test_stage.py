@@ -237,6 +237,26 @@ def test_single_worker_move_step_is_not_grouped(tmp_path: Path) -> None:
     assert "worker: 2" not in flows and "worker: 4" not in flows
 
 
+def test_move_groupby_column_matches_the_staged_csv_headers(tmp_path: Path) -> None:
+    """The hard-coded move-grouping column is a real header in the staged CSVs.
+
+    The generated parallel move step groups by ``_MOVE_JOURNAL_GROUPBY``; if the
+    stage ever renames the journal column, that groupby would point at a column
+    the moves/open_invoices CSV no longer has (and the import would then yield no
+    batches at all). Read the actual headers so a rename fails here instead.
+    """
+    from fluvo.auditfile.stage import _CSV_SEP, _MOVE_JOURNAL_GROUPBY
+
+    out = tmp_path / "stage"
+    stage(_ledger(tmp_path, "3.2"), str(out), allow_warnings=True)
+    for csv_name in ("moves.csv", "open_invoices.csv"):
+        header = (out / csv_name).read_text().splitlines()[0].split(_CSV_SEP)
+        assert _MOVE_JOURNAL_GROUPBY in header, (
+            f"{csv_name} header {header} lacks the grouping column "
+            f"{_MOVE_JOURNAL_GROUPBY!r}"
+        )
+
+
 def test_flows_omit_import_tuning_by_default(tmp_path: Path) -> None:
     """Without the knobs the generated flow carries no worker/batch_size."""
     out = tmp_path / "stage"
