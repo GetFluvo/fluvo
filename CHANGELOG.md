@@ -18,6 +18,16 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   partial import, so a domain whose bindings went missing is never reported done.
   `compare` exits non-zero in a flow only when the step sets `--fail-on-difference`,
   which turns it into a reconciliation gate.
+- **`--summary-json` writes a machine-readable summary of a flow run.** Point the
+  flow runner at a path (`fluvo --flow-file flows.yml --summary-json run.json`)
+  and it records each step's flow, id, command, status (`ok`/`partial`/`failed`),
+  fail file and failed-row count, plus the run totals and overall verdict. The
+  summary is written even when a step fails and the run aborts, so a
+  reconciliation report has a per-step record to read instead of parsing the
+  console output of a run that stopped early. A previous run's report is cleared
+  before the runner starts and the file is written atomically, so a reader never
+  sees a stale or half-written summary. The JSON carries a
+  `"schema": "fluvo.flow-summary/1"` tag and the fluvo version that produced it.
 
 ### Fixed
 

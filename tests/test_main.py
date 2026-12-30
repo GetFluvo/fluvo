@@ -29,7 +29,9 @@ def test_project_mode_with_explicit_flow_file(
             f.write("flow: content")
         result = runner.invoke(__main__.cli, ["--flow-file", "test_flow.yml"])
         assert result.exit_code == 0
-        mock_run_flow.assert_called_once_with("test_flow.yml", None, {}, dry_run=False)
+        mock_run_flow.assert_called_once_with(
+            "test_flow.yml", None, {}, dry_run=False, summary_json=None
+        )
 
 
 @patch("fluvo.__main__.run_project_flow")
@@ -42,7 +44,9 @@ def test_project_mode_with_default_flow_file(
             f.write("default flow")
         result = runner.invoke(__main__.cli)
         assert result.exit_code == 0
-        mock_run_flow.assert_called_once_with("flows.yml", None, {}, dry_run=False)
+        mock_run_flow.assert_called_once_with(
+            "flows.yml", None, {}, dry_run=False, summary_json=None
+        )
 
 
 def test_shows_help_when_no_command_or_flow_file(runner: CliRunner) -> None:
@@ -2404,6 +2408,89 @@ def test_render_flow_summary_lists_fail_files(
     assert "failed" in out.lower()
     # The partial step (ok exit, failed rows) is marked PARTIAL, not ok.
     assert "partial" in out.lower()
+
+
+def test_write_run_summary_json_records_every_step(tmp_path: "Path") -> None:
+    """The JSON run summary captures per-step status, fail files and totals."""
+    import json as _json
+
+    from fluvo.lib.flow_runner import StepOutcome, StepResult
+
+    results = [
+        StepResult(
+            "partners",
+            "adopt-1",
+            "adopt",
+            StepOutcome(ok=True, fail_file="bind_adopt_fail.csv", fail_rows=2),
+        ),
+        StepResult("partners", "load", "import", StepOutcome(ok=True)),
+        StepResult(
+            "partners", "check", "compare", StepOutcome(ok=False, error="exit 1")
+        ),
+    ]
+    out = tmp_path / "summary.json"
+    __main__._write_run_summary_json(str(out), results, aborted=True)
+    data = _json.loads(out.read_text())
+
+    assert data["schema"] == "fluvo.flow-summary/1"
+    assert data["aborted"] is True
+    assert data["ok"] is False  # a partial and a failed step
+    assert data["totals"] == {
+        "steps": 3,
+        "ok": 1,
+        "partial": 1,
+        "failed": 1,
+        "fail_rows": 2,
+    }
+    first = data["steps"][0]
+    assert first["command"] == "adopt"
+    assert first["status"] == "partial"
+    assert first["fail_file"] == "bind_adopt_fail.csv"
+    assert first["fail_rows"] == 2
+
+
+@patch("fluvo.__main__._run_flow_step")
+def test_summary_json_is_written_even_when_a_step_fails(
+    mock_step: MagicMock, runner: CliRunner, tmp_path: "Path"
+) -> None:
+    """--summary-json leaves an artifact behind even when the run exits non-zero."""
+    import json as _json
+
+    from fluvo.lib.flow_runner import StepOutcome
+
+    mock_step.return_value = StepOutcome(ok=False, error="boom")
+    with runner.isolated_filesystem(temp_dir=tmp_path):
+        with open("flows.yml", "w") as f:
+            f.write(_DRY_RUN_FLOW)
+        result = runner.invoke(
+            __main__.cli,
+            ["--flow-file", "flows.yml", "--summary-json", "summary.json"],
+        )
+        assert result.exit_code == 1  # the step failed
+        summary = Path("summary.json")
+        assert summary.exists()  # but the summary was still written
+        data = _json.loads(summary.read_text())
+    assert data["ok"] is False
+    assert data["totals"]["failed"] == 1
+
+
+def test_summary_json_from_a_previous_run_is_cleared_on_an_early_exit(
+    runner: CliRunner, tmp_path: "Path"
+) -> None:
+    """A stale `ok: true` report never survives an invalid-flow-file early exit."""
+    with runner.isolated_filesystem(temp_dir=tmp_path):
+        stale = Path("summary.json")
+        stale.write_text('{"ok": true, "note": "from a previous, successful run"}\n')
+        with open("flows.yml", "w") as f:
+            f.write("version: 1\nflows: not-a-list\n")  # invalid: flows must be a list
+        result = runner.invoke(
+            __main__.cli,
+            ["--flow-file", "flows.yml", "--summary-json", "summary.json"],
+        )
+        assert result.exit_code == 1  # the flow file is invalid
+        # The stale report is gone, so a reconciliation step cannot read the old
+        # `ok: true` for a run that never started.
+        assert not stale.exists()
 
 
 _DRY_RUN_FLOW = """

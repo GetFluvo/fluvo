@@ -1005,11 +1005,70 @@ def _render_dry_run(flow_file: "FlowFile", flows: "list[Flow]") -> None:
     )
 
 
+def _write_run_summary_json(
+    path: str, results: list[StepResult], aborted: bool
+) -> None:
+    """Write a machine-readable JSON summary of a flow run.
+
+    The summary is written even when the run aborts, so a reconciliation report
+    always has a per-step record (rows that failed, and where) rather than having
+    to parse the console output of a run that stopped early.
+
+    Args:
+        path: Destination path for the JSON file.
+        results: The step results from the run.
+        aborted: Whether an ``on_error: abort`` stopped the run early.
+    """
+    import tempfile
+
+    steps = [
+        {
+            "flow": r.flow,
+            "step": r.step_id,
+            "command": r.command,
+            "status": r.outcome.status,
+            "fail_file": r.outcome.fail_file,
+            "fail_rows": r.outcome.fail_rows,
+            "error": r.outcome.error,
+        }
+        for r in results
+    ]
+    totals = {
+        "steps": len(results),
+        "ok": sum(1 for r in results if r.outcome.status == "ok"),
+        "partial": sum(1 for r in results if r.outcome.status == "partial"),
+        "failed": sum(1 for r in results if r.outcome.status == "failed"),
+        "fail_rows": sum(r.outcome.fail_rows for r in results),
+    }
+    summary = {
+        "schema": "fluvo.flow-summary/1",
+        "fluvo_version": get_version("fluvo"),
+        "ok": not any(not r.outcome.succeeded for r in results),
+        "aborted": aborted,
+        "totals": totals,
+        "steps": steps,
+    }
+    # Write to a sibling temp file and rename, so a reader (a reconciliation step)
+    # never sees a half-written summary.
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".fluvo_summary_", suffix=".json", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(summary, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(tmp, path)
+    finally:
+        # A successful replace renamed tmp away; anything left is a failed write.
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 def run_project_flow(
     flow_file: str,
     flow_names: list[str] | None,
     cli_vars: dict[str, str],
     dry_run: bool = False,
+    summary_json: str | None = None,
 ) -> None:
     """Parse, validate, and execute a ``flows.yml`` (#251).
 
@@ -1018,6 +1077,8 @@ def run_project_flow(
         flow_names: Flow names to run (from ``--run``), or ``None`` for all.
         cli_vars: Variable overrides from ``--var``.
         dry_run: When True, print the resolved plan and execute nothing.
+        summary_json: When given, write a machine-readable JSON run summary to
+            this path, even when the run aborts (``--summary-json``).
 
     Raises:
         SystemExit: with code 1 if the file is invalid or any step failed.
@@ -1051,6 +1112,8 @@ def run_project_flow(
     )
     results, aborted = run_flows(flows, _run_flow_step)
     _render_flow_summary(results, aborted)
+    if summary_json:
+        _write_run_summary_json(summary_json, results, aborted)
     if any_failed(results):
         raise SystemExit(1)
 
@@ -1095,6 +1158,14 @@ def run_project_flow(
     help="Print the fully-resolved flow plan (the exact command per step) and "
     "exit without executing anything.",
 )
+@click.option(
+    "--summary-json",
+    type=click.Path(dir_okay=False),
+    default=None,
+    help="Write a machine-readable JSON summary of the run (per-step status, "
+    "fail files and row counts, and the overall verdict) to this path. It is "
+    "written even when the run aborts, so a reconciliation report always has it.",
+)
 @click.pass_context
 def cli(
     ctx: click.Context,
@@ -1104,6 +1175,7 @@ def cli(
     flow_name: str | None,
     cli_vars: tuple[str, ...],
     dry_run: bool,
+    summary_json: str | None,
 ) -> None:
     """Fluvo: A tool for importing, exporting, and processing data."""
     setup_logging(verbose, log_file)
@@ -1111,6 +1183,16 @@ def cli(
     # If a subcommand is invoked, it's Single-Action mode. Let it proceed.
     if ctx.invoked_subcommand is not None:
         return
+
+    # Clear any summary file from a previous run up front, so an early exit — an
+    # invalid flow file, a bad --var, an unknown --run, or --dry-run — never
+    # leaves a stale `ok: true` report for a reconciliation step to misread. A
+    # real run writes a fresh one at the end.
+    if summary_json and os.path.exists(summary_json):
+        try:
+            os.remove(summary_json)
+        except OSError as exc:  # pragma: no cover - best-effort cleanup
+            log.debug(f"Could not remove stale summary file {summary_json}: {exc}")
 
     # --- Project Mode Logic ---
     effective_flow_file = flow_file
@@ -1140,7 +1222,13 @@ def cli(
     flow_names = (
         [n.strip() for n in flow_name.split(",") if n.strip()] if flow_name else None
     )
-    run_project_flow(effective_flow_file, flow_names, parsed_vars, dry_run=dry_run)
+    run_project_flow(
+        effective_flow_file,
+        flow_names,
+        parsed_vars,
+        dry_run=dry_run,
+        summary_json=summary_json,
+    )
 
 
 # --- Module Management Command Group ---
