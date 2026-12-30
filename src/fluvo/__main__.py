@@ -2970,6 +2970,12 @@ def import_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
         )
         move_date = None
 
+    # Pop --fail-on-partial out of kwargs before the run_import(**kwargs) calls
+    # below: it is a CLI-only strict-exit flag that run_import does not accept, so
+    # leaving it in kwargs makes every `fluvo import` raise "unexpected keyword
+    # argument 'fail_on_partial'". It is consumed once, after the import, below.
+    fail_on_partial = kwargs.pop("fail_on_partial", False)
+
     # Handle --sudo flag: temporarily disable record rules for the model
     sudo = kwargs.pop("sudo", False)
     import_result: dict[str, int] | None = None
@@ -3146,7 +3152,7 @@ def import_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
     # so "partial" means one thing. A clean run truncates its own fail file to a
     # header first (_setup_fail_file opens it "w"), so a stale file from an earlier
     # failed run never counts here.
-    if kwargs.get("fail_on_partial"):
+    if fail_on_partial:
         # Resolve the model the same way run_import does (explicit or inferred from
         # the filename) so the fail-file path matches the one the import wrote. We
         # only reach here when the import returned a dict, so the model resolved.
