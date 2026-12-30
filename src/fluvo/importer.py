@@ -708,6 +708,38 @@ def _run_preflight_checks(
     return True
 
 
+#: Journal-entry models whose rows contend on database locks under concurrent
+#: writes, so a parallel import tends to bounce a large share of rows to the fail
+#: file (recoverable with --fail, but slow and noisy). The --worker guard warns.
+_LOCK_CONTENDED_MODELS = {"account.move", "account.move.line"}
+
+
+def _lock_contended_worker_warning(model: str, effective_worker: int) -> str | None:
+    """Warn when a lock-contended model is imported with more than one worker.
+
+    Journal-entry models contend on database locks under concurrent writes, so a
+    parallel import of them tends to bounce a large share of rows to the fail
+    file. Those rows are not lost — they are written to the fail file and
+    recoverable with ``--fail`` — but the run is slow and noisy, so this names the
+    cheaper fix. Returns ``None`` when no warning applies.
+
+    Args:
+        model: The target Odoo model.
+        effective_worker: The worker count actually in play (1 under ``--fail``).
+
+    Returns:
+        str | None: The warning text, or ``None`` when it does not apply.
+    """
+    if model not in _LOCK_CONTENDED_MODELS or effective_worker <= 1:
+        return None
+    return (
+        f"--worker is {effective_worker} for {model}. Concurrent writes to "
+        f"journal entries contend on database locks, so many rows tend to fail "
+        f"and land in the fail file (recover them with --fail). This is slower "
+        f"and noisier than it looks; consider --worker 1 for {model}."
+    )
+
+
 def run_import(  # noqa: C901
     config: str | dict[str, Any],
     filename: str,
@@ -799,6 +831,14 @@ def run_import(  # noqa: C901
             f"than the server can serve tends to produce timeouts and failed writes; "
             f"consider --worker {server_workers} or lower."
         )
+
+    # --worker guard, part 4: journal-entry models contend on database
+    # locks under concurrent writes. The rows are not lost (they land in the fail
+    # file, recoverable with --fail), so this warns rather than refuses. --fail
+    # mode is single-connection, so effective_worker is 1 on a recovery run.
+    lock_warning = _lock_contended_worker_warning(model, effective_worker)
+    if lock_warning:
+        log.warning(lock_warning)
 
     # The fail file is named after the *user's* input, not the internal temp CSV
     # that a .parquet or reviewed-fix source is converted to below. Capture the
