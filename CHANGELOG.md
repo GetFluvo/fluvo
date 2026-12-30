@@ -232,9 +232,13 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 - **`--skip-existing` and `--skip-unchanged` with `--o2m` could detach lines from
   their record.** An `--o2m` record is a parent row plus its continuation line
   rows (empty `id`). Both skip filters decided per row, so an already-imported (or
-  unchanged) parent was dropped while its empty-`id` lines were kept — in earlier
-  versions those orphaned lines could be loaded as a malformed record or, once
-  moves are bundled into one `load()` call, silently attach to a different record.
+  unchanged) parent was dropped while its empty-`id` lines were kept — in versions
+  `0.0.1` through `0.4.0` the kept lines of the skipped record attached to the
+  preceding new record. On an o2m model with no integrity check of its own this
+  produced a silently wrong record (no error, no fail file); on a model that
+  rejects the result — such as `account.move`, which refuses an unbalanced move —
+  the import failed hard instead. No line was lost, and the effect was never tied
+  to how records are bundled into a `load()` call.
   `--skip-existing` now keeps or drops a whole move together (parent + its lines).
   `--skip-unchanged` cannot compare a move's line content without extra server
   calls, so in `--o2m` mode it now compares nothing and reloads every record,
