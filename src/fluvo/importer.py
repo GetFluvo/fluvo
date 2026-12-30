@@ -714,29 +714,75 @@ def _run_preflight_checks(
 _LOCK_CONTENDED_MODELS = {"account.move", "account.move.line"}
 
 
-def _lock_contended_worker_warning(model: str, effective_worker: int) -> str | None:
-    """Warn when a lock-contended model is imported with more than one worker.
+def _groups_by_journal(groupby: list[str] | None) -> bool:
+    """True when the import partitions batches by ``journal_id``.
+
+    With ``--o2m``, grouping by journal lets the group→worker scheduler keep each
+    journal's moves on one worker, so their writes do not contend on the same
+    locks. Without ``--o2m`` grouping only orders the batches and does not prevent
+    the contention. ``journal_id`` and ``journal_id/id`` both count.
+
+    Args:
+        groupby: The effective grouping columns (explicit or auto-detected).
+
+    Returns:
+        bool: Whether a journal column is among them.
+    """
+    return any(g.split("/")[0] == "journal_id" for g in (groupby or []))
+
+
+def _lock_contended_worker_warning(
+    model: str,
+    effective_worker: int,
+    grouped_by_journal: bool = False,
+    o2m: bool = False,
+) -> str | None:
+    """Warn when a lock-contended model is imported in parallel without protection.
 
     Journal-entry models contend on database locks under concurrent writes, so a
-    parallel import of them tends to bounce a large share of rows to the fail
-    file. Those rows are not lost — they are written to the fail file and
-    recoverable with ``--fail`` — but the run is slow and noisy, so this names the
-    cheaper fix. Returns ``None`` when no warning applies.
+    parallel import of them tends to bounce a large share of rows to the fail file.
+    Those rows are not lost — they are written to the fail file and recoverable
+    with ``--fail`` — but the run is slow and noisy, so this names the fix.
+
+    The group→worker scheduler keeps a journal's moves on one worker only with
+    ``--o2m`` *and* ``--groupby journal_id``; without ``--o2m``, ``--groupby`` only
+    orders the batches, so same-journal writes still overlap. The warning is
+    therefore silent only when both hold, and otherwise names the fix that works
+    for the case: with ``--o2m`` set, adding the grouping; without it, dropping to
+    ``--worker 1`` (or importing with ``--o2m`` and the grouping when the source
+    has parent and line rows). Returns ``None`` when no warning applies.
 
     Args:
         model: The target Odoo model.
         effective_worker: The worker count actually in play (1 under ``--fail``).
+        grouped_by_journal: Whether the import partitions batches by journal.
+        o2m: Whether ``--o2m`` is in effect (required for group→worker affinity).
 
     Returns:
         str | None: The warning text, or ``None`` when it does not apply.
     """
     if model not in _LOCK_CONTENDED_MODELS or effective_worker <= 1:
         return None
+    if grouped_by_journal and o2m:
+        return None
+    lead = (
+        f"--worker is {effective_worker} for {model}. Concurrent writes to journal "
+        f"entries contend on database locks, so many rows tend to fail and land in "
+        f"the fail file (recover them with --fail)."
+    )
+    if o2m:
+        # --o2m is set but not grouped by journal: grouping turns on the
+        # group→worker affinity that removes the contention.
+        return (
+            f"{lead} Add --groupby journal_id (or journal_id/id), which with --o2m "
+            f"keeps each journal's moves on one worker so their writes do not "
+            f"contend, or use --worker 1 for {model}."
+        )
+    # Not --o2m: --groupby only orders the batches here, so it does not help even
+    # when present; name the fixes that do.
     return (
-        f"--worker is {effective_worker} for {model}. Concurrent writes to "
-        f"journal entries contend on database locks, so many rows tend to fail "
-        f"and land in the fail file (recover them with --fail). This is slower "
-        f"and noisier than it looks; consider --worker 1 for {model}."
+        f"{lead} Use --worker 1 for {model}, or import with --o2m and "
+        f"--groupby journal_id if the source has parent and line rows."
     )
 
 
@@ -831,14 +877,6 @@ def run_import(  # noqa: C901
             f"than the server can serve tends to produce timeouts and failed writes; "
             f"consider --worker {server_workers} or lower."
         )
-
-    # --worker guard, part 4: journal-entry models contend on database
-    # locks under concurrent writes. The rows are not lost (they land in the fail
-    # file, recoverable with --fail), so this warns rather than refuses. --fail
-    # mode is single-connection, so effective_worker is 1 on a recovery run.
-    lock_warning = _lock_contended_worker_warning(model, effective_worker)
-    if lock_warning:
-        log.warning(lock_warning)
 
     # The fail file is named after the *user's* input, not the internal temp CSV
     # that a .parquet or reviewed-fix source is converted to below. Capture the
@@ -994,6 +1032,22 @@ def run_import(  # noqa: C901
         groupby = import_plan.get("groupby") or None
         if groupby:
             log.info(f"Auto-groupby active: grouping by {', '.join(groupby)}.")
+
+    # --worker guard, part 4: journal-entry models contend on database locks under
+    # concurrent writes, UNLESS the import partitions by journal AND runs in --o2m
+    # (only then does the group→worker scheduler keep a journal on one worker).
+    # Checked here — after any auto-groupby is resolved — so the effective grouping
+    # is known. Rows are never lost (they land in the fail file, recoverable with
+    # --fail), so this warns rather than refuses. --fail mode is single-connection,
+    # so effective_worker is 1 then.
+    lock_warning = _lock_contended_worker_warning(
+        model,
+        effective_worker,
+        grouped_by_journal=_groups_by_journal(groupby),
+        o2m=o2m,
+    )
+    if lock_warning:
+        log.warning(lock_warning)
 
     # --- Strategy Execution ---
     sorted_temp_file = None

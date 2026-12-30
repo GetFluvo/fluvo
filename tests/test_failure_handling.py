@@ -359,13 +359,36 @@ def test_lock_contended_batch_under_workers_lands_in_fail_file(
 
 
 def test_lock_contended_worker_warning() -> None:
-    """The move-worker warning fires only for a parallel lock-contended import."""
-    from fluvo.importer import _lock_contended_worker_warning
+    """The warning fires unless --o2m AND journal grouping both protect the run."""
+    from fluvo.importer import _groups_by_journal, _lock_contended_worker_warning
 
-    msg = _lock_contended_worker_warning("account.move", 4)
-    assert msg is not None
-    assert "account.move" in msg and "--fail" in msg
-    assert _lock_contended_worker_warning("account.move.line", 2) is not None
     # One worker, or a model that does not contend on locks, warns nothing.
     assert _lock_contended_worker_warning("account.move", 1) is None
     assert _lock_contended_worker_warning("res.partner", 8) is None
+
+    # --o2m branch: parallel and not grouped — warn and point at --groupby, since
+    # with --o2m the group→worker scheduler then removes the contention.
+    msg = _lock_contended_worker_warning("account.move", 4, o2m=True)
+    assert msg is not None
+    assert "account.move" in msg and "--groupby journal_id" in msg
+    # --o2m AND grouped by journal: the scheduler protects it, so no warning.
+    assert (
+        _lock_contended_worker_warning(
+            "account.move", 4, grouped_by_journal=True, o2m=True
+        )
+        is None
+    )
+
+    # Non-o2m branch: --groupby only orders the batches, so grouping does NOT
+    # silence the warning here, and the advice is --worker 1 (or --o2m with
+    # grouping) — not a bare "add --groupby", which would not help.
+    non_o2m = _lock_contended_worker_warning("account.move", 4, grouped_by_journal=True)
+    assert non_o2m is not None
+    assert "--worker 1" in non_o2m and "--o2m" in non_o2m
+    # Parallel, neither grouped nor o2m: also warns.
+    assert _lock_contended_worker_warning("account.move.line", 2) is not None
+
+    assert _groups_by_journal(["journal_id"]) is True
+    assert _groups_by_journal(["journal_id/id"]) is True
+    assert _groups_by_journal(["company_id"]) is False
+    assert _groups_by_journal(None) is False
