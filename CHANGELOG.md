@@ -174,6 +174,17 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   external id as if it were a JSON list of child values and errors on every
   record. The o2m field is now skipped for strategy/deferral in `--o2m` mode (its
   lines are already loaded inline); other fields are unaffected.
+- **`--skip-existing` and `--skip-unchanged` with `--o2m` could detach lines from
+  their record.** An `--o2m` record is a parent row plus its continuation line
+  rows (empty `id`). Both skip filters decided per row, so an already-imported (or
+  unchanged) parent was dropped while its empty-`id` lines were kept — in earlier
+  versions those orphaned lines could be loaded as a malformed record or, once
+  moves are bundled into one `load()` call, silently attach to a different record.
+  `--skip-existing` now keeps or drops a whole move together (parent + its lines).
+  `--skip-unchanged` cannot compare a move's line content without extra server
+  calls, so in `--o2m` mode it now compares nothing and reloads every record,
+  logging that once — never dropping a move whose lines may have changed and never
+  orphaning lines. (Real per-line change detection for `--o2m` is future work.)
 - **Four RGS reference codes in the audit-file type table were wrong and never
   matched.** `BVorHanDeb`, `BEivKap`, `WOmzNomGrp` and `WBedKanInd` are not real
   RGS codes, so receivables, equity, turnover and cost accounts carrying RGS
