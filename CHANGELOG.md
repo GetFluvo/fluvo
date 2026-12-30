@@ -20,6 +20,15 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   `_count_fail_file_rows`), so the word means one thing across fluvo. A clean run
   truncates its own fail file first, so an earlier run's failures never count.
   The audit-file stage does not set the flag.
+- **`fluvo auditfile stage` can accept a single preflight warning without
+  accepting them all.** `--accept-warning CODE` (repeatable) lets the named
+  warning code through so it no longer blocks, while every other warning still
+  does — a targeted alternative to the all-or-nothing `--allow-warnings`. The
+  block message now names a blocking warning code and points at the option.
+  Relatedly, the `derived_due_date` finding is downgraded from a warning to an
+  informational note (never blocks) once `--default-payment-days` is set
+  explicitly: deriving the due date is then the operator's deliberate choice.
+  Preflight reports gain an `info` severity and count for such notes.
 
 ## [0.5.0] — 2026-12-30
 

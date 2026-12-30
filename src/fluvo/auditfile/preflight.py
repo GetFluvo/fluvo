@@ -48,8 +48,9 @@ guess a fix:
   ``account_map.csv`` before loading.
 * **account_kind_conflict** (warning) — an account's Odoo type contradicts the
   source's balance/P&L kind.
-* **derived_due_date** (warning) — open-item invoice due dates were derived (XAF
-  carries none); set ``--default-payment-days``.
+* **derived_due_date** (warning, or info once ``--default-payment-days`` is
+  explicit) — open-item invoice due dates were derived (XAF carries none); set
+  ``--default-payment-days`` to accept the derivation.
 * **reversed_open_item** (warning) — a reversed-sign open item (credit note /
   unallocated payment) staged as a refund; review it.
 * **partnerless_open_item** (warning) — in cutover, an open amount on a control
@@ -64,8 +65,10 @@ guess a fix:
 * **open_item_tie_out** (warning) — in cutover, a control account's opening
   subledger does not tie to its GL opening balance.
 
-Severity drives staging: by default any finding blocks (fail-fast); with the
-caller's ``allow_warnings`` opt-in, only errors block.
+Severity drives staging: by default any error or warning blocks (fail-fast);
+``allow_warnings`` lets every warning through, and ``--accept-warning CODE`` lets
+a single warning code through without accepting the rest. Informational findings
+are always shown but never block.
 """
 
 from __future__ import annotations
@@ -81,6 +84,13 @@ from .transform import MODE_CUTOVER, TransformResult, _net_by_account
 
 ERROR: Final = "error"
 WARNING: Final = "warning"
+#: Informational finding — always shown, never blocks staging. Used when a
+#: warning has been downgraded because the operator opted into the behaviour it
+#: flags (e.g. `derived_due_date` once `--default-payment-days` is explicit).
+INFO: Final = "info"
+
+#: Sort order for findings in a report (most severe first).
+_SEVERITY_ORDER: Final = {ERROR: 0, WARNING: 1, INFO: 2}
 
 #: How many offending keys to keep per finding (the rest are counted only).
 _SAMPLE = 10
@@ -92,7 +102,7 @@ class Finding:
 
     Attributes:
         code: A stable machine code, e.g. ``"unknown_account"``.
-        severity: :data:`ERROR` or :data:`WARNING`.
+        severity: :data:`ERROR`, :data:`WARNING`, or :data:`INFO`.
         message: A human-readable one-line summary.
         count: How many items the finding covers.
         sample: Up to :data:`_SAMPLE` offending keys, for the report.
@@ -149,24 +159,43 @@ class PreflightReport:
         """
         return [f for f in self.findings if f.severity == WARNING]
 
+    @property
+    def info(self) -> list[Finding]:
+        """The informational findings (never block).
+
+        Returns:
+            list[Finding]: Findings whose severity is :data:`INFO`.
+        """
+        return [f for f in self.findings if f.severity == INFO]
+
     def is_blocking(
-        self, *, allow_warnings: bool, allowed_errors: frozenset[str] = frozenset()
+        self,
+        *,
+        allow_warnings: bool,
+        allowed_errors: frozenset[str] = frozenset(),
+        accepted_warnings: frozenset[str] = frozenset(),
     ) -> bool:
         """Whether this report should stop staging.
 
         Args:
-            allow_warnings: When True, only errors block; when False, any
-                finding blocks (fail-fast).
+            allow_warnings: When True, no warning blocks; when False, a warning
+                blocks unless its code is in ``accepted_warnings`` (fail-fast).
             allowed_errors: Error codes the caller has explicitly opted to
                 accept (each error otherwise always blocks, regardless of
                 ``allow_warnings``).
+            accepted_warnings: Warning codes the caller has opted to accept
+                individually (``--accept-warning CODE``); such a warning no
+                longer blocks even without ``allow_warnings``. Informational
+                findings never block.
 
         Returns:
             bool: True if staging must not proceed.
         """
         if [f for f in self.errors if f.code not in allowed_errors]:
             return True
-        return bool(self.warnings) and not allow_warnings
+        if allow_warnings:
+            return False
+        return bool([f for f in self.warnings if f.code not in accepted_warnings])
 
     def to_dict(self) -> dict[str, Any]:
         """Render the report as a JSON-ready dict.
@@ -178,6 +207,7 @@ class PreflightReport:
             "mode": self.mode,
             "errors": len(self.errors),
             "warnings": len(self.warnings),
+            "info": len(self.info),
             "findings": [f.to_dict() for f in self.findings],
         }
 
@@ -189,11 +219,14 @@ class PreflightReport:
         """
         if not self.findings:
             return ["Preflight: no findings."]
-        lines = [
-            f"Preflight: {len(self.errors)} error(s), {len(self.warnings)} warning(s)."
-        ]
+        header = (
+            f"Preflight: {len(self.errors)} error(s), {len(self.warnings)} warning(s)"
+        )
+        header += f", {len(self.info)} info." if self.info else "."
+        lines = [header]
+        marks = {ERROR: "x", WARNING: "!", INFO: "i"}
         for finding in self.findings:
-            mark = "x" if finding.severity == ERROR else "!"
+            mark = marks.get(finding.severity, "!")
             suffix = ""
             if finding.sample:
                 shown = ", ".join(finding.sample)
@@ -685,17 +718,34 @@ def _check_clearing_nets_zero(result: TransformResult) -> list[Finding]:
     ]
 
 
-def _check_due_dates_derived(result: TransformResult) -> list[Finding]:
+def _check_due_dates_derived(
+    result: TransformResult, default_payment_days_explicit: bool = False
+) -> list[Finding]:
     """Note how many open-item due dates were derived (the file carries none).
 
     Args:
         result: The transform result.
+        default_payment_days_explicit: When True, the operator set
+            ``--default-payment-days`` on purpose, so the derivation is expected
+            and the finding is informational (never blocks); otherwise it is a
+            warning that points at that option.
 
     Returns:
-        list[Finding]: A single warning finding, or empty.
+        list[Finding]: A single finding, or empty.
     """
     if result.derived_due_dates == 0:
         return []
+    if default_payment_days_explicit:
+        return [
+            Finding(
+                "derived_due_date",
+                INFO,
+                f"{result.derived_due_dates} open-item due date(s) were derived "
+                "from the invoice date plus --default-payment-days (XAF carries "
+                "none).",
+                result.derived_due_dates,
+            )
+        ]
     return [
         Finding(
             "derived_due_date",
@@ -932,15 +982,22 @@ def _check_open_item_tie_out(
     ]
 
 
-def run_preflight(ledger: CanonicalLedger, result: TransformResult) -> PreflightReport:
+def run_preflight(
+    ledger: CanonicalLedger,
+    result: TransformResult,
+    default_payment_days_explicit: bool = False,
+) -> PreflightReport:
     """Run every preflight check over a ledger and its transform result.
 
     Args:
         ledger: The canonical ledger.
         result: The transform result built from it.
+        default_payment_days_explicit: Passed to the derived-due-date check so
+            an explicit ``--default-payment-days`` makes that finding
+            informational rather than a (blocking) warning.
 
     Returns:
-        PreflightReport: The findings, errors first then warnings.
+        PreflightReport: The findings, errors first then warnings then info.
     """
     findings: list[Finding] = []
     findings += _check_balance(ledger)
@@ -960,10 +1017,10 @@ def run_preflight(ledger: CanonicalLedger, result: TransformResult) -> Preflight
     findings += _check_kind_conflicts(result)
     findings += _check_matched_types(result)
     findings += _check_sequence_disambiguated(ledger)
-    findings += _check_due_dates_derived(result)
+    findings += _check_due_dates_derived(result, default_payment_days_explicit)
     findings += _check_reversed_open_items(result)
     findings += _check_partnerless_open_items(result)
     findings += _check_ambiguous_partner_controls(result)
     findings += _check_open_item_tie_out(ledger, result)
-    findings.sort(key=lambda f: 0 if f.severity == ERROR else 1)
+    findings.sort(key=lambda f: _SEVERITY_ORDER.get(f.severity, 1))
     return PreflightReport(mode=result.mode, findings=findings)

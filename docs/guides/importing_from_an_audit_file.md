@@ -136,7 +136,10 @@ and the **generated moves** and prints a summary.
   target but could not be matched (so re-creating it would duplicate the code).
 
 **Warnings** block by default too (so you see them); review, then re-run with
-`--allow-warnings`:
+`--allow-warnings` to let them all through, or `--accept-warning CODE`
+(repeatable) to let one code through while the rest keep blocking — the block
+message names a blocking code to copy. Each warning carries a stable `code` (see
+`preflight.json`), e.g. `--accept-warning derived_due_date`:
 
 - a referenced customer/supplier that is not defined;
 - a non-EUR file currency, or an individual line in a foreign currency, needing
@@ -150,6 +153,11 @@ and the **generated moves** and prints a summary.
 - in cutover, a control account whose opening subledger does not tie to its GL
   opening balance, a derived due date, or a reversed-sign open item staged as a
   refund.
+
+Setting `--default-payment-days` explicitly downgrades the derived-due-date
+warning to an informational note (`info` severity): deriving the due date from
+the invoice date plus that number of days is then your deliberate choice, so it
+no longer blocks.
 
 When preflight blocks, the data and `preflight.json` are still written for
 inspection — only `flows.yml` is withheld, and a stale one from an earlier,

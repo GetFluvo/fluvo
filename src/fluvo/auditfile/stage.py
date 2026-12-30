@@ -414,12 +414,14 @@ def stage(
     account_overrides: AccountOverrides | None = None,
     account_matches: MatchResult | None = None,
     allow_warnings: bool = False,
+    accepted_warnings: frozenset[str] = frozenset(),
     allow_control_total_mismatch: bool = False,
     company: str | None = None,
     dedup: bool = True,
     result_account: str | None = None,
     clearing_account: str | None = None,
     default_payment_days: int = DEFAULT_PAYMENT_DAYS,
+    default_payment_days_explicit: bool = False,
     open_sale_journal: str | None = None,
     open_purchase_journal: str | None = None,
     post: bool = False,
@@ -441,6 +443,8 @@ def stage(
             external ids are merged over the map's ``target_xmlid`` pins, and its
             metadata drives the match review and checks).
         allow_warnings: When True, warnings do not block staging.
+        accepted_warnings: Warning codes to accept individually (each no longer
+            blocks even without ``allow_warnings``); other warnings still block.
         allow_control_total_mismatch: When True, a ``control_total_mismatch``
             error does not block (its own explicit override).
         company: A company id or external id to target, embedded as
@@ -452,6 +456,9 @@ def stage(
         clearing_account: In cutover, the open-item clearing account id; a
             synthetic default is used (and staged) when omitted.
         default_payment_days: Days after the invoice date for a derived due date.
+        default_payment_days_explicit: When True, the operator set
+            ``--default-payment-days`` on purpose, so the ``derived_due_date``
+            finding is informational (never blocks) rather than a warning.
         open_sale_journal: In cutover, a source journal id for sale open-item
             invoices; a dedicated sale journal is staged when omitted.
         open_purchase_journal: In cutover, a source journal id for the bills; a
@@ -495,7 +502,7 @@ def stage(
         default_receivable=rpc_matches.default_receivable,
         default_payable=rpc_matches.default_payable,
     )
-    report = run_preflight(ledger, result)
+    report = run_preflight(ledger, result, default_payment_days_explicit)
     partners, registry_finding = _stage_partner_registry(
         result.partners, partner_registry_field, partner_identifiers
     )
@@ -543,7 +550,9 @@ def stage(
         else frozenset()
     )
     blocked = report.is_blocking(
-        allow_warnings=allow_warnings, allowed_errors=allowed_errors
+        allow_warnings=allow_warnings,
+        allowed_errors=allowed_errors,
+        accepted_warnings=accepted_warnings,
     )
     flows = directory / "flows.yml"
     flows_path: str | None = None
