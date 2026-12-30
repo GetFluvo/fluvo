@@ -34,7 +34,7 @@ from .lib import retry as retry_lib
 from .lib import throttle as throttle_lib
 from .lib.core import FluvoError
 from .lib.internal.rpc_thread import RpcThread
-from .lib.internal.tools import batch, to_xmlid
+from .lib.internal.tools import batch, batch_on_parent_boundary, to_xmlid
 from .lib.odoo_errors import format_odoo_error
 from .logging_config import log, suppress_console_handler
 
@@ -3433,6 +3433,52 @@ def _apply_batch_result(
     rpc_thread.progress.update(rpc_thread.task_id, advance=1)
 
 
+def _throttle_sub_batches(
+    data: list[list[Any]],
+    recommended_size: int,
+    o2m: bool,
+    uid_index: int | None,
+) -> tuple[list[Any], int | None, str]:
+    """Split a batch when the throttle recommends a smaller size.
+
+    In ``--o2m`` mode a batch is a parent (move) row followed by its id-less line
+    rows, and both the batch size and the recommendation count PARENTS. The cut
+    must fall on a parent boundary (never mid-move), so the reduction is by whole
+    parents via the shared ``batch_on_parent_boundary`` helper; outside o2m it is
+    the ordinary by-row split.
+
+    Args:
+        data: The batch rows.
+        recommended_size: The throttle's recommended size, in the same unit as
+            the configured batch size (parents in o2m mode, rows otherwise).
+        o2m: Whether this is a one2many import.
+        uid_index: The column index of a row's own external id (o2m only).
+
+    Returns:
+        tuple[list[Any], int | None, str]: ``(sub_batches, reduced_from, unit)``
+        — the sub-batches to run (``[data]`` when no reduction applies),
+        the original unit count when a reduction happened else ``None``, and the
+        unit label for logging.
+    """
+    if o2m and uid_index is not None:
+        unit_count = sum(
+            1 for r in data if uid_index < len(r) and str(r[uid_index]).strip()
+        )
+        label = "parent record(s)"
+        if recommended_size < unit_count:
+            return (
+                list(batch_on_parent_boundary(data, recommended_size, uid_index)),
+                unit_count,
+                label,
+            )
+    else:
+        unit_count = len(data) if isinstance(data, list) else 1
+        label = "records"
+        if recommended_size < unit_count:
+            return list(batch(data, recommended_size)), unit_count, label
+    return [data], None, label
+
+
 def _run_threaded_pass(  # noqa: C901
     rpc_thread: RPCThreadImport,
     target_func: Any,
@@ -3497,14 +3543,20 @@ def _run_threaded_pass(  # noqa: C901
         sub_batches: list[Any] = [data]
         if throttle_ctrl and original_batch_size > 0:
             recommended_size = throttle_ctrl.get_batch_size(original_batch_size)
-            current_batch_len = len(data) if isinstance(data, list) else 1
-            if recommended_size < current_batch_len:
-                # Split the batch into smaller sub-batches
-                sub_batches = list(batch(data, recommended_size))
+            # A reduced recommendation splits the batch. In o2m mode the split must
+            # fall on a parent (move) boundary, never mid-record — see
+            # _throttle_sub_batches (#514 follow-up; latent well before it).
+            sub_batches, reduced_from, unit_label = _throttle_sub_batches(
+                data,
+                recommended_size,
+                bool(thread_state.get("o2m")),
+                thread_state.get("unique_id_field_index"),
+            )
+            if reduced_from is not None:
                 if last_logged_batch_size != recommended_size:
                     log.info(
-                        f"Adaptive batch scaling: reducing batch size from "
-                        f"{current_batch_len} to {recommended_size} "
+                        f"Adaptive batch scaling: reducing batch from {reduced_from} "
+                        f"to {recommended_size} {unit_label} "
                         f"(server health: {throttle_ctrl.current_health.name})"
                     )
                     last_logged_batch_size = recommended_size
@@ -4971,17 +5023,6 @@ def import_data(  # noqa: C901
                 f"fail file."
             )
             stats["overcounted_records"] = amount
-    elif total_records > 0 and accounted_records > total_records:
-        overcount = accounted_records - total_records
-        log.warning(
-            f"Record reconciliation discrepancy detected: "
-            f"{total_records} total records{line_note}, {len(id_map)} created, "
-            f"{failed_records} failed = {accounted_records} accounted — "
-            f"{overcount} more than the total. A record was counted as both "
-            f"created and failed. This may indicate duplicate IDs in the source, "
-            f"or a record that received an id yet still landed in the fail file."
-        )
-        stats["overcounted_records"] = overcount
 
     # Add idempotent stats if available
     if idempotent_stats:

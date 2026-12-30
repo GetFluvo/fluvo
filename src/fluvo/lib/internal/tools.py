@@ -39,6 +39,47 @@ def batch(iterable: Iterable[Any], size: int) -> Iterator[list[Any]]:
         yield [first_item, *list(batch_iterator)]
 
 
+def batch_on_parent_boundary(
+    rows: list[list[Any]], size: int, uid_index: int
+) -> Iterator[list[list[Any]]]:
+    """Chunk one2many rows into groups of at most ``size`` parent records.
+
+    The shared "cut only on a parent boundary" splitter for ``--o2m`` mode: a
+    parent (move) row carries a non-empty cell at ``uid_index``; the id-less
+    rows after it are its continuation lines and must travel in the same chunk.
+    A chunk is never cut in the middle of a record, whatever ``size`` is — so no
+    ``load()`` call ever receives a line without its parent (an unbalanced move)
+    or an orphan line glued to the next record (a missing-journal error).
+
+    ``size`` counts parent records, not rows: a chunk holds up to ``size`` whole
+    parents with all their lines, and always at least one whole parent. Leading
+    id-less rows (no parent seen yet) stay with the first chunk rather than
+    being dropped.
+
+    Args:
+        rows: The o2m rows, parents interleaved with their line rows in order.
+        size: The maximum number of parent records per chunk (at least 1).
+        uid_index: The column index of a row's own external id.
+
+    Yields:
+        list[list[Any]]: Lists of rows, each holding whole parent records only.
+    """
+    size = max(1, size)
+    chunk: list[list[Any]] = []
+    parents = 0
+    for row in rows:
+        is_parent = uid_index < len(row) and str(row[uid_index]).strip()
+        if is_parent and parents >= size and chunk:
+            yield chunk
+            chunk = []
+            parents = 0
+        if is_parent:
+            parents += 1
+        chunk.append(row)
+    if chunk:
+        yield chunk
+
+
 # --- Data Formatting Tools ---
 
 
