@@ -2331,7 +2331,7 @@ def test_step_fail_file_locates_the_write_fail_file() -> None:
 
 
 def test_step_fail_file_locates_the_adopt_fail_file() -> None:
-    """`_step_fail_file` names the adopt fail file next to the source (#2)."""
+    """`_step_fail_file` names the adopt fail file next to the source."""
     path = __main__._step_fail_file(
         "adopt", {"model": "res.partner", "filename": "/data/bind.csv"}
     )
@@ -2339,7 +2339,7 @@ def test_step_fail_file_locates_the_adopt_fail_file() -> None:
 
 
 def test_run_flow_step_reports_adopt_fail_file(tmp_path: "Path") -> None:
-    """A partial `adopt` step surfaces its `<stem>_adopt_fail.csv` rows (#2)."""
+    """A partial `adopt` step surfaces its `<stem>_adopt_fail.csv` rows."""
     src = tmp_path / "bind.csv"
     src.write_text("id;.id\nmig.p1;7\n")
     fail = tmp_path / "bind_adopt_fail.csv"
@@ -2354,6 +2354,33 @@ def test_run_flow_step_reports_adopt_fail_file(tmp_path: "Path") -> None:
     assert outcome.fail_file == str(fail)
     assert outcome.fail_rows == 2
     assert outcome.status == "partial"
+
+
+def test_run_flow_step_ignores_fail_file_for_a_dry_run_step(tmp_path: "Path") -> None:
+    """A dry-run step writes nothing, so a stale fail file is not counted.
+
+    A preview must never drive on_error or the exit code, even when an earlier
+    real run left a `<stem>_adopt_fail.csv` next to the source.
+    """
+    src = tmp_path / "bind.csv"
+    src.write_text("id;.id\nmig.p1;7\n")
+    stale = tmp_path / "bind_adopt_fail.csv"
+    stale.write_text("id,.id,_ADOPT_REASON\nmig.p1,7,ambiguous\n")
+
+    cmd = __main__.cli.commands["adopt"]
+    with patch.object(cmd, "main", return_value=None):
+        outcome = __main__._run_flow_step(
+            "adopt",
+            {
+                "model": "res.partner",
+                "filename": str(src),
+                "connection_file": "",
+                "dry_run": True,
+            },
+        )
+    assert outcome.status == "ok"
+    assert outcome.fail_file is None
+    assert outcome.fail_rows == 0
 
 
 def test_render_flow_summary_lists_fail_files(

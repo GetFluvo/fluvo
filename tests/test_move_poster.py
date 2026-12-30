@@ -173,6 +173,24 @@ def test_posts_drafts_and_reconciles(tmp_path: Path) -> None:
     assert all(db.moves[i]["state"] == "posted" for i in db.moves)
 
 
+def test_clean_run_removes_a_stale_post_fail_file(tmp_path: Path) -> None:
+    """A clean run clears a fail file an earlier run left behind.
+
+    A flow step counts the rows of ``<file>_post_fail.csv``; without clearing a
+    stale one, a fixed-and-rerun domain would read ``partial`` forever.
+    """
+    db = _DB()
+    db.add_move("t.d1", state="draft", name="2024/0001")
+    f = _src(tmp_path, "id;x\nt.d1;1\n")
+    stale = Path(post_fail_file_for(f))
+    stale.write_text("id,_REASON,_ERROR_REASON\nt.old,gone,boom\n")
+
+    res = run_post_moves("c", f, connect=lambda _c: _Conn(db))
+
+    assert res.ok
+    assert not stale.exists()  # the stale file is gone, so a re-run reads `ok`
+
+
 def test_blank_name_is_numbered_by_odoo_not_flagged(tmp_path: Path) -> None:
     """A draft with a blank name is numbered on post; that is not a rename."""
     db = _DB()

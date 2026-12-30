@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -36,6 +37,25 @@ def _index(**mapping: list[int]) -> dict[tuple[str, ...], list[adopt.TargetRecor
         (vat,): [adopt.TargetRecord(db_id) for db_id in ids]
         for vat, ids in mapping.items()
     }
+
+
+def test_write_fail_file_removes_a_stale_file_on_a_clean_run(tmp_path: Path) -> None:
+    """A clean run clears a fail file an earlier run left behind.
+
+    A flow step counts the rows of whatever ``<stem>_adopt_fail.csv`` it finds;
+    adopt writes that file only when a row fails, so without clearing a stale one
+    a fixed-and-rerun domain would read ``partial`` forever.
+    """
+    fail = tmp_path / "bind_adopt_fail.csv"
+    fail.write_text("id,.id,_ADOPT_REASON\nmig.p1,7,ambiguous\n")
+    clean_plan = adopt.AdoptionPlan(
+        decisions=[adopt.RowDecision(0, "mig.p1", ("1",), ADOPT, db_id=7)]
+    )
+
+    written = adopt.write_fail_file(str(fail), clean_plan, [{"id": "mig.p1"}], ["id"])
+
+    assert written == 0
+    assert not fail.exists()  # the stale file is gone, so a re-run reads `ok`
 
 
 class TestResolveKeyColumns:

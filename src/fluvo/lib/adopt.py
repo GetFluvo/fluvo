@@ -29,7 +29,9 @@ file.
 
 from __future__ import annotations
 
+import contextlib
 import csv
+import os
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
@@ -871,6 +873,13 @@ def write_fail_file(
         if d.bucket in (AMBIGUOUS, EMPTY_KEY, CONFLICT, INVALID)
     ]
     if not failed:
+        # Nothing failed this run: remove any fail file an earlier run left, so a
+        # clean re-run does not inherit stale rows. A flow step counts the rows of
+        # whatever `<stem>_adopt_fail.csv` it finds; import and write rewrite a
+        # header-only file every run, but adopt writes one only when a row fails,
+        # so without this a fixed-and-rerun domain would read `partial` forever.
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
         return 0
     with open(path, "w", encoding="utf-8", newline="") as fh:
         writer = csv.writer(fh)

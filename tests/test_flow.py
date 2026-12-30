@@ -193,7 +193,7 @@ flows:
 
 
 def test_adopt_and_compare_are_valid_step_commands(tmp_path: Path) -> None:
-    """`adopt` and `compare` are flow step types, so a domain is one flow (#2)."""
+    """`adopt` and `compare` are flow step types, so a domain is one flow."""
     text = """
 version: 1
 flows:

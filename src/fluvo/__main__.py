@@ -628,6 +628,22 @@ def _command_option_specs(command: click.Command) -> dict[str, tuple[str, bool, 
     return specs
 
 
+def _step_flag_set(with_: dict[str, Any], name: str) -> bool:
+    """Whether a step's ``with`` sets a boolean flag, matching the argv builder.
+
+    Args:
+        with_: The step's resolved options.
+        name: The flag's parameter name (e.g. ``dry_run``).
+
+    Returns:
+        bool: True when the flag would be passed to the command, using the same
+        truthiness :func:`_build_step_argv` applies (YAML ``true`` or the strings
+        ``true``/``1``/``yes``).
+    """
+    value = with_.get(name)
+    return value is True or str(value).strip().lower() in ("true", "1", "yes")
+
+
 def _build_step_argv(
     with_: dict[str, Any], specs: dict[str, tuple[str, bool, bool]]
 ) -> list[str]:
@@ -771,6 +787,13 @@ def _invoke_step_command(command: str, with_: dict[str, Any]) -> StepOutcome:
     except Exception as exc:  # unexpected: surface it, don't crash the whole run
         log.error(f"Step '{command}' raised an unexpected error: {exc}")
         ok, error = False, str(exc)
+
+    # A dry-run step writes nothing (adopt and post return before their fail
+    # file), so any `<stem>_fail.csv` present is stale from an earlier real run;
+    # a preview must never drive on_error or the exit code, so its fail file is
+    # not inspected.
+    if _step_flag_set(with_, "dry_run"):
+        return StepOutcome(ok=ok, error=error)
 
     fail_file: str | None = None
     fail_rows = 0
