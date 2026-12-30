@@ -166,6 +166,14 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   number of records processed, so it is now labelled that way. Fluvo cannot tell
   created from updated apart without extra per-record server calls, so the two
   are not split.
+- **`--o2m` with `--auto-defer` no longer plans a redundant Pass 2 for the inline
+  one2many field.** In `--o2m` mode the one2many lines are supplied inline as
+  continuation rows and loaded with their parent in Pass 1. Combined with
+  `--auto-defer`, the planner also registered a `write_o2m_tuple` strategy for
+  that field, which would re-process the lines in a Pass 2 that reads each line's
+  external id as if it were a JSON list of child values and errors on every
+  record. The o2m field is now skipped for strategy/deferral in `--o2m` mode (its
+  lines are already loaded inline); other fields are unaffected.
 - **Four RGS reference codes in the audit-file type table were wrong and never
   matched.** `BVorHanDeb`, `BEivKap`, `WOmzNomGrp` and `WBedKanInd` are not real
   RGS codes, so receivables, equity, turnover and cost accounts carrying RGS

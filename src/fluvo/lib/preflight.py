@@ -1069,9 +1069,20 @@ def _plan_deferrals_and_strategies(  # noqa: C901
                 )
                 if success:
                     strategies[clean_field_name] = strategy_details
-            elif is_o2m:
+            elif is_o2m and not kwargs.get("o2m"):
                 deferrable_fields.append(clean_field_name)
                 strategies[clean_field_name] = {"strategy": "write_o2m_tuple"}
+            elif is_o2m:
+                # In --o2m mode the one2many lines are supplied inline as
+                # continuation rows and loaded with their parent in Pass 1, so this
+                # field must NOT also get a write_o2m_tuple strategy or be deferred.
+                # Doing both would re-process the lines in a redundant Pass 2 that,
+                # for the continuation-row shape, reads the line's external id as if
+                # it were a JSON list of child values and errors on every move.
+                log.debug(
+                    f"Skipping write_o2m_tuple strategy for '{clean_field_name}' in "
+                    f"--o2m mode: its lines are loaded inline in Pass 1."
+                )
 
     # Always expose required relational fields so the importer can guard against
     # an explicit --deferred-fields that would otherwise break Pass 1.
