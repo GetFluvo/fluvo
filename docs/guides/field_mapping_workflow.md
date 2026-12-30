@@ -190,3 +190,22 @@ For each source column it decides:
 - the row's own external id comes from `--id-from`, or an id-like column name when omitted.
 
 The draft is a starting point, not a finished mapping: review every line, complete each relation's prefix, and add rules for the required fields it lists as having no source column. The output is valid mapping v1, so a flow `mapping:` step can read it as-is. Without `-o` the mapping goes to stdout (and the summary to stderr), so you can redirect it into a file or a pipeline.
+
+---
+
+## Validating a mapping with `fluvo mapcheck`
+
+Before an import runs, `fluvo mapcheck` validates a mapping against both its source file and the target model — the problems that would otherwise surface only mid-load:
+
+```bash
+fluvo mapcheck --connection-file conf/dest.conf \
+  --mapping mapping/partners.yml --file data/partners.csv
+```
+
+It checks three seams:
+
+- **Structure** — the mapping is well-formed (the same check the flow `mapping:` block runs).
+- **Source fit** — every column the mapping references exists in the file, no column is left neither mapped nor ignored, the id key is never empty, and an `error` substitution covers every value present.
+- **Target fit** — every field the mapping writes exists on the model and is writable (not computed/read-only), and every required field is either mapped or filled by a server default.
+
+An **error** (a missing column, an unknown or read-only target field) exits non-zero; a **warning** (a required field with no rule and no default) is printed but does not fail the check unless you pass `--strict`, which treats warnings as errors — useful as a CI or flow gate. The model is read from the mapping's own `model:` key, so you only point `mapcheck` at the mapping and the source.

@@ -9,6 +9,15 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Added
 
+- **`fluvo mapcheck` validates a mapping against its source and the target model
+  before an import runs.** It checks three seams: the mapping's structure; its
+  fit to the source (every referenced column exists, none is left neither mapped
+  nor ignored, the id key is never empty, an `error` substitution covers every
+  value); and its fit to the target (every field written exists and is writable,
+  and required fields are either mapped or server-defaulted). An error exits
+  non-zero; a warning (a required field with no rule and no default) is printed
+  but only fails with `--strict`, so a flow or CI step can gate on it. The model
+  is read from the mapping's own `model:` key.
 - **The audit-file `account_map.csv` now shows each account's `rgs_code` and
   `acc_tp`.** Staging writes the source RGS reference code (4.0 `RGScode`) and
   the balance/profit-and-loss letter (`B`/`P`) alongside each account's proposed

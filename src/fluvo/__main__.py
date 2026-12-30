@@ -3411,6 +3411,147 @@ def _report_mapgen(
         )
 
 
+@cli.command(name="mapcheck")
+@_connection_options()
+@click.option(
+    "--protocol",
+    type=click.Choice(
+        ["xmlrpc", "xmlrpcs", "jsonrpc", "jsonrpcs", "json2", "json2s"],
+        case_sensitive=False,
+    ),
+    default=None,
+    help="RPC protocol to use. Defaults to the config file's, or xmlrpc.",
+)
+@click.option(
+    "--mapping",
+    "mapping_file",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False),
+    help="The mapping file to validate (the v1 `mapping:` format).",
+)
+@click.option(
+    "--file",
+    "filename",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False),
+    help="The source file to validate the mapping against.",
+)
+@click.option("-s", "--sep", "separator", default=";", help="CSV separator character.")
+@click.option("--encoding", default="utf-8", help="Encoding of the source file.")
+@click.option(
+    "--strict",
+    is_flag=True,
+    default=False,
+    help="Treat warnings as errors (exit non-zero), for a CI gate.",
+)
+def mapcheck_cmd(connection_file: Any = None, **kwargs: Any) -> None:
+    """Validate a mapping against its source file and the target model.
+
+    Checks the three seams before an import touches the database: the mapping's
+    own structure; its fit to the source (every referenced column exists, no
+    column is left neither mapped nor ignored, the id key is never empty, an
+    `error` substitution covers every value); and its fit to the target model
+    (every field written exists and is writable, and required fields are either
+    mapped or server-defaulted). Exits non-zero on any error — or, with
+    `--strict`, on any warning too — so a flow or CI step can gate on it.
+    """
+    import polars as pl
+
+    from .lib.conf_lib import get_connection_from_config, get_connection_from_dict
+    from .lib.core import InputError
+    from .lib.flow import FlowError, _load_mapping_file
+    from .lib.internal.ui import _show_error_panel
+    from .lib.mapping import (
+        parse_mapping,
+        validate_against_source,
+        validate_against_target,
+    )
+
+    try:
+        raw = _load_mapping_file(kwargs["mapping_file"], "mapcheck")
+        spec = parse_mapping(raw, where="mapcheck")
+    except FlowError as exc:
+        _show_error_panel("Invalid mapping", str(exc))
+        raise SystemExit(1) from exc
+
+    try:
+        source = pl.read_csv(
+            kwargs["filename"],
+            separator=kwargs["separator"],
+            encoding=kwargs["encoding"],
+            infer_schema_length=0,  # every column as text, like the importer
+        )
+    except (OSError, pl.exceptions.PolarsError) as exc:
+        _show_error_panel("Could not read the source", str(exc))
+        raise SystemExit(1) from exc
+
+    errors: list[str] = []
+    try:
+        validate_against_source(spec, source)
+    except InputError as exc:
+        errors.append(str(exc))
+
+    config = _compose_protocol(connection_file, kwargs["protocol"])
+    conn = (
+        get_connection_from_dict(config)
+        if isinstance(config, dict)
+        else get_connection_from_config(config)
+    )
+    try:
+        fields = cast(
+            "dict[str, dict[str, Any]]", conn.get_model(spec.model).fields_get()
+        )
+    except Exception as exc:  # model missing, connection error, etc.
+        _show_error_panel(
+            "Could not read the model",
+            f"Could not read fields for model '{spec.model}': {exc}",
+        )
+        raise SystemExit(1) from exc
+
+    required = [f for f, a in fields.items() if a.get("required") and f != "id"]
+    defaulted: frozenset[str] = frozenset()
+    if required:
+        try:
+            defaults = conn.get_model(spec.model).default_get(required)
+            defaulted = frozenset(defaults)
+        except Exception:  # default_get unsupported: warn about every required
+            defaulted = frozenset()
+
+    target_errors, warnings = validate_against_target(spec, fields, defaulted=defaulted)
+    errors.extend(target_errors)
+
+    _report_mapcheck(spec.model, errors, warnings)
+    if errors or (warnings and kwargs["strict"]):
+        raise SystemExit(1)
+
+
+def _report_mapcheck(model: str, errors: list[str], warnings: list[str]) -> None:
+    """Print the mapcheck result: errors, warnings, and a verdict line.
+
+    Args:
+        model: The target model (for the verdict line).
+        errors: Fatal problems (empty means the mapping can be imported).
+        warnings: Non-fatal problems worth a look.
+    """
+    from rich.console import Console
+
+    console = Console()
+    for warning in warnings:
+        console.print(f"[yellow]warning:[/yellow] {warning}")
+    for error in errors:
+        console.print(f"[red]error:[/red] {error}")
+    if errors:
+        console.print(
+            f"[bold red]mapcheck failed[/bold red] for '{model}': "
+            f"{len(errors)} error(s), {len(warnings)} warning(s)."
+        )
+    else:
+        console.print(
+            f"[bold green]mapcheck passed[/bold green] for '{model}'"
+            + (f" with {len(warnings)} warning(s)." if warnings else ".")
+        )
+
+
 # --- Write Command (New) ---
 @cli.command(name="write")
 @click.option(

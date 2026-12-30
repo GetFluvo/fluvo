@@ -330,6 +330,58 @@ def validate_against_source(spec: MappingSpec, source: pl.DataFrame) -> None:
             )
 
 
+def validate_against_target(
+    spec: MappingSpec,
+    fields: dict[str, dict[str, Any]],
+    *,
+    defaulted: frozenset[str] = frozenset(),
+) -> tuple[list[str], list[str]]:
+    """Check a mapping against the target model's field schema.
+
+    This is the target-side counterpart to :func:`validate_against_source`: it
+    does not touch the source rows, only the mapping and the model's
+    ``fields_get``. An error means the import would fail or misbook; a warning is
+    worth a look but not fatal.
+
+    Args:
+        spec: The structurally-valid mapping.
+        fields: The target model's ``fields_get`` result (field -> attributes).
+        defaulted: Required fields the server fills with a default (from
+            ``default_get``); they are not warned about when left unmapped.
+
+    Returns:
+        tuple[list[str], list[str]]: ``(errors, warnings)``. Errors: the mapping
+        writes to a field the model does not have, or to a computed/read-only
+        field the import cannot set. Warnings: a required field has no rule and
+        no server default, so a row may be rejected.
+    """
+    errors: list[str] = []
+    for out_field in spec.columns:
+        attrs = fields.get(out_field)
+        if attrs is None:
+            errors.append(
+                f"mapping writes to '{out_field}', which is not a field on "
+                f"'{spec.model}'"
+            )
+            continue
+        if attrs.get("store", True) is False or attrs.get("readonly") is True:
+            errors.append(
+                f"field '{out_field}' on '{spec.model}' is computed/read-only; "
+                "the import cannot set it"
+            )
+    produced = set(spec.columns)
+    warnings = [
+        f"required field '{fname}' has no rule and no server default; a row "
+        "without it may be rejected"
+        for fname, attrs in fields.items()
+        if attrs.get("required")
+        and fname not in produced
+        and fname != "id"
+        and fname not in defaulted
+    ]
+    return errors, warnings
+
+
 def _substitute(
     table: dict[str, str], source: str, on_missing: str, default: str | None = None
 ) -> MapperFunc:
