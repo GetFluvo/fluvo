@@ -9,6 +9,14 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Added
 
+- **An `--o2m` import now reports when it splits a bundle or retries one.** When a
+  bundle fails on a bad record, fluvo splits it on record boundaries to isolate
+  the offender (the rest still import); when a bundle hits a transient error, it
+  retries the whole bundle with backoff. Both were silent — visible only by
+  reading the log line by line. Each now logs one `INFO` line naming how many
+  parent records are involved, the reason, and (for a retry) the attempt number,
+  and the run summary totals how many bundles were split and how many were
+  retried, so the fault isolation is no longer invisible.
 - **`fluvo import --fail-on-partial` makes a partial import exit non-zero.** By
   default a partial import (Odoo rejected some rows to the fail file) still exits
   0 and the fail file is the signal, matching the long-standing contract. Pass

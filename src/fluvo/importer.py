@@ -1410,6 +1410,23 @@ def run_import(  # noqa: C901
             f"(a failing row in their batch); see the fail file for the offenders."
         )
 
+    # Make the o2m bundle fault-isolation visible: splitting a bundle to isolate a
+    # bad record, and retrying a whole bundle after a transient error, each only
+    # showed up if you read the log line by line. Total them here.
+    bisections = stats.get("bisections", 0)
+    if bisections:
+        log.info(
+            f"{bisections} o2m bundle(s) were split to isolate a failing record; "
+            f"the other records in each bundle still imported. See the fail file "
+            f"for the offenders."
+        )
+    transient_retries = stats.get("transient_retries", 0)
+    if transient_retries:
+        log.info(
+            f"{transient_retries} o2m bundle retry(ies) after a transient error "
+            f"(the whole bundle was re-sent with backoff, not split)."
+        )
+
     # --worker guard, part 3 (#H7): repeated connection/overload pressure with more
     # than one worker usually means --worker is higher than the server can serve.
     # Name it, rather than leaving a run of timeouts and failed writes to the fail
