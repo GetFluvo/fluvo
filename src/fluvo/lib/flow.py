@@ -580,9 +580,13 @@ def parse_flow_file(
     resolved_vars = _resolve_vars(_effective_raw_vars(vars_block, cli_vars or {}))
 
     flows_raw = data.get("flows")
+    # An empty `flows: []` is allowed: a project that has no fixed flows yet (for
+    # example an audit-file-only setup) still has a valid flows.yml, and a run of
+    # it does nothing and exits 0 ("0 flows"). A missing or non-list `flows`, or a
+    # bare `flows:` (null), is still rejected.
     _require(
-        isinstance(flows_raw, list) and len(flows_raw) > 0,
-        f"Flow file '{path}': `flows` must be a non-empty list.",
+        isinstance(flows_raw, list),
+        f"Flow file '{path}': `flows` must be a list (it may be empty: `[]`).",
     )
     flows_raw = cast("list[Any]", flows_raw)
 

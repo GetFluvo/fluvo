@@ -57,6 +57,10 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   structurally valid, and the import/validate step still reports any source
   column left neither mapped nor ignored. This lets `fluvo mapgen` emit a valid
   draft even when no column matched a field.
+- **A flow file may now declare an empty `flows: []`.** A project with no fixed
+  flows yet (for example an audit-file-only setup) still has a valid `flows.yml`;
+  running it executes no step and exits 0. A missing or non-list `flows`, or a
+  bare `flows:` (null), is still rejected.
 
 ### Fixed
 
