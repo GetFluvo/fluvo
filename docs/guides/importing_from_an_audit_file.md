@@ -69,6 +69,36 @@ This writes, into `./stage`:
 Nothing is written to Odoo. Staging is deterministic: the same file always
 produces an identical stage.
 
+### Running the flow, and its exit codes
+
+Loading is the flow runner you already use:
+
+```bash
+fluvo --flow-file ./stage/flows.yml --summary-json ./stage/run.json
+```
+
+The run's **exit code** tells automation (CI, cron) *what kind* of outcome it
+was, so "some rows were rejected" is not mistaken for "the tool broke":
+
+| Exit code | Meaning |
+|-----------|---------|
+| `0` | Every step converged — nothing was rejected. |
+| `3` | No step's command failed, but at least one step rejected rows to a fail file (a `partial`). This does **not** mean every step ran: with the default `on_error: abort`, the run stops at the first partial, so later steps and flows may not have run. Read the fail files (fix and re-run, or recover them with `fluvo review ... --fail`), and check `aborted` / `totals.skipped` in the summary. |
+| `1` | A step's command failed — a connection, structural or command error, distinct from rejected rows. |
+
+A hard failure (`1`) outranks rejected rows (`3`) in the same run. The same
+grade is written to `--summary-json` as `exit_code`, alongside `aborted` and
+`totals` (`planned`, `steps`, `skipped`) so a caller can tell how far the run
+got. This grading is **only** the flow runner; a single `fluvo import` (or other
+command) keeps its own exit code.
+
+> **Changed in a recent release (breaking for scripts that test `== 1`):** a run
+> that rejected rows now exits `3`, where it previously exited `1`. Because the
+> default `on_error` is `abort`, exit `3` may mean the run *stopped* at the first
+> partial — treat it as "stopped or finished with rejected rows", not "finished".
+> A check of `!= 0` ("anything went wrong") is unaffected; a check that tests
+> specifically for `1` should be updated to also handle `3`.
+
 ### Preflight is fail-fast
 
 Before writing `flows.yml`, `stage` runs a preflight over both the source data
@@ -118,8 +148,10 @@ Fluvo proposes an Odoo `account_type` for every account through a chain, most
 authoritative first:
 
 1. **Your override** — an edited `account_map.csv` (see below). Always wins.
-2. **RGS** — for XAF 4.0, a curated table maps the RGS reference code of the
-   common control and liquidity accounts.
+2. **RGS** — for XAF 4.0, the bundled `rgs_account_type` mapping set maps an
+   account's RGS reference code to a type by the longest group code that is a
+   prefix of it (so a deep leaf such as `BVorDebHad` is typed via its group
+   `BVorDeb`). The `source` column then reads `rgs:<group>`.
 3. **The Dutch numbering heuristic** — e.g. `13xx` → receivable, `16xx` →
    payable, `10xx–12xx` → bank/cash, `8xxx` → revenue.
 

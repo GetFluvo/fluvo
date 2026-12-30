@@ -940,12 +940,28 @@ def _render_flow_summary(results: list[StepResult], aborted: bool) -> None:
             )
 
     failed = [r for r in results if not r.outcome.ok]
+    partial = [r for r in results if r.outcome.status == "partial"]
     if failed:
         title = "[bold red]Flow run failed[/bold red]"
         border = "red"
         body += f"\n\n[bold red]{len(failed)} step(s) failed.[/bold red]"
         if aborted:
             body += " Run aborted at the first failure (on_error: abort)."
+    elif partial:
+        # No command failed, but rows were rejected — this exits 3, and under the
+        # default on_error: abort the run stopped at the first partial, so say so
+        # rather than imply everything after it ran.
+        title = "[bold yellow]Flow run: rows rejected[/bold yellow]"
+        border = "yellow"
+        body += (
+            f"\n\n[bold yellow]{len(partial)} step(s) rejected rows "
+            "(no command failed) — exit code 3.[/bold yellow]"
+        )
+        if aborted:
+            body += (
+                " Run aborted at the first partial step (on_error: abort); "
+                "later steps did not run."
+            )
     else:
         title = "[bold green]Flow run complete[/bold green]"
         border = "green"
@@ -1007,20 +1023,29 @@ def _render_dry_run(flow_file: "FlowFile", flows: "list[Flow]") -> None:
 
 
 def _write_run_summary_json(
-    path: str, results: list[StepResult], aborted: bool
+    path: str,
+    results: list[StepResult],
+    aborted: bool,
+    planned: int | None = None,
 ) -> None:
     """Write a machine-readable JSON summary of a flow run.
 
     The summary is written even when the run aborts, so a reconciliation report
     always has a per-step record (rows that failed, and where) rather than having
-    to parse the console output of a run that stopped early.
+    to parse the console output of a run that stopped early. When the run aborted,
+    ``totals.planned`` and ``totals.skipped`` expose how many steps never ran, so
+    a caller does not mistake an exit code of ``3`` for "every step ran".
 
     Args:
         path: Destination path for the JSON file.
         results: The step results from the run.
         aborted: Whether an ``on_error: abort`` stopped the run early.
+        planned: Total steps selected for the run (executed plus skipped). When
+            omitted, it defaults to the number that ran (nothing skipped).
     """
     import tempfile
+
+    from .lib.flow_runner import run_exit_code
 
     steps = [
         {
@@ -1034,8 +1059,11 @@ def _write_run_summary_json(
         }
         for r in results
     ]
+    planned_steps = planned if planned is not None else len(results)
     totals = {
+        "planned": planned_steps,
         "steps": len(results),
+        "skipped": max(planned_steps - len(results), 0),
         "ok": sum(1 for r in results if r.outcome.status == "ok"),
         "partial": sum(1 for r in results if r.outcome.status == "partial"),
         "failed": sum(1 for r in results if r.outcome.status == "failed"),
@@ -1045,6 +1073,7 @@ def _write_run_summary_json(
         "schema": "fluvo.flow-summary/1",
         "fluvo_version": get_version("fluvo"),
         "ok": not any(not r.outcome.succeeded for r in results),
+        "exit_code": run_exit_code(results),
         "aborted": aborted,
         "totals": totals,
         "steps": steps,
@@ -1147,11 +1176,13 @@ def run_project_flow(
         as_json: When True, render ``--list`` / ``--dry-run`` as JSON.
 
     Raises:
-        SystemExit: with code 1 if the file is invalid or any step failed.
+        SystemExit: with code 1 if the file is invalid or a step's command
+            failed, or code 3 if the run finished but a step rejected rows to a
+            fail file (see :func:`~fluvo.lib.flow_runner.run_exit_code`).
         click.UsageError: if ``--json`` is given without ``--list``/``--dry-run``.
     """
     from .lib.flow import VALID_COMMANDS, FlowError, parse_flow_file, select_flows
-    from .lib.flow_runner import any_failed, run_flows
+    from .lib.flow_runner import run_exit_code, run_flows
     from .lib.internal.ui import _show_error_panel
 
     # `--json` is an OUTPUT FORMAT for --list / --dry-run, never a run modifier.
@@ -1199,12 +1230,14 @@ def run_project_flow(
         f"Running {len(flows)} flow(s) from '{flow_file}': "
         f"{', '.join(f.name for f in flows)}"
     )
+    planned = sum(len(f.steps) for f in flows)
     results, aborted = run_flows(flows, _run_flow_step)
     _render_flow_summary(results, aborted)
     if summary_json:
-        _write_run_summary_json(summary_json, results, aborted)
-    if any_failed(results):
-        raise SystemExit(1)
+        _write_run_summary_json(summary_json, results, aborted, planned)
+    code = run_exit_code(results)
+    if code:
+        raise SystemExit(code)
 
 
 @click.group(

@@ -89,6 +89,20 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Changed
 
+- **BREAKING: the flow runner exits `3` when a step rejected rows and no command
+  failed, where it exited `1` before.** Exit `0` still means every step
+  converged. Exit `3` means no step's command failed but at least one step
+  rejected rows to a fail file (a `partial`). Because `on_error` defaults to
+  `abort`, such a run may have *stopped* at that step with later steps and flows
+  never run — so `3` is **not** "everything loaded bar the rejects". Check
+  `aborted` (and `totals.planned` vs `totals.steps`/`skipped`) in `--summary-json`
+  before a next phase acts on the run. Exit `1` is reserved for a step whose
+  command failed (a connection, structural or command error) and outranks a
+  partial in the same run. The grade is also written to `--summary-json` as
+  `exit_code`. This is the flow runner only (`fluvo --flow-file`); a single
+  `fluvo import` or other command keeps its own exit code. A `!= 0` check is
+  unaffected; a check that tests specifically for `1` should treat `3` as
+  "stopped or finished with rejected rows".
 - **The audit-file route now types accounts from the bundled RGS set, by longest
   group prefix.** Account typing loads the `rgs_account_type` mapping set (one
   source of truth, no second table in code) and matches an account's RGS code

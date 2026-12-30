@@ -2197,10 +2197,10 @@ def test_flow_runner_success_exits_zero(
 
 
 @patch("fluvo.__main__._run_flow_step")
-def test_flow_runner_failed_step_exits_nonzero(
+def test_flow_runner_failed_step_exits_one(
     mock_step: MagicMock, runner: CliRunner
 ) -> None:
-    """Any failed step makes the whole run exit non-zero (#251)."""
+    """A failed step (command errored) exits 1 (#251)."""
     from fluvo.lib.flow_runner import StepOutcome
 
     mock_step.return_value = StepOutcome(ok=False, error="boom")
@@ -2208,14 +2208,14 @@ def test_flow_runner_failed_step_exits_nonzero(
         with open("flows.yml", "w") as f:
             f.write(_TWO_FLOWS)
         result = runner.invoke(__main__.cli, ["--flow-file", "flows.yml"])
-        assert result.exit_code != 0
+        assert result.exit_code == 1
 
 
 @patch("fluvo.__main__._run_flow_step")
-def test_flow_runner_partial_import_exits_nonzero(
+def test_flow_runner_partial_import_exits_three(
     mock_step: MagicMock, runner: CliRunner
 ) -> None:
-    """A partial import (fail file has rows) exits non-zero, not 0 (#390)."""
+    """A partial import (rows rejected, no command error) exits 3, not 1 (#390)."""
     from fluvo.lib.flow_runner import StepOutcome
 
     mock_step.return_value = StepOutcome(ok=True, fail_file="x_fail.csv", fail_rows=6)
@@ -2223,9 +2223,42 @@ def test_flow_runner_partial_import_exits_nonzero(
         with open("flows.yml", "w") as f:
             f.write(_TWO_FLOWS)
         result = runner.invoke(__main__.cli, ["--flow-file", "flows.yml"])
-        assert result.exit_code != 0
+        assert result.exit_code == 3
         # on_error defaults to abort: the second flow's step must not run.
         assert mock_step.call_count == 1
+
+
+@patch("fluvo.__main__._run_flow_step")
+def test_flow_summary_json_records_exit_code_and_skipped_steps(
+    mock_step: MagicMock, runner: CliRunner
+) -> None:
+    """A partial that aborts the run: exit 3, aborted true, skipped steps visible.
+
+    Under the default ``on_error: abort`` the first partial step stops the run, so
+    exit code 3 must not be read as "every step ran". The summary records
+    ``aborted`` and ``totals.planned``/``skipped`` so a caller can tell.
+    """
+    import json
+
+    from fluvo.lib.flow_runner import StepOutcome
+
+    mock_step.return_value = StepOutcome(ok=True, fail_file="x_fail.csv", fail_rows=6)
+    with runner.isolated_filesystem():
+        with open("flows.yml", "w") as f:
+            f.write(_TWO_FLOWS)  # two flows, one step each
+        result = runner.invoke(
+            __main__.cli, ["--flow-file", "flows.yml", "--summary-json", "run.json"]
+        )
+        assert result.exit_code == 3
+        # Default abort: only the first flow's step ran.
+        assert mock_step.call_count == 1
+        summary = json.loads(Path("run.json").read_text())
+        assert summary["exit_code"] == 3
+        assert summary["ok"] is False
+        assert summary["aborted"] is True
+        assert summary["totals"]["planned"] == 2
+        assert summary["totals"]["steps"] == 1
+        assert summary["totals"]["skipped"] == 1
 
 
 @patch("fluvo.__main__._run_flow_step")
@@ -2461,7 +2494,9 @@ def test_write_run_summary_json_records_every_step(tmp_path: "Path") -> None:
     assert data["aborted"] is True
     assert data["ok"] is False  # a partial and a failed step
     assert data["totals"] == {
+        "planned": 3,  # no planned count passed: defaults to the steps that ran
         "steps": 3,
+        "skipped": 0,
         "ok": 1,
         "partial": 1,
         "failed": 1,

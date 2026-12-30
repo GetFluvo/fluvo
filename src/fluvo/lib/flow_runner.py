@@ -125,3 +125,40 @@ def any_failed(results: list[StepResult]) -> bool:
         bool: True if at least one step was not ``ok`` (drives the non-zero exit).
     """
     return any(not r.outcome.succeeded for r in results)
+
+
+#: The flow runner's exit code for a run that finished but rejected some rows.
+EXIT_PARTIAL = 3
+
+
+def run_exit_code(results: list[StepResult]) -> int:
+    """Grade a flow run into a process exit code.
+
+    A hard failure outranks rejected rows, so the code tells a caller *what kind*
+    of problem happened, not merely that one did:
+
+    - ``0`` — every step converged; nothing was rejected.
+    - :data:`EXIT_PARTIAL` (``3``) — no step's command failed, but at least one
+      step rejected rows to a fail file (a ``partial``). This does **not** mean
+      the run finished: because ``on_error`` defaults to ``abort``, a partial
+      step can have stopped the run with later steps and flows never run, so a
+      caller must not read ``3`` as "everything loaded bar the rejects" — check
+      whether the run aborted (``run_flows`` returns that; it is ``aborted`` in
+      the summary JSON) and read the fail files.
+    - ``1`` — at least one step's command failed (a ``failed`` step): a
+      connection, structural or command error, distinct from rejected rows.
+
+    This grades the *results*; it does not know whether the run aborted. The
+    caller pairs it with the ``aborted`` flag (see :func:`run_flows`).
+
+    Args:
+        results: The step results from :func:`run_flows`.
+
+    Returns:
+        int: ``0``, ``3`` or ``1`` as above.
+    """
+    if any(r.outcome.status == "failed" for r in results):
+        return 1
+    if any(r.outcome.status == "partial" for r in results):
+        return EXIT_PARTIAL
+    return 0
