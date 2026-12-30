@@ -154,9 +154,10 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   no `journal_id`), so grouping on the raw value sorted every line into a single
   trailing "empty" group — detaching each line from its move and making every
   move fail as unbalanced. A line now inherits its parent's group value and stays
-  with that move, so `--groupby journal_id` partitions whole moves. This makes a
-  parallel per-journal import (`--worker N --groupby journal_id`) a working,
-  linearly-scaling combination for journal entries.
+  with that move, so `--groupby journal_id` partitions whole moves instead of
+  scattering their lines. (A whole group is not yet pinned to a single worker, so
+  `--worker N --groupby journal_id` does not yet give conflict-free per-journal
+  parallelism — that is a separate change.)
 - **Four RGS reference codes in the audit-file type table were wrong and never
   matched.** `BVorHanDeb`, `BEivKap`, `WOmzNomGrp` and `WBedKanInd` are not real
   RGS codes, so receivables, equity, turnover and cost accounts carrying RGS
