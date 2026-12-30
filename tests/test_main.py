@@ -235,6 +235,88 @@ def test_import_command_exits_zero_on_benign_noop(
         mock_run_import.assert_called_once()
 
 
+@patch("fluvo.__main__.expected_fail_file")
+@patch("fluvo.__main__.run_import")
+def test_import_fail_on_partial_exits_nonzero_when_rows_rejected(
+    mock_run_import: MagicMock, mock_expected: MagicMock, runner: CliRunner
+) -> None:
+    """--fail-on-partial exits non-zero when rows landed in the fail file."""
+    mock_run_import.return_value = {"a": 1}  # a successful (dict) run
+    with runner.isolated_filesystem():
+        with open("conn.conf", "w") as f:
+            f.write("[Connection]")
+        with open("my_fail.csv", "w") as f:
+            f.write("id,name\nr1,bad one\nr2,bad two\n")  # header + 2 rejected rows
+        mock_expected.return_value = "my_fail.csv"
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "import",
+                "--connection-file",
+                "conn.conf",
+                "--file",
+                "my.csv",
+                "--model",
+                "res.partner",
+                "--fail-on-partial",
+            ],
+        )
+        assert result.exit_code != 0
+
+
+@patch("fluvo.__main__.expected_fail_file")
+@patch("fluvo.__main__.run_import")
+def test_import_fail_on_partial_exits_zero_when_no_rows_rejected(
+    mock_run_import: MagicMock, mock_expected: MagicMock, runner: CliRunner
+) -> None:
+    """--fail-on-partial stays exit 0 when the fail file is absent/header-only."""
+    mock_run_import.return_value = {"a": 1}
+    with runner.isolated_filesystem():
+        with open("conn.conf", "w") as f:
+            f.write("[Connection]")
+        mock_expected.return_value = "my_fail.csv"  # never created
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "import",
+                "--connection-file",
+                "conn.conf",
+                "--file",
+                "my.csv",
+                "--model",
+                "res.partner",
+                "--fail-on-partial",
+            ],
+        )
+        assert result.exit_code == 0
+
+
+@patch("fluvo.__main__.run_import")
+def test_import_partial_stays_zero_without_the_flag(
+    mock_run_import: MagicMock, runner: CliRunner
+) -> None:
+    """Without --fail-on-partial a partial import keeps exit 0 (the #247 contract)."""
+    mock_run_import.return_value = {"a": 1}
+    with runner.isolated_filesystem():
+        with open("conn.conf", "w") as f:
+            f.write("[Connection]")
+        with open("my_fail.csv", "w") as f:
+            f.write("id,name\nr1,bad one\n")  # rejected rows present, but flag is off
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "import",
+                "--connection-file",
+                "conn.conf",
+                "--file",
+                "my.csv",
+                "--model",
+                "res.partner",
+            ],
+        )
+        assert result.exit_code == 0
+
+
 @patch("fluvo.__main__.run_export")
 def test_export_command_calls_runner(
     mock_run_export: MagicMock, runner: CliRunner

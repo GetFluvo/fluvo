@@ -7,6 +7,16 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ## [Unreleased]
 
+### Added
+
+- **`fluvo import --fail-on-partial` makes a partial import exit non-zero.** By
+  default a partial import (Odoo rejected some rows to the fail file) still exits
+  0 and the fail file is the signal, matching the long-standing contract. Pass
+  `--fail-on-partial` to have the command exit non-zero when any rows land in the
+  fail file, for stricter automation. "Partial" is counted exactly as in a flow
+  run (the shared `_count_fail_file_rows`), so the word means one thing across
+  fluvo. The audit-file stage does not set the flag.
+
 ## [0.5.0] — 2026-12-30
 
 ### Added
