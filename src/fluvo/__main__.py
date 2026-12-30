@@ -1019,6 +1019,8 @@ def _write_run_summary_json(
         results: The step results from the run.
         aborted: Whether an ``on_error: abort`` stopped the run early.
     """
+    import tempfile
+
     steps = [
         {
             "flow": r.flow,
@@ -1046,9 +1048,19 @@ def _write_run_summary_json(
         "totals": totals,
         "steps": steps,
     }
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(summary, handle, indent=2, sort_keys=True)
-        handle.write("\n")
+    # Write to a sibling temp file and rename, so a reader (a reconciliation step)
+    # never sees a half-written summary.
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".fluvo_summary_", suffix=".json", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(summary, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(tmp, path)
+    finally:
+        # A successful replace renamed tmp away; anything left is a failed write.
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 def run_project_flow(
@@ -1171,6 +1183,16 @@ def cli(
     # If a subcommand is invoked, it's Single-Action mode. Let it proceed.
     if ctx.invoked_subcommand is not None:
         return
+
+    # Clear any summary file from a previous run up front, so an early exit — an
+    # invalid flow file, a bad --var, an unknown --run, or --dry-run — never
+    # leaves a stale `ok: true` report for a reconciliation step to misread. A
+    # real run writes a fresh one at the end.
+    if summary_json and os.path.exists(summary_json):
+        try:
+            os.remove(summary_json)
+        except OSError as exc:  # pragma: no cover - best-effort cleanup
+            log.debug(f"Could not remove stale summary file {summary_json}: {exc}")
 
     # --- Project Mode Logic ---
     effective_flow_file = flow_file

@@ -2474,6 +2474,25 @@ def test_summary_json_is_written_even_when_a_step_fails(
     assert data["totals"]["failed"] == 1
 
 
+def test_summary_json_from_a_previous_run_is_cleared_on_an_early_exit(
+    runner: CliRunner, tmp_path: "Path"
+) -> None:
+    """A stale `ok: true` report never survives an invalid-flow-file early exit."""
+    with runner.isolated_filesystem(temp_dir=tmp_path):
+        stale = Path("summary.json")
+        stale.write_text('{"ok": true, "note": "from a previous, successful run"}\n')
+        with open("flows.yml", "w") as f:
+            f.write("version: 1\nflows: not-a-list\n")  # invalid: flows must be a list
+        result = runner.invoke(
+            __main__.cli,
+            ["--flow-file", "flows.yml", "--summary-json", "summary.json"],
+        )
+        assert result.exit_code == 1  # the flow file is invalid
+        # The stale report is gone, so a reconciliation step cannot read the old
+        # `ok: true` for a run that never started.
+        assert not stale.exists()
+
+
 _DRY_RUN_FLOW = """
 version: 1
 vars:
