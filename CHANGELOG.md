@@ -9,6 +9,13 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Added
 
+- **The audit-file `account_map.csv` now shows each account's `rgs_code` and
+  `acc_tp`.** Staging writes the source RGS reference code (4.0 `RGScode`) and
+  the balance/profit-and-loss letter (`B`/`P`) alongside each account's proposed
+  type, so a consultant can review the typing against the RGS and build a
+  reusable map keyed on the stable RGS code instead of the account number —
+  without re-parsing the audit file. The columns are informational: extra
+  columns are ignored when an edited map is read back, so older maps still load.
 - **`fluvo mapgen` drafts a mapping from a source file and a target model.**
   It reads the source file's column headers and the model's field schema and
   proposes a `mapping:` rule per column deterministically from the names: a

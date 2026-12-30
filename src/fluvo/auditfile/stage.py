@@ -12,8 +12,11 @@
   carries a bank account); its load step is omitted when there are none.
 * ``open_invoices.csv`` — in cutover, one draft invoice/bill per open AR/AP item
   on the clearing account (``invoice_line_ids/...`` shape); omitted when none.
-* ``account_map.csv`` — the editable account-typing proposals. Edit it and pass
-  ``--account-map`` on a re-stage to override the mapper chain.
+* ``account_map.csv`` — the editable account-typing proposals. Each row also
+  carries the source ``rgs_code`` (the 4.0 RGS reference) and ``acc_tp`` (``B``
+  balance / ``P`` profit-and-loss) for review and for keying a reusable map on a
+  stable code rather than the account number. Edit it and pass ``--account-map``
+  on a re-stage to override the mapper chain; extra columns are ignored on read.
 * ``account_matches.csv`` — in a ``--match-accounts`` run, the reviewable pairing
   of each source account with the existing target account it was referenced onto.
 * ``partner_aliases.csv`` — every source customer/supplier id mapped to the

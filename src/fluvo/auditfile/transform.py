@@ -56,6 +56,7 @@ import polars as pl
 from ..lib.core import InputError
 from .canonical import (
     ACCOUNT_BALANCE,
+    ACCOUNT_PROFIT_LOSS,
     JOURNAL_BANK,
     JOURNAL_CASH,
     JOURNAL_PURCHASE,
@@ -378,6 +379,9 @@ class AccountDecision:
             :data:`SRC_RGS`, :data:`SRC_HEURISTIC`, :data:`SRC_FALLBACK`.
         kind: The canonical account kind from the source (balance / profit_loss
             / unknown), kept to cross-check the chosen Odoo type.
+        lead_code: The source RGS reference code (4.0 ``RGScode``), if any —
+            carried through so ``account_map.csv`` can show it for review and
+            for mapping on a stable code rather than the account number.
     """
 
     account_id: str
@@ -387,6 +391,7 @@ class AccountDecision:
     reconcile: bool
     source: str
     kind: str = ""
+    lead_code: str = ""
 
     @property
     def kind_conflict(self) -> bool:
@@ -396,8 +401,6 @@ class AccountDecision:
             bool: True when the source says profit-and-loss but the type is a
             balance-sheet type, or vice versa. Unknown kinds never conflict.
         """
-        from .canonical import ACCOUNT_BALANCE, ACCOUNT_PROFIT_LOSS
-
         is_pl_type = self.account_type in _PL_TYPES
         if self.kind == ACCOUNT_PROFIT_LOSS:
             return not is_pl_type
@@ -564,6 +567,7 @@ def _decide_accounts(
                 ),
                 source=source,
                 kind=kind,
+                lead_code=str(row.get("lead_code") or ""),
             )
         )
     return decisions
@@ -916,6 +920,8 @@ def _account_map_frame(
             "name": d.name,
             "account_type": d.account_type,
             "reconcile": "True" if d.reconcile else "False",
+            "rgs_code": d.lead_code,
+            "acc_tp": _acc_tp(d.kind),
             "source": d.source,
             "target_xmlid": matches.get(d.account_id, ""),
         }
@@ -927,10 +933,30 @@ def _account_map_frame(
         "name",
         "account_type",
         "reconcile",
+        "rgs_code",
+        "acc_tp",
         "source",
         "target_xmlid",
     ]
     return pl.DataFrame(rows, schema={c: pl.String for c in columns})
+
+
+def _acc_tp(kind: str) -> str:
+    """Render the canonical account kind as the XAF ``accTp`` letter.
+
+    Args:
+        kind: The canonical kind (``ACCOUNT_BALANCE`` / ``ACCOUNT_PROFIT_LOSS`` /
+            unknown).
+
+    Returns:
+        str: ``"B"`` for a balance-sheet account, ``"P"`` for a profit-and-loss
+        account, or ``""`` when the kind is unknown.
+    """
+    if kind == ACCOUNT_BALANCE:
+        return "B"
+    if kind == ACCOUNT_PROFIT_LOSS:
+        return "P"
+    return ""
 
 
 def _classify_matches(
