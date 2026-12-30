@@ -62,6 +62,45 @@ def _count_csv_records(
         return 0
 
 
+def _count_fail_records(
+    filepath: str, separator: str, encoding: str, o2m: bool
+) -> tuple[int, int]:
+    """Count fail-file failures in one unit: ``(records, line_rows)``.
+
+    The end-of-import panel reports ``succeeded`` as records (``len(id_map)``,
+    one id per parent), so ``failed`` must be records too or the two mix units.
+    Outside ``--o2m`` every data row is a record. In ``--o2m`` mode a record is a
+    parent row (non-empty ``id``); the continuation line rows (empty ``id``) that
+    land in the fail file alongside a failed move are counted separately, so a
+    failed group's line rows cannot inflate the failure count past its moves.
+
+    Args:
+        filepath: Path to the fail file (same layout as the input, plus a
+            trailing reason column).
+        separator: Field delimiter (row boundaries stay quote-aware).
+        encoding: File encoding.
+        o2m: Whether this was a one-to-many load.
+
+    Returns:
+        tuple[int, int]: ``(failed_records, failed_line_rows)``. Outside o2m (or
+        when the file has no ``id`` column) ``failed_line_rows`` is 0 and
+        ``failed_records`` is the data-row count.
+    """
+    try:
+        with open(filepath, newline="", encoding=encoding) as f:
+            rows = list(csv.reader(f, delimiter=separator))
+    except FileNotFoundError:
+        return 0, 0
+    if len(rows) <= 1:
+        return 0, 0
+    header, data = rows[0], rows[1:]
+    if not (o2m and "id" in header):
+        return len(data), 0
+    id_index = header.index("id")
+    parents = sum(1 for r in data if len(r) > id_index and str(r[id_index]).strip())
+    return parents, len(data) - parents
+
+
 def _infer_model_from_filename(filename: str) -> str | None:
     """Tries to guess the Odoo model from a CSV filename."""
     basename = Path(filename).stem
@@ -1554,8 +1593,14 @@ def run_import(  # noqa: C901
         # it holds BOTH passes' failures. stats["failed_records"] is pass-1 only,
         # so a clean pass 1 + failing pass 2 would wrongly read as 0. QUOTE_ALL
         # means an error with hard newlines spans several physical lines, so the
-        # old `_count_lines - 1` overcounted.
-        num_failed = _count_csv_records(fail_output_file, separator, encoding)
+        # old `_count_lines - 1` overcounted. Count in the SAME unit as
+        # `num_imported` (records): in o2m `len(id_map)` is one id per parent, so
+        # failures must be parent records too — the continuation line rows are
+        # reported separately, never folded into the failure count.
+        num_failed, fail_line_rows = _count_fail_records(
+            fail_output_file, separator, encoding, o2m
+        )
+        fail_line_suffix = f" ({fail_line_rows} line row(s))" if fail_line_rows else ""
         # Group the failures by *who decides* (#299), read back from the fail
         # file — a decoupled, post-hoc tally that never touches the counters.
         bucket_counts = buckets.bucket_counts_from_fail_file(
@@ -1574,7 +1619,7 @@ def run_import(  # noqa: C901
             Panel(
                 f"Partial import for [cyan]{model}[/cyan]: "
                 f"[green]{num_imported}[/green] succeeded, "
-                f"[red]{num_failed}[/red] failed. "
+                f"[red]{num_failed}[/red] failed{fail_line_suffix}. "
                 f"See {fail_output_file} for failed records."
                 f"\n{throughput_line}" + bucket_suffix + company_suffix,
                 title="[bold yellow]Import Partially Complete[/bold yellow]",

@@ -9,6 +9,7 @@ import pytest
 
 from fluvo.importer import (
     _count_csv_records,
+    _count_fail_records,
     _count_lines,
     _get_env_from_config,
     _get_fail_filename,
@@ -1288,6 +1289,53 @@ class TestImporterEdgeCases:
             writer.writerow(["r1", "A", "err;with;semicolons\nand newline"])
             writer.writerow(["r2", "B", "ok"])
         assert _count_csv_records(str(file_path), separator=";") == 2
+
+    def test_count_fail_records_non_o2m_counts_rows(self, tmp_path: Path) -> None:
+        """Outside o2m every data row is a record; no line rows reported."""
+        file_path = tmp_path / "res_partner_fail.csv"
+        with open(file_path, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh, quoting=csv.QUOTE_ALL)
+            writer.writerow(["id", "name", "_ERROR_REASON"])
+            writer.writerow(["r1", "A", "err"])
+            writer.writerow(["r2", "B", "err"])
+        assert _count_fail_records(str(file_path), ",", "utf-8", o2m=False) == (2, 0)
+
+    def test_count_fail_records_o2m_counts_parents_not_rows(
+        self, tmp_path: Path
+    ) -> None:
+        """In o2m a failed move is one record; its line rows are reported apart.
+
+        Two failed moves (a 2-row and a 3-row) write 5 rows to the fail file.
+        Counted as rows that reads as 5 failed next to a record-counted
+        ``succeeded`` — the mix this fixes. The record count is 2, with 3 line
+        rows separate.
+        """
+        file_path = tmp_path / "account_move_fail.csv"
+        with open(file_path, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh, quoting=csv.QUOTE_ALL)
+            writer.writerow(["id", "journal_id/id", "line_ids/debit", "_ERROR_REASON"])
+            writer.writerow(["move_1", "j", "100", "not balanced"])
+            writer.writerow(["", "", "-100", "not balanced"])
+            writer.writerow(["move_2", "j", "50", "not balanced"])
+            writer.writerow(["", "", "-30", "not balanced"])
+            writer.writerow(["", "", "-20", "not balanced"])
+        assert _count_fail_records(str(file_path), ",", "utf-8", o2m=True) == (2, 3)
+
+    def test_count_fail_records_missing_file(self) -> None:
+        """A missing fail file is zero failures, zero line rows."""
+        assert _count_fail_records("/nonexistent/fail.csv", ",", "utf-8", o2m=True) == (
+            0,
+            0,
+        )
+
+    def test_count_fail_records_o2m_without_id_column(self, tmp_path: Path) -> None:
+        """o2m is requested but the fail file has no 'id' column: count rows."""
+        file_path = tmp_path / "fail.csv"
+        with open(file_path, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh, quoting=csv.QUOTE_ALL)
+            writer.writerow(["name", "_ERROR_REASON"])
+            writer.writerow(["A", "err"])
+        assert _count_fail_records(str(file_path), ",", "utf-8", o2m=True) == (1, 0)
 
     @patch("fluvo.importer._show_error_panel")
     def test_run_import_context_type_error(self, mock_show_error: MagicMock) -> None:

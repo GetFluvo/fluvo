@@ -151,6 +151,15 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   across the default, small `--size`, `--groupby`, and a forced slow-server
   throttle; a property test covers the helper for arbitrary sizes and line
   counts.
+- **The end-of-import summary no longer mixes records and rows in `--o2m`.** The
+  "Partial import" panel reported `succeeded` as records (one id per parent move)
+  but counted `failed` as fail-file rows, so a failed move's continuation lines
+  inflated the failure figure against a records-based success figure (a 2-move
+  failure reading as 5 failed). Failures are now counted in the same unit as
+  succeeded — parent records in `--o2m` — with the continuation line rows reported
+  separately (`N failed (M line row(s))`), matching how the throughput line and the
+  internal record-reconciliation check (which already use records) read. Outside
+  `--o2m` the count is unchanged.
 - **`--groupby` with a column the file does not have no longer imports nothing
   and reports success.** The missing column was swallowed deep in batch creation,
   which yielded no batches, so the import "completed" with zero records and exit
