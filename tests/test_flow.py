@@ -442,6 +442,35 @@ def test_paths_flow_dir_resolves_relative_options(tmp_path: Path) -> None:
     assert step.with_["model"] == "res.partner"
 
 
+def test_paths_flow_dir_resolves_every_command_path_option(tmp_path: Path) -> None:
+    """With path_options, flow_dir resolves all of a command's path options."""
+    text = """
+version: 1
+paths: flow_dir
+flows:
+  - name: f
+    steps:
+      - run: compare
+        with:
+          connection_file: conf/a.conf
+          source_file: data/b.csv
+          output_dir: out
+          model: res.partner
+"""
+    # The executor passes this, derived from the command's click.Path options.
+    path_options = {"compare": {"connection_file", "source_file", "output_dir"}}
+    step = (
+        parse_flow_file(_write(tmp_path, text), path_options=path_options)
+        .flows[0]
+        .steps[0]
+    )
+    assert step.with_["connection_file"] == _resolved(tmp_path, "conf/a.conf")
+    assert step.with_["source_file"] == _resolved(tmp_path, "data/b.csv")
+    assert step.with_["output_dir"] == _resolved(tmp_path, "out")
+    # A non-path option is never resolved.
+    assert step.with_["model"] == "res.partner"
+
+
 def test_paths_cwd_is_the_default_and_leaves_paths_untouched(tmp_path: Path) -> None:
     """The default `paths: cwd` leaves every relative option as written."""
     default = parse_flow_file(
