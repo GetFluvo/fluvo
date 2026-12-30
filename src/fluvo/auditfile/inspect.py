@@ -34,17 +34,32 @@ _COUNT_LABELS: tuple[tuple[str, str], ...] = (
 )
 
 
+#: Schema tag on the ``inspect --json`` object, so a consumer can tell the shape
+#: it is reading and a later format change stays detectable.
+LEDGER_SUMMARY_SCHEMA = "fluvo.ledger-summary/1"
+
+
 def summary_to_dict(summary: LedgerSummary) -> dict[str, object]:
     """Render a summary as a JSON-ready dict, including derived fields.
+
+    Money totals are rounded to two decimals, so a reader comparing them against
+    the file's control totals is not handed a binary-float artifact
+    (``983263.4199999999`` for a file that declared ``983263.42``). They stay
+    JSON numbers, so a consumer that already read them as numbers is unaffected.
+    A ``schema`` tag names the shape for forward compatibility.
 
     Args:
         summary: The summary to serialise.
 
     Returns:
-        dict[str, object]: The summary's fields plus the derived ``balanced``
-        flag, suitable for :func:`json.dumps`.
+        dict[str, object]: The summary's fields (money totals rounded to two
+        decimals) plus the ``schema`` tag and the derived ``balanced`` flag,
+        suitable for :func:`json.dumps`.
     """
     data = dataclasses.asdict(summary)
+    data["schema"] = LEDGER_SUMMARY_SCHEMA
+    data["total_debit"] = round(summary.total_debit, 2)
+    data["total_credit"] = round(summary.total_credit, 2)
     data["balanced"] = summary.balanced
     return data
 
