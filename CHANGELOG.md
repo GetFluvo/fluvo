@@ -7,6 +7,8 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-30
+
 ### Added
 
 - **A run's `--summary-json` records the mapping sets it loaded from.** Each
