@@ -92,6 +92,19 @@ grade is written to `--summary-json` as `exit_code`, alongside `aborted` and
 got. This grading is **only** the flow runner; a single `fluvo import` (or other
 command) keeps its own exit code.
 
+**Where the rejected rows land.** Each import step writes its fail file next to
+the staged CSVs, under a subdirectory named for the connection file's stem:
+
+```
+./stage/<connection-stem>/<csv-stem>_<model>_fail.csv
+# e.g. ./stage/target_sandbox/moves_account_move_fail.csv
+```
+
+A fail file is *always* written and is header-only when nothing failed, so its
+mere presence tells you nothing. Rather than open each CSV and count rows, read
+the `--summary-json`: every step carries its `fail_file` path and its `fail_rows`
+count, and `totals.fail_rows` sums them across the run.
+
 > **Changed in a recent release (breaking for scripts that test `== 1`):** a run
 > that rejected rows now exits `3`, where it previously exited `1`. Because the
 > default `on_error` is `abort`, exit `3` may mean the run *stopped* at the first

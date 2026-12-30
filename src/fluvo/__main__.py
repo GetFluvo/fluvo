@@ -1996,6 +1996,13 @@ def auditfile_stage_cmd(
     Nothing is *written* to Odoo; ``--match-accounts`` only *reads* the target
     chart to reference accounts that already exist, and ``--post`` only changes
     what the *generated* flow will do (the load stays draft unless asked).
+
+    When the load rejects rows, each step's fail file lands next to the staged
+    CSVs, under a subdirectory named for the connection file's stem:
+    ``<out>/<connection-stem>/<csv-stem>_<model>_fail.csv``. A fail file is always
+    written and is header-only when nothing failed, so run the load with
+    ``--summary-json <path>`` and read each step's ``fail_file`` and ``fail_rows``
+    rather than relying on a fail file's mere presence.
     """
     from rich.console import Console
 
