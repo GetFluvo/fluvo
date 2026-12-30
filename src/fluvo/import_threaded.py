@@ -7,6 +7,7 @@ data into an Odoo instance.
 import ast
 import concurrent.futures
 import csv
+import queue
 import re
 import sys
 import time
@@ -3142,6 +3143,90 @@ def _execute_pass_2_load_batch(
     )
 
 
+def _new_aggregate() -> dict[str, Any]:
+    """Return a fresh, empty aggregate for a pass's worker results.
+
+    Returns:
+        dict[str, Any]: The zeroed aggregate with the keys every pass fills in.
+    """
+    return {
+        "id_map": {},
+        "failed_lines": [],
+        "failed_writes": [],
+        "successful_writes": 0,
+        "fallback_records": 0,
+        "connection_errors": 0,
+    }
+
+
+def _apply_batch_result(
+    result: dict[str, Any],
+    aggregated: dict[str, Any],
+    counters: dict[str, int],
+    rpc_thread: RPCThreadImport,
+    thread_state: dict[str, Any],
+) -> None:
+    """Fold one worker's batch result into the aggregate.
+
+    Shared by the shared-pool pass (:func:`_run_threaded_pass`) and the per-group
+    pass (:func:`_run_grouped_pass`) so the two never drift. It updates the id map,
+    failure lists and running counters, writes any failed rows to the fail file
+    **immediately** (and flushes) so they survive a later abort, prints a batch
+    error, advances the progress bar, and trips ``abort_flag`` after too many
+    consecutive failures. Both callers invoke it from a single thread (the main
+    one draining results), so it needs no lock of its own.
+
+    Args:
+        result: One batch's result dict from the worker function.
+        aggregated: The running aggregate to update in place.
+        counters: Mutable ``{"consecutive_failures", "successful_batches"}``.
+        rpc_thread: The thread manager (fail file, progress bar, abort flag).
+        thread_state: Shared state, read for the adaptive-throttle recovery hint.
+    """
+    if result.get("success", False):
+        counters["successful_batches"] += 1
+        counters["consecutive_failures"] = 0
+        # Gradually reduce adaptive throttle after successful batches.
+        current_throttle = thread_state.get("adaptive_throttle", 0.0)
+        if current_throttle > 0:
+            new_throttle = max(0.0, current_throttle - 0.5)
+            thread_state["adaptive_throttle"] = new_throttle
+            if new_throttle == 0:
+                rpc_thread.progress.console.print(
+                    "[green]INFO:[/green] Server recovered. Adaptive throttle disabled."
+                )
+    else:
+        counters["consecutive_failures"] += 1
+        if counters["consecutive_failures"] >= 50:
+            log.error(
+                f"Aborting import: Multiple "
+                f"({counters['consecutive_failures']}) consecutive batches have"
+                f" failed."
+            )
+            rpc_thread.abort_flag = True
+
+    aggregated["id_map"].update(result.get("id_map", {}))
+    aggregated["failed_writes"].extend(result.get("failed_writes", []))
+    aggregated["successful_writes"] += result.get("successful_writes", 0)
+    aggregated["fallback_records"] += result.get("fallback_records", 0)
+    aggregated["connection_errors"] += result.get("connection_errors", 0)
+    failed_lines = result.get("failed_lines", [])
+    if failed_lines:
+        aggregated["failed_lines"].extend(failed_lines)
+        if rpc_thread.writer and rpc_thread.fail_handle:
+            rpc_thread.writer.writerows(failed_lines)
+            rpc_thread.fail_handle.flush()  # Force write to disk
+
+    error_summary = result.get("error_summary")
+    if error_summary:
+        pretty_error = _format_odoo_error(error_summary)
+        rpc_thread.progress.console.print(
+            f"[bold red]Batch Error:[/bold red] {pretty_error}"
+        )
+
+    rpc_thread.progress.update(rpc_thread.task_id, advance=1)
+
+
 def _run_threaded_pass(  # noqa: C901
     rpc_thread: RPCThreadImport,
     target_func: Any,
@@ -3241,66 +3326,17 @@ def _run_threaded_pass(  # noqa: C901
             futures.add(rpc_thread.spawn_thread(target_func, args))
             batch_count += 1
 
-    aggregated: dict[str, Any] = {
-        "id_map": {},
-        "failed_lines": [],
-        "failed_writes": [],
-        "successful_writes": 0,
-        "fallback_records": 0,
-        "connection_errors": 0,
-    }
-    consecutive_failures = 0
-    successful_batches = 0
+    aggregated = _new_aggregate()
+    counters = {"consecutive_failures": 0, "successful_batches": 0}
     original_description = rpc_thread.progress.tasks[rpc_thread.task_id].description
 
     try:
         for future in concurrent.futures.as_completed(futures):
             try:
                 result = future.result()
-                is_successful_batch = result.get("success", False)
-                if is_successful_batch:
-                    successful_batches += 1
-                    consecutive_failures = 0
-                    # Gradually reduce adaptive throttle after successful batches
-                    current_throttle = thread_state.get("adaptive_throttle", 0.0)
-                    if current_throttle > 0:
-                        new_throttle = max(0.0, current_throttle - 0.5)
-                        thread_state["adaptive_throttle"] = new_throttle
-                        if new_throttle == 0:
-                            rpc_thread.progress.console.print(
-                                "[green]INFO:[/green] Server recovered. "
-                                "Adaptive throttle disabled."
-                            )
-                else:
-                    consecutive_failures += 1
-                    if consecutive_failures >= 50:
-                        log.error(
-                            f"Aborting import: Multiple "
-                            f"({consecutive_failures}) consecutive batches have"
-                            f" failed."
-                        )
-                        rpc_thread.abort_flag = True
-
-                aggregated["id_map"].update(result.get("id_map", {}))
-                aggregated["failed_writes"].extend(result.get("failed_writes", []))
-                aggregated["successful_writes"] += result.get("successful_writes", 0)
-                aggregated["fallback_records"] += result.get("fallback_records", 0)
-                aggregated["connection_errors"] += result.get("connection_errors", 0)
-                failed_lines = result.get("failed_lines", [])
-                if failed_lines:
-                    aggregated["failed_lines"].extend(failed_lines)
-                    if rpc_thread.writer and rpc_thread.fail_handle:
-                        rpc_thread.writer.writerows(failed_lines)
-                        rpc_thread.fail_handle.flush()  # Force write to disk
-
-                error_summary = result.get("error_summary")
-                if error_summary:
-                    pretty_error = _format_odoo_error(error_summary)
-                    rpc_thread.progress.console.print(
-                        f"[bold red]Batch Error:[/bold red] {pretty_error}"
-                    )
-
-                rpc_thread.progress.update(rpc_thread.task_id, advance=1)
+                _apply_batch_result(
+                    result, aggregated, counters, rpc_thread, thread_state
+                )
 
             except Exception as e:
                 log.error(f"A worker thread failed unexpectedly: {e}", exc_info=True)
@@ -3327,7 +3363,7 @@ def _run_threaded_pass(  # noqa: C901
             refresh=True,
         )
     finally:
-        if futures and successful_batches == 0:
+        if futures and counters["successful_batches"] == 0:
             log.error("Aborting import: All processed batches failed.")
             rpc_thread.abort_flag = True
         # Use console.print instead of log.info because logging is suppressed
@@ -3374,93 +3410,81 @@ def _run_grouped_pass(  # noqa: C901
 
     Returns:
         tuple[dict[str, Any], bool]: The aggregated results and the abort flag.
-
-    Raises:
-        Exception: If a worker thread fails unexpectedly; re-raised after the pass
-            is marked aborted.
     """
+    # Each worker runs one chain and puts its batch results on a shared queue as
+    # they finish; the main thread drains the queue and folds each result in at
+    # once (via the same helper the shared-pool pass uses). So a batch's failed
+    # rows reach the fail file and its ids reach the aggregate the moment it
+    # completes — not only after its whole chain is done — which keeps the
+    # "failed rows are in the fail file, nothing is silently lost" promise even
+    # if a later batch in the chain crashes or the run is aborted. The queue is
+    # unbounded, so a worker never blocks on put even once the main thread stops
+    # draining.
+    result_queue: queue.Queue[Any] = queue.Queue()
+    chain_done = object()  # sentinel: one per chain, emitted when its worker exits
 
-    def run_chain(chain: list[tuple[int, list[list[Any]]]]) -> list[dict[str, Any]]:
-        chain_results: list[dict[str, Any]] = []
-        for i, (num, data) in enumerate(chain):
-            if rpc_thread.abort_flag:
-                break
-            if batch_delay > 0 and i > 0:
-                time.sleep(batch_delay)
-            if target_func.__name__ == "_execute_write_batch":
-                args = [thread_state, data, num]
-            else:
-                args = [thread_state, data, thread_state.get("batch_header"), num]
-            chain_results.append(target_func(*args))
-        return chain_results
+    def run_chain(chain: list[tuple[int, list[list[Any]]]]) -> None:
+        try:
+            for i, (num, data) in enumerate(chain):
+                if rpc_thread.abort_flag:
+                    break
+                if batch_delay > 0 and i > 0:
+                    time.sleep(batch_delay)
+                if target_func.__name__ == "_execute_write_batch":
+                    args = [thread_state, data, num]
+                else:
+                    args = [thread_state, data, thread_state.get("batch_header"), num]
+                try:
+                    result = target_func(*args)
+                except Exception as exc:  # reported on the main thread, not here
+                    result_queue.put(("error", exc))
+                    return
+                result_queue.put(("result", result))
+        finally:
+            result_queue.put(chain_done)
 
     futures = {rpc_thread.spawn_thread(run_chain, [chain]) for chain in chains}
-    aggregated: dict[str, Any] = {
-        "id_map": {},
-        "failed_lines": [],
-        "failed_writes": [],
-        "successful_writes": 0,
-        "fallback_records": 0,
-        "connection_errors": 0,
-    }
-    consecutive_failures = 0
-    successful_batches = 0
+    aggregated = _new_aggregate()
+    counters = {"consecutive_failures": 0, "successful_batches": 0}
     original_description = rpc_thread.progress.tasks[rpc_thread.task_id].description
+    chains_remaining = len(chains)
 
     try:
-        for future in concurrent.futures.as_completed(futures):
-            try:
-                for result in future.result():
-                    if result.get("success", False):
-                        successful_batches += 1
-                        consecutive_failures = 0
-                    else:
-                        consecutive_failures += 1
-                        if consecutive_failures >= 50:
-                            log.error(
-                                f"Aborting import: Multiple ({consecutive_failures}) "
-                                f"consecutive batches have failed."
-                            )
-                            rpc_thread.abort_flag = True
-
-                    aggregated["id_map"].update(result.get("id_map", {}))
-                    aggregated["failed_writes"].extend(result.get("failed_writes", []))
-                    aggregated["successful_writes"] += result.get(
-                        "successful_writes", 0
-                    )
-                    aggregated["fallback_records"] += result.get("fallback_records", 0)
-                    aggregated["connection_errors"] += result.get(
-                        "connection_errors", 0
-                    )
-                    failed_lines = result.get("failed_lines", [])
-                    if failed_lines:
-                        aggregated["failed_lines"].extend(failed_lines)
-                        if rpc_thread.writer and rpc_thread.fail_handle:
-                            rpc_thread.writer.writerows(failed_lines)
-                            rpc_thread.fail_handle.flush()
-
-                    error_summary = result.get("error_summary")
-                    if error_summary:
-                        rpc_thread.progress.console.print(
-                            f"[bold red]Batch Error:[/bold red] "
-                            f"{_format_odoo_error(error_summary)}"
-                        )
-                    rpc_thread.progress.update(rpc_thread.task_id, advance=1)
-            except Exception as e:
-                log.error(f"A worker thread failed unexpectedly: {e}", exc_info=True)
+        # Drain until every chain has signalled it is done. Abort does not break
+        # the loop: a worker stops spawning new batches once abort_flag is set,
+        # but results it already produced are still folded in (and written out).
+        while chains_remaining > 0:
+            item = result_queue.get()
+            if item is chain_done:
+                chains_remaining -= 1
+                continue
+            kind, payload = item
+            if kind == "error":
+                # An unexpected worker failure. Abort the whole pass visibly and
+                # mark it unsuccessful (success False -> same non-zero exit as the
+                # shared-pool path), but keep every batch already folded in rather
+                # than discarding the aggregate.
+                log.error(
+                    f"A worker thread failed unexpectedly: {payload}", exc_info=payload
+                )
                 rpc_thread.abort_flag = True
                 rpc_thread.progress.console.print(
-                    f"[bold red]Worker Failed: {e}[/bold red]"
+                    f"[bold red]Worker Failed: {payload}[/bold red]"
                 )
-                raise
-            if rpc_thread.abort_flag:
-                break
+                rpc_thread.progress.update(
+                    rpc_thread.task_id,
+                    description="[bold red]FAIL:[/bold red] "
+                    "Worker failed unexpectedly.",
+                    refresh=True,
+                )
+                continue
+            _apply_batch_result(payload, aggregated, counters, rpc_thread, thread_state)
     except KeyboardInterrupt:
         log.warning("Ctrl+C detected! Aborting import gracefully...")
         rpc_thread.abort_flag = True
         rpc_thread.progress.console.print("[bold yellow]Aborted by user[/bold yellow]")
     finally:
-        if futures and successful_batches == 0:
+        if futures and counters["successful_batches"] == 0:
             log.error("Aborting import: All processed batches failed.")
             rpc_thread.abort_flag = True
         rpc_thread.executor.shutdown(wait=True, cancel_futures=True)
