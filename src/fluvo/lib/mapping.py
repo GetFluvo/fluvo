@@ -330,6 +330,139 @@ def validate_against_source(spec: MappingSpec, source: pl.DataFrame) -> None:
             )
 
 
+#: Field types that accept a relation reference (an ``<field>/id`` column).
+_RELATIONAL_TYPES = frozenset({"many2one", "many2many", "one2many"})
+
+
+def field_writability(attrs: dict[str, Any]) -> str:
+    """Classify whether an import can set a field, from its ``fields_get`` attrs.
+
+    Odoo's ``store``/``readonly`` pair, not ``readonly`` alone, decides this:
+
+    - **blocked** — ``readonly`` and not ``store``: a computed field with no
+      inverse. There is nothing to write to; the import cannot set it.
+    - **readonly_warn** — ``readonly`` and ``store``: a stored read-only field
+      (for example a historical ``date_done``). The form blocks it, but an RPC
+      write can set it, so it is importable — worth a second look.
+    - **writable** — everything else, including a non-stored field that is *not*
+      read-only: a computed field *with* an inverse (``standard_price``,
+      ``barcode``), which an import sets through the inverse.
+
+    Args:
+        attrs: One field's ``fields_get`` attributes.
+
+    Returns:
+        str: ``"blocked"``, ``"readonly_warn"`` or ``"writable"``.
+    """
+    readonly = attrs.get("readonly") is True
+    stored = attrs.get("store", True) is not False
+    if readonly and not stored:
+        return "blocked"
+    if readonly and stored:
+        return "readonly_warn"
+    return "writable"
+
+
+def validate_against_target(
+    spec: MappingSpec,
+    fields: dict[str, dict[str, Any]],
+    *,
+    defaulted: frozenset[str] = frozenset(),
+) -> tuple[list[str], list[str]]:
+    """Check a mapping against the target model's field schema.
+
+    This is the target-side counterpart to :func:`validate_against_source`: it
+    does not touch the source rows, only the mapping and the model's
+    ``fields_get``. An error means the import would fail or misbook; a warning is
+    worth a look but not fatal.
+
+    A relation column is written as ``<field>/id`` (an external-id reference) or
+    ``<field>/.id`` (a database id), and an o2m subfield as ``<field>/<sub>``;
+    only the first segment is a field name, so it is the part validated. An
+    ``xmlid`` rule must target ``<field>/id`` — without that suffix Odoo would
+    load the id string as a plain value (a name), so that is flagged.
+
+    Args:
+        spec: The structurally-valid mapping.
+        fields: The target model's ``fields_get`` result (field -> attributes).
+        defaulted: Required fields the server fills with a default (from
+            ``default_get``); they are not warned about when left unmapped.
+
+    Returns:
+        tuple[list[str], list[str]]: ``(errors, warnings)``. Errors: a field that
+        does not exist, a blocked (computed, no-inverse) field, or an ``xmlid``
+        rule whose column lacks the ``/id`` suffix. Warnings: a stored read-only
+        field, or a required field with no rule and no server default.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    for out_field, rule in spec.columns.items():
+        base = out_field.split("/", 1)[0]
+        attrs = fields.get(base)
+        if attrs is None:
+            errors.append(
+                f"mapping writes to '{out_field}', but '{base}' is not a field on "
+                f"'{spec.model}'"
+            )
+            continue
+        _check_relation_key(out_field, base, rule, attrs, spec.model, errors)
+        state = field_writability(attrs)
+        if state == "blocked":
+            errors.append(
+                f"field '{base}' on '{spec.model}' is computed with no inverse; "
+                "the import cannot set it"
+            )
+        elif state == "readonly_warn":
+            warnings.append(
+                f"field '{base}' on '{spec.model}' is read-only but stored; an "
+                "import can set it via RPC — confirm that is intended"
+            )
+    produced = {out_field.split("/", 1)[0] for out_field in spec.columns}
+    warnings.extend(
+        f"required field '{fname}' has no rule and no server default; a row "
+        "without it may be rejected"
+        for fname, attrs in fields.items()
+        if attrs.get("required")
+        and fname not in produced
+        and fname != "id"
+        and fname not in defaulted
+    )
+    return errors, warnings
+
+
+def _check_relation_key(
+    out_field: str,
+    base: str,
+    rule: ColumnRule,
+    attrs: dict[str, Any],
+    model: str,
+    errors: list[str],
+) -> None:
+    """Flag a mismatch between a column's ``/id`` suffix and its rule/field type.
+
+    Args:
+        out_field: The full column key (possibly ``<field>/id``).
+        base: Its first segment (the field name).
+        rule: The column's rule.
+        attrs: The base field's ``fields_get`` attributes.
+        model: The target model (for the message).
+        errors: The error list to append to.
+    """
+    is_relational = str(attrs.get("type", "")) in _RELATIONAL_TYPES
+    targets_xmlid = out_field.endswith("/id") and not out_field.endswith("/.id")
+    if rule.kind == "xmlid" and not targets_xmlid:
+        errors.append(
+            f"column '{out_field}' resolves an external id but is not named "
+            f"'{base}/id'; Odoo would import the id as a plain value — "
+            f"use '{base}/id'"
+        )
+    if targets_xmlid and not is_relational:
+        errors.append(
+            f"column '{out_field}' uses '/id' but '{base}' on '{model}' is not a "
+            "relation field"
+        )
+
+
 def _substitute(
     table: dict[str, str], source: str, on_missing: str, default: str | None = None
 ) -> MapperFunc:

@@ -9,6 +9,17 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Added
 
+- **`fluvo mapcheck` validates a mapping against its source and the target model
+  before an import runs.** It checks three seams: the mapping's structure; its
+  fit to the source (every referenced column exists, none is left neither mapped
+  nor ignored, the id key is never empty, an `error` substitution covers every
+  value); and its fit to the target (every field written exists and is writable,
+  and required fields are either mapped or server-defaulted). An error exits
+  non-zero; a warning (a required field with no rule and no default, or a stored
+  read-only field) is printed but only fails with `--strict`, so a flow or CI
+  step can gate on it. `--offline` checks structure and source fit only, without
+  a connection, for a CI run where no Odoo is reachable. The model is read from
+  the mapping's own `model:` key.
 - **The audit-file `account_map.csv` now shows each account's `rgs_code` and
   `acc_tp`.** Staging writes the source RGS reference code (4.0 `RGScode`) and
   the balance/profit-and-loss letter (`B`/`P`) alongside each account's proposed
@@ -19,10 +30,12 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 - **`fluvo mapgen` drafts a mapping from a source file and a target model.**
   It reads the source file's column headers and the model's field schema and
   proposes a `mapping:` rule per column deterministically from the names: a
-  `copy` for a writable scalar field, an `xmlid` suggestion for a many2one or
-  many2many (you set the related external-id prefix), and `ignore` (with a note)
-  for a column with no match, a computed/read-only field, or a one2many. Column
-  and field names that YAML would misread (`No`, `123`, `null`, dates) are
+  `copy` for a writable scalar field, an `xmlid` suggestion keyed as
+  `<field>/id` for a many2one or many2many (you set the related external-id
+  prefix, and Odoo resolves the external id rather than importing it as a name),
+  and `ignore` (with a note) for a column with no match, a computed field with
+  no inverse, or a one2many; a stored read-only field is copied with a note.
+  Column and field names that YAML would misread (`No`, `123`, `null`, dates) are
   quoted so they survive as strings. It lists required fields that no column
   fills, split by whether the server supplies a default, and warns in the draft
   when it had to guess the id column. The output is valid mapping v1, so a flow

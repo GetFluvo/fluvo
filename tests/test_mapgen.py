@@ -41,6 +41,20 @@ _FIELDS: dict[str, dict[str, Any]] = {
         "readonly": True,
         "store": False,
     },
+    # Computed WITH an inverse (store False, readonly False) — importable.
+    "standard_price": {
+        "type": "float",
+        "string": "Cost",
+        "readonly": False,
+        "store": False,
+    },
+    # Stored but read-only (store True, readonly True) — importable via RPC.
+    "date_done": {
+        "type": "datetime",
+        "string": "Done",
+        "readonly": True,
+        "store": True,
+    },
     "child_ids": {"type": "one2many", "string": "Contacts", "relation": "res.partner"},
 }
 
@@ -56,7 +70,8 @@ def test_copies_scalars_and_suggests_relations() -> None:
     assert ("name", "name") in report.copied
     assert ("customer_rank", "customer_rank") in report.copied
     assert ("category_id", "category_id") in report.relational
-    assert "{xmlid: {prefix: __import__, from: category_id}}" in text
+    # The relation column must be `<field>/id` so Odoo resolves the external id.
+    assert "category_id/id: {xmlid: {prefix: __import__, from: category_id}}" in text
 
 
 def test_matches_a_column_to_a_field_label() -> None:
@@ -85,14 +100,33 @@ def test_binary_field_is_not_auto_copied() -> None:
     assert all(f != "image_1920" for _, f in report.copied)
 
 
-def test_computed_readonly_field_is_ignored_not_copied() -> None:
-    """A non-stored/read-only field (display_name) is ignored with a note."""
+def test_computed_without_inverse_is_ignored_not_copied() -> None:
+    """A computed field with no inverse (display_name) is ignored with a note."""
     text, report = mapgen.generate_mapping(
         ["ref", "display_name"], _FIELDS, model="res.partner"
     )
     assert "display_name" in report.ignored
     assert all(f != "display_name" for _, f in report.copied)
-    assert "computed/read-only" in text
+    assert "no inverse" in text
+
+
+def test_computed_with_inverse_is_copied() -> None:
+    """A non-stored field that is not read-only (an inverse) is importable."""
+    text, report = mapgen.generate_mapping(
+        ["ref", "standard_price"], _FIELDS, model="product.template"
+    )
+    assert ("standard_price", "standard_price") in report.copied
+    assert "standard_price" not in report.ignored
+    assert "standard_price: standard_price" in text
+
+
+def test_stored_readonly_field_is_copied_with_a_warning_note() -> None:
+    """A stored read-only field is importable via RPC, so copied with a note."""
+    text, report = mapgen.generate_mapping(
+        ["ref", "date_done"], _FIELDS, model="stock.move"
+    )
+    assert ("date_done", "date_done") in report.copied
+    assert "read-only but stored" in text
 
 
 def test_one2many_is_ignored_not_an_xmlid() -> None:
@@ -175,8 +209,22 @@ def test_generated_mapping_parses_with_parse_mapping() -> None:
     spec = parse_mapping(yaml.safe_load(text), where="test")
     assert spec.model == "res.partner"
     assert spec.id_from == "ref"
-    assert "name" in spec.columns and "category_id" in spec.columns
+    assert "name" in spec.columns and "category_id/id" in spec.columns
     assert "legacy" in spec.ignore
+
+
+def test_relation_compiles_to_an_external_id_column() -> None:
+    """A relation compiles to a `<field>/id` output column holding the xml id."""
+    from fluvo.lib.mapping import compile_mapping
+
+    text, _ = mapgen.generate_mapping(
+        ["ref", "category_id"], _FIELDS, model="res.partner"
+    )
+    spec = parse_mapping(yaml.safe_load(text), where="test")
+    compiled = compile_mapping(spec)
+    assert "category_id/id" in compiled  # named for Odoo to resolve the id
+    value = compiled["category_id/id"]({"category_id": "7"}, {})
+    assert value == "__import__.7"  # the external id, not the raw "7"
 
 
 # Names YAML would read back as a non-string (bool/null/number/date) if bare,
