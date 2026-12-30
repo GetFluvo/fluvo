@@ -12,6 +12,7 @@ from fluvo.import_threaded import (
     _count_parent_rows,
     _create_batch_individually,
     _create_batches,
+    _create_group_chains,
     _execute_load_batch,
     _execute_write_batch,
     _extract_per_row_errors,
@@ -23,6 +24,7 @@ from fluvo.import_threaded import (
     _prepare_pass_2_data,
     _read_data_file,
     _record_counts,
+    _run_grouped_pass,
     _setup_fail_file,
     _stream_csv_batches,
     _warn_empty_ids,
@@ -3116,3 +3118,101 @@ def test_binary_fallback_happy_path_loads_batch() -> None:
     model.load.assert_called_once()
     assert result["success"] is True
     assert not result["failed_lines"]
+
+
+class TestGroupAffinityScheduler:
+    """The o2m + --groupby scheduler: one group per worker, groups parallel."""
+
+    def test_create_group_chains_one_chain_per_journal_in_source_order(self) -> None:
+        """Each journal's moves form one chain, in source order; no cross-group mix.
+
+        A one-to-many move is a parent row (id set) followed by its line rows
+        (empty id, empty group — they inherit the parent's journal, #513), so each
+        move is its own batch and all of a journal's batches land in one chain.
+        """
+        header = ["id", "journal_id", "name"]
+        data = [
+            ["a1", "JA", "move a1"],
+            ["", "", "line a1"],
+            ["a2", "JA", "move a2"],
+            ["", "", "line a2"],
+            ["b1", "JB", "move b1"],
+            ["", "", "line b1"],
+        ]
+        chains = _create_group_chains(data, ["journal_id"], header, 100, o2m=True)
+
+        # Two groups -> two chains; JA has two moves, JB has one.
+        assert len(chains) == 2
+        chain_ids = [[batch[0][0] for _, batch in chain] for chain in chains]
+        assert ["a1", "a2"] in chain_ids  # JA, in source order
+        assert ["b1"] in chain_ids  # JB
+        # Every line row stays attached to its own move's batch.
+        for chain in chains:
+            for _, batch in chain:
+                assert batch[0][0]  # the first row of a batch is its parent (id set)
+
+    def test_no_two_batches_of_one_group_run_at_once(self) -> None:
+        """Measure overlap, not just the final result.
+
+        Within a group, batches run serially and in source order; different groups
+        run in parallel on separate workers (worker 2, two groups).
+        """
+        import threading
+        import time
+
+        from fluvo.import_threaded import RPCThreadImport
+
+        header = ["id", "journal_id", "name"]
+        # Journal JA: three moves; journal JB: two moves. Each move is one batch.
+        data = [
+            ["a1", "JA", "m"],
+            ["a2", "JA", "m"],
+            ["a3", "JA", "m"],
+            ["b1", "JB", "m"],
+            ["b2", "JB", "m"],
+        ]
+        chains = _create_group_chains(data, ["journal_id"], header, 100, o2m=True)
+        assert sorted(len(c) for c in chains) == [2, 3]
+
+        lock = threading.Lock()
+        active: dict[str, int] = {}
+        same_group_overlap: list[str] = []
+        max_parallel_groups = 0
+        order: dict[str, list[str]] = {}
+
+        def fake_batch(
+            _state: dict[str, Any], batch: list[list[Any]], _hdr: Any, _num: int
+        ) -> dict[str, Any]:
+            nonlocal max_parallel_groups
+            group = batch[0][1]  # the journal of the parent row
+            move_id = batch[0][0]
+            with lock:
+                if active.get(group, 0) > 0:
+                    same_group_overlap.append(group)  # two of one group at once
+                active[group] = active.get(group, 0) + 1
+                order.setdefault(group, []).append(move_id)
+                live = sum(1 for n in active.values() if n > 0)
+                max_parallel_groups = max(max_parallel_groups, live)
+            time.sleep(0.03)  # hold the worker so any overlap is observable
+            with lock:
+                active[group] -= 1
+            return {"success": True}
+
+        fake_batch.__name__ = "fake_batch"  # not _execute_write_batch
+
+        rpc_thread = RPCThreadImport(2, Progress(), MagicMock())
+        rpc_thread.task_id = rpc_thread.progress.add_task("test", total=5)
+        thread_state = {"batch_header": header}
+
+        _, aborted = _run_grouped_pass(
+            rpc_thread, fake_batch, chains, thread_state, batch_delay=0.0
+        )
+
+        assert aborted is False
+        # The core guarantee: a journal's writes never overlap themselves.
+        assert same_group_overlap == []
+        # Each journal is processed strictly in source order.
+        assert order["JA"] == ["a1", "a2", "a3"]
+        assert order["JB"] == ["b1", "b2"]
+        # And the two journals really did run in parallel (not serialised).
+        assert max_parallel_groups == 2

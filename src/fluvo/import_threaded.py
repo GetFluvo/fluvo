@@ -1218,18 +1218,22 @@ def _recursive_create_batches(  # noqa: C901
                 yield (f"{batch_prefix}-{i}", list(data_batch))
             return
 
+        # The first tuple element is the batch's GROUP key, not the parent id: all
+        # batches of one leaf group share this prefix (it is "" when not grouping),
+        # so a group-affinity scheduler can keep a whole group on one worker. The
+        # sole other consumer, _create_batches, discards this element.
         for row in current_data:
             is_new_parent = o2m and row[id_index] and current_batch
             is_batch_full = not o2m and len(current_batch) >= batch_size
 
             if is_new_parent or is_batch_full:
-                yield (current_batch[0][id_index], current_batch)
+                yield (batch_prefix, current_batch)
                 current_batch = []
 
             current_batch.append(row)
 
         if current_batch:
-            yield (current_batch[0][id_index], current_batch)
+            yield (batch_prefix, current_batch)
         return
 
     current_group_col, remaining_group_cols = group_cols[0], group_cols[1:]
@@ -1316,6 +1320,51 @@ def _create_batches(
         start=1,
     ):
         yield i, batch_data
+
+
+_GROUP_UNSET = object()
+
+
+def _create_group_chains(
+    data: list[list[Any]],
+    split_by_cols: list[str] | None,
+    header: list[str],
+    batch_size: int,
+    o2m: bool,
+) -> list[list[tuple[int, list[list[Any]]]]]:
+    """Group the batches into one ordered chain per group.
+
+    ``_recursive_create_batches`` yields every batch of a group consecutively and
+    labels each batch with its group key, so a chain is a run of batches that share
+    that key. A chain can then be handed to a single worker — run in source order,
+    no two of its batches at once — while chains run in parallel, which is what a
+    per-group write lock (e.g. a journal's sequence) needs. This is not o2m
+    specific; the caller decides when to use it.
+
+    Args:
+        data: The rows to batch.
+        split_by_cols: The grouping columns (``--groupby``). With none, every batch
+            lands in a single chain.
+        header: The CSV header.
+        batch_size: The batch size (parent moves per batch in o2m, else rows).
+        o2m: Whether this is a one-to-many load.
+
+    Returns:
+        list[list[tuple[int, list[list[Any]]]]]: A list of chains, each an ordered
+        list of ``(batch_number, batch_data)`` tuples for one group.
+    """
+    chains: list[list[tuple[int, list[list[Any]]]]] = []
+    current_key: Any = _GROUP_UNSET
+    num = 0
+    for group_key, batch_data in _recursive_create_batches(
+        data, split_by_cols or [], header, batch_size, o2m
+    ):
+        num += 1
+        if not chains or group_key != current_key:
+            chains.append([])
+            current_key = group_key
+        chains[-1].append((num, batch_data))
+    return chains
 
 
 class RPCThreadImport(RpcThread):
@@ -3299,6 +3348,131 @@ def _run_threaded_pass(  # noqa: C901
     return aggregated, rpc_thread.abort_flag
 
 
+def _run_grouped_pass(  # noqa: C901
+    rpc_thread: RPCThreadImport,
+    target_func: Any,
+    chains: list[list[tuple[int, list[list[Any]]]]],
+    thread_state: dict[str, Any],
+    batch_delay: float = 0.0,
+) -> tuple[dict[str, Any], bool]:
+    """Run each group's batches on one worker (serial, source order), groups parallel.
+
+    Unlike :func:`_run_threaded_pass`, which drops every batch into the shared pool
+    so two batches of the same group can run at once, this submits one task per
+    *chain* (a group's batches). Within a chain the batches run one after another in
+    source order; different chains run on different workers, up to the pool size. So
+    no two writes to the same grouped resource — a journal's number sequence — ever
+    overlap, which is what makes ``--worker N --groupby`` safe. Results are
+    aggregated exactly as in :func:`_run_threaded_pass`.
+
+    Args:
+        rpc_thread: The thread manager (its pool and progress bar).
+        target_func: The per-batch worker (e.g. ``_execute_load_batch``).
+        chains: One list of ``(batch_number, batch_data)`` per group, in order.
+        thread_state: Shared state passed to each batch.
+        batch_delay: Optional delay between batches within a chain.
+
+    Returns:
+        tuple[dict[str, Any], bool]: The aggregated results and the abort flag.
+
+    Raises:
+        Exception: If a worker thread fails unexpectedly; re-raised after the pass
+            is marked aborted.
+    """
+
+    def run_chain(chain: list[tuple[int, list[list[Any]]]]) -> list[dict[str, Any]]:
+        chain_results: list[dict[str, Any]] = []
+        for i, (num, data) in enumerate(chain):
+            if rpc_thread.abort_flag:
+                break
+            if batch_delay > 0 and i > 0:
+                time.sleep(batch_delay)
+            if target_func.__name__ == "_execute_write_batch":
+                args = [thread_state, data, num]
+            else:
+                args = [thread_state, data, thread_state.get("batch_header"), num]
+            chain_results.append(target_func(*args))
+        return chain_results
+
+    futures = {rpc_thread.spawn_thread(run_chain, [chain]) for chain in chains}
+    aggregated: dict[str, Any] = {
+        "id_map": {},
+        "failed_lines": [],
+        "failed_writes": [],
+        "successful_writes": 0,
+        "fallback_records": 0,
+        "connection_errors": 0,
+    }
+    consecutive_failures = 0
+    successful_batches = 0
+    original_description = rpc_thread.progress.tasks[rpc_thread.task_id].description
+
+    try:
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                for result in future.result():
+                    if result.get("success", False):
+                        successful_batches += 1
+                        consecutive_failures = 0
+                    else:
+                        consecutive_failures += 1
+                        if consecutive_failures >= 50:
+                            log.error(
+                                f"Aborting import: Multiple ({consecutive_failures}) "
+                                f"consecutive batches have failed."
+                            )
+                            rpc_thread.abort_flag = True
+
+                    aggregated["id_map"].update(result.get("id_map", {}))
+                    aggregated["failed_writes"].extend(result.get("failed_writes", []))
+                    aggregated["successful_writes"] += result.get(
+                        "successful_writes", 0
+                    )
+                    aggregated["fallback_records"] += result.get("fallback_records", 0)
+                    aggregated["connection_errors"] += result.get(
+                        "connection_errors", 0
+                    )
+                    failed_lines = result.get("failed_lines", [])
+                    if failed_lines:
+                        aggregated["failed_lines"].extend(failed_lines)
+                        if rpc_thread.writer and rpc_thread.fail_handle:
+                            rpc_thread.writer.writerows(failed_lines)
+                            rpc_thread.fail_handle.flush()
+
+                    error_summary = result.get("error_summary")
+                    if error_summary:
+                        rpc_thread.progress.console.print(
+                            f"[bold red]Batch Error:[/bold red] "
+                            f"{_format_odoo_error(error_summary)}"
+                        )
+                    rpc_thread.progress.update(rpc_thread.task_id, advance=1)
+            except Exception as e:
+                log.error(f"A worker thread failed unexpectedly: {e}", exc_info=True)
+                rpc_thread.abort_flag = True
+                rpc_thread.progress.console.print(
+                    f"[bold red]Worker Failed: {e}[/bold red]"
+                )
+                raise
+            if rpc_thread.abort_flag:
+                break
+    except KeyboardInterrupt:
+        log.warning("Ctrl+C detected! Aborting import gracefully...")
+        rpc_thread.abort_flag = True
+        rpc_thread.progress.console.print("[bold yellow]Aborted by user[/bold yellow]")
+    finally:
+        if futures and successful_batches == 0:
+            log.error("Aborting import: All processed batches failed.")
+            rpc_thread.abort_flag = True
+        rpc_thread.executor.shutdown(wait=True, cancel_futures=True)
+        rpc_thread.progress.update(
+            rpc_thread.task_id,
+            description=original_description,
+            completed=rpc_thread.progress.tasks[rpc_thread.task_id].total,
+        )
+
+    return aggregated, rpc_thread.abort_flag
+
+
 def _orchestrate_pass_1(
     progress: Progress,
     model_obj: Any,
@@ -3373,10 +3547,25 @@ def _orchestrate_pass_1(
         )
         return {"success": False}
 
-    pass_1_batches = list(
-        _create_batches(pass_1_data, split_by_cols, pass_1_header, batch_size, o2m)
-    )
-    num_batches = len(pass_1_batches)
+    # With both --o2m and --groupby, a group (e.g. a journal) must not have two of
+    # its batches writing at once, or Odoo's number sequence serialises and the
+    # parallel writes deadlock. Give each group its own chain on one worker and run
+    # the chains in parallel instead of dropping every batch into the shared pool.
+    # The planner itself is not o2m specific; enabling it for all --groupby (so
+    # non-o2m grouped loads get the same isolation) is this one condition away, but
+    # is left for a follow-up until it is measured (see PR).
+    use_group_affinity = o2m and bool(split_by_cols)
+
+    if use_group_affinity:
+        pass_1_chains = _create_group_chains(
+            pass_1_data, split_by_cols, pass_1_header, batch_size, o2m
+        )
+        num_batches = sum(len(chain) for chain in pass_1_chains)
+    else:
+        pass_1_batches = list(
+            _create_batches(pass_1_data, split_by_cols, pass_1_header, batch_size, o2m)
+        )
+        num_batches = len(pass_1_batches)
     pass_1_task = progress.add_task(
         f"Pass 1/2: Importing to [bold]{model_name}[/bold]",
         total=num_batches,
@@ -3399,9 +3588,14 @@ def _orchestrate_pass_1(
         "original_batch_size": batch_size,
     }
 
-    results, aborted = _run_threaded_pass(
-        rpc_pass_1, _execute_load_batch, pass_1_batches, thread_state_1, batch_delay
-    )
+    if use_group_affinity:
+        results, aborted = _run_grouped_pass(
+            rpc_pass_1, _execute_load_batch, pass_1_chains, thread_state_1, batch_delay
+        )
+    else:
+        results, aborted = _run_threaded_pass(
+            rpc_pass_1, _execute_load_batch, pass_1_batches, thread_state_1, batch_delay
+        )
     results["success"] = not aborted
     return results
 
