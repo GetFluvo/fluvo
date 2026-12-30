@@ -49,11 +49,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from functools import lru_cache
 from typing import Any, Final
 
 import polars as pl
 
 from ..lib.core import InputError
+from ..lib.mapping import load_builtin_set
 from .canonical import (
     ACCOUNT_BALANCE,
     ACCOUNT_PROFIT_LOSS,
@@ -159,19 +161,39 @@ SRC_RGS: Final = "rgs"
 SRC_HEURISTIC: Final = "heuristic"
 SRC_FALLBACK: Final = "fallback"
 
-#: A small, curated RGS reference-code → Odoo account type table (4.0). RGS has
-#: thousands of codes; this covers the control/liquidity accounts worth typing
-#: with confidence. Everything else falls to the numbering heuristic, which is
-#: a proposal for review — so this table is intentionally conservative.
-_RGS_TYPE: Final[dict[str, str]] = {
-    "BVorHanDeb": "asset_receivable",
-    "BSchCreHac": "liability_payable",
-    "BLimBanRba": "asset_cash",
-    "BLimKasKas": "asset_cash",
-    "BEivKap": "equity",
-    "WOmzNomGrp": "income",
-    "WBedKanInd": "expense",
-}
+
+@lru_cache(maxsize=1)
+def _rgs_groups() -> list[tuple[str, str]]:
+    """The bundled RGS group-code → Odoo type table, longest code first.
+
+    Loaded from the shipped ``rgs_account_type`` mapping set (the single source
+    of truth), so the codes are maintained in one place. Sorted by code length
+    descending, so :func:`_rgs_classify` can return the longest (most specific)
+    group that prefixes an account's RGS code. RGS is hierarchical, so a deep
+    leaf such as ``BVorDebHad`` is typed by its group ``BVorDeb``.
+
+    Returns:
+        list[tuple[str, str]]: ``(rgs_code, account_type)`` pairs, longest first.
+    """
+    table = load_builtin_set("rgs_account_type", "rgs_code", "account_type")
+    return sorted(table.items(), key=lambda kv: len(kv[0]), reverse=True)
+
+
+def _rgs_classify(lead_code: str) -> tuple[str, str] | None:
+    """Classify an RGS code by the longest group code that prefixes it.
+
+    Args:
+        lead_code: The account's RGS reference code (4.0).
+
+    Returns:
+        tuple[str, str] | None: ``(account_type, matched_group_code)``, or
+        ``None`` when no bundled group prefixes the code.
+    """
+    for code, account_type in _rgs_groups():
+        if lead_code.startswith(code):
+            return account_type, code
+    return None
+
 
 #: Canonical journal kind → Odoo journal type (``general`` is the catch-all).
 _JOURNAL_TYPE: Final = {
@@ -375,8 +397,9 @@ class AccountDecision:
         name: The account description.
         account_type: The proposed Odoo ``account_type``.
         reconcile: Whether the account must be reconcilable.
-        source: How the type was chosen — one of :data:`SRC_OVERRIDE`,
-            :data:`SRC_RGS`, :data:`SRC_HEURISTIC`, :data:`SRC_FALLBACK`.
+        source: How the type was chosen — :data:`SRC_OVERRIDE`,
+            :data:`SRC_HEURISTIC`, :data:`SRC_FALLBACK`, or ``"rgs:<group>"``
+            (:data:`SRC_RGS` plus the RGS group code that matched).
         kind: The canonical account kind from the source (balance / profit_loss
             / unknown), kept to cross-check the chosen Odoo type.
         lead_code: The source RGS reference code (4.0 ``RGScode``), if any —
@@ -421,8 +444,10 @@ def classify_account(
 ) -> tuple[str, str]:
     """Decide an account's Odoo type via the chart-mapper chain.
 
-    The chain, most authoritative first: a user override; the curated RGS table
-    (4.0); the file's own evidence — a receivable/payable control type only when
+    The chain, most authoritative first: a user override; the bundled RGS set
+    (4.0), matched by the longest group code that prefixes the account's RGS
+    code (so a deep leaf is typed by its group); the file's own evidence — a
+    receivable/payable control type only when
     the account carries partner (custSupID) lines or its name says
     debiteuren/crediteuren, and never when the name marks it a provision,
     clearing or cross-entry account; then the numbering heuristic refined by the
@@ -444,8 +469,11 @@ def classify_account(
     """
     if account_id in overrides:
         return overrides[account_id], SRC_OVERRIDE
-    if lead_code and lead_code in _RGS_TYPE:
-        return _RGS_TYPE[lead_code], SRC_RGS
+    if lead_code:
+        hit = _rgs_classify(lead_code)
+        if hit is not None:
+            account_type, matched = hit
+            return account_type, f"{SRC_RGS}:{matched}"
     name_l = name.lower()
     if not _has_marker(name_l, _NON_CONTROL_NAME_MARKERS):
         is_control_name = "debiteur" in name_l or "crediteur" in name_l

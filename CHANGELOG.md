@@ -9,6 +9,23 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Added
 
+- **A `substitute` rule can load its table from a reusable mapping set.** Instead
+  of an inline `map:`, a column may name a `set:` — one or more CSV files, each a
+  `builtin:` set shipped with fluvo or a sidecar `file:` resolved relative to the
+  mapping — with `key:` and `value:` naming the columns. The delimiter is
+  detected from the header (`;` or `,`, the Dutch-Excel default handled) and a
+  byte-order mark is ignored. Every value is read as text (leading zeros
+  survive); extra columns are annotation; a duplicate key is an error. Sources
+  layer in order, so a client file can extend or override a built-in set.
+  `match: longest_prefix` (default `exact`) classifies a hierarchical code by the
+  longest key that is a prefix of it, so a deep RGS leaf (`BVorDebHad`) is typed
+  by its group (`BVorDeb`); a more specific code in a later source wins. The first
+  bundled set is `rgs_account_type` (Dutch RGS reference code → Odoo
+  `account_type`, RGS 3.8), the same key the audit-file route writes into
+  `account_map.csv`, so a code list keyed on a stable identifier is reused across
+  mappings instead of being pasted into each. `mapcheck` validates the set — that
+  it exists, parses, and (with `on_missing: error`) covers the source — and does
+  so with `--offline` too. Inline `map:`/`table:` tables are unchanged.
 - **`fluvo mapcheck` validates a mapping against its source and the target model
   before an import runs.** It checks three seams: the mapping's structure; its
   fit to the source (every referenced column exists, none is left neither mapped
@@ -72,6 +89,16 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Changed
 
+- **The audit-file route now types accounts from the bundled RGS set, by longest
+  group prefix.** Account typing loads the `rgs_account_type` mapping set (one
+  source of truth, no second table in code) and matches an account's RGS code
+  against the longest group code that prefixes it — so a deep leaf such as
+  `BVorDebHad` is typed `asset_receivable` via its group `BVorDeb`, where before
+  only a handful of exact leaf codes were recognised. `account_map.csv`'s
+  `source` column now reads `rgs:<group>` (which group matched) instead of a bare
+  `rgs`. This changes the proposed types in `account_map.csv` for existing files
+  (more accounts typed via RGS, fewer via the numbering heuristic); it is not a
+  breaking API change, but review a regenerated `account_map.csv` before loading.
 - **A mapping's `columns:` may now be empty (`{}`).** `parse_mapping` previously
   rejected an empty `columns` mapping; an id-only or just-generated draft is now
   structurally valid, and the import/validate step still reports any source
@@ -84,6 +111,12 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Fixed
 
+- **Four RGS reference codes in the audit-file type table were wrong and never
+  matched.** `BVorHanDeb`, `BEivKap`, `WOmzNomGrp` and `WBedKanInd` are not real
+  RGS codes, so receivables, equity, turnover and cost accounts carrying RGS
+  codes silently fell through to the numbering heuristic. The typing now uses
+  verified RGS group codes (version 3.8) from the bundled set, so those accounts
+  are recognised.
 - **`adopt` and `post` clear a stale fail file on a clean run.** Both write their
   fail file only when a row fails, rather than rewriting a header-only one every
   run as `import` and `write` do. A flow step counts the rows of whatever fail

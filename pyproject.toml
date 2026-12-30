@@ -131,6 +131,9 @@ xdoctest = ["xdoctest[colors] >=0.15.10"]
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+fluvo = ["py.typed", "data/mapping_sets/*.csv", "data/mapping_sets/*.md"]
+
 [tool.uv]
 package = true
 

@@ -237,7 +237,7 @@ def test_report_serialises(tmp_path: Path) -> None:
 def test_open_item_tie_out_warns_on_mismatch() -> None:
     """Cutover flags a subledger that does not tie to its GL opening balance."""
     ledger = _ledger(
-        accounts=[{"account_id": "1300", "kind": "balance", "lead_code": "BVorHanDeb"}],
+        accounts=[{"account_id": "1300", "kind": "balance", "lead_code": "BVorDebHad"}],
         opening_lines=[
             {"account_id": "1300", "debit": 500.0, "credit": 0.0},  # GL control
             {  # subledger item short of the control balance by 200
@@ -266,7 +266,7 @@ def test_partnerless_open_item_is_flagged() -> None:
     """Cutover flags a control-account amount that carries no partner."""
     ledger = _ledger(
         accounts=[
-            {"account_id": "1300", "kind": "balance", "lead_code": "BVorHanDeb"},
+            {"account_id": "1300", "kind": "balance", "lead_code": "BVorDebHad"},
             {"account_id": "8000", "kind": "profit_loss"},
         ],
         partners=[{"source_id": "C1", "role": "customer", "name": "Klant"}],
@@ -590,8 +590,8 @@ def test_empty_summary() -> None:
     """A report with no findings summarises as 'no findings'."""
     ledger = _ledger(
         accounts=[
-            {"account_id": "1300", "kind": "balance", "lead_code": "BVorHanDeb"},
-            {"account_id": "8000", "kind": "profit_loss", "lead_code": "WOmzNomGrp"},
+            {"account_id": "1300", "kind": "balance", "lead_code": "BVorDebHad"},
+            {"account_id": "8000", "kind": "profit_loss", "lead_code": "WOmzNoh"},
         ],
         journals=[{"journal_id": "S", "kind": "sale"}],
         moves=[{"move_key": "S/1", "journal_id": "S", "number": "1"}],

@@ -38,12 +38,12 @@ _NAMESPACE = {
 #: ``(accID, accDesc, accTp, rgs_code)``. The receivable/payable pair lets the
 #: transform exercise control-account handling.
 _CORE_ACCOUNTS = (
-    ("0500", "Eigen vermogen", "B", "BEivKap"),
+    ("0500", "Eigen vermogen", "B", "BEivGok"),
     ("1100", "Bank", "B", "BLimBanRba"),
-    ("1300", "Debiteuren", "B", "BVorHanDeb"),
+    ("1300", "Debiteuren", "B", "BVorDebHad"),
     ("1600", "Crediteuren", "B", "BSchCreHac"),
-    ("4000", "Kosten", "P", "WBedKanInd"),
-    ("8000", "Omzet", "P", "WOmzNomGrp"),
+    ("4000", "Kosten", "P", "WBedAdm"),
+    ("8000", "Omzet", "P", "WOmzNoh"),
 )
 
 

@@ -10,9 +10,15 @@ file the import then loads.
 
 This first increment supports four primitives — ``copy``, ``const``, ``xmlid``
 and ``substitute`` — on ``import`` steps only. A bare string is shorthand for
-``copy`` (``name: Name`` ≡ ``name: {copy: Name}``). ``substitute`` accepts its
-table under either ``map`` or ``table``, and an ``on_missing: default`` with a
-``default:`` value. ``relation`` (needs a live connection), ``py:`` (code
+``copy`` (``name: Name`` ≡ ``name: {copy: Name}``). ``substitute`` takes its
+table inline under ``map`` (alias ``table``), or from one or more external
+mapping *sets* under ``set`` — a built-in CSV (``builtin: rgs_account_type``) or
+a sidecar file (``file: overrides.csv``), keyed on a stable code so the same
+table is reused across mappings; ``key``/``value`` name the columns, later sets
+override earlier ones, and ``on_missing: default`` takes a ``default:`` value.
+``match: longest_prefix`` (default ``exact``) classifies a hierarchical code by
+the longest key that is a prefix of it (an RGS leaf by its group).
+``relation`` (needs a live connection), ``py:`` (code
 execution from YAML needs its own opt-in design) and ``write`` are deliberately
 deferred and rejected with a message saying so, not implemented here.
 
@@ -28,8 +34,13 @@ Validation happens in two phases so a mistake is caught early and precisely:
   :class:`~fluvo.lib.core.InputError`.
 """
 
+import csv
+import io
+import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from importlib import resources
 from typing import Any, cast
 
 import polars as pl
@@ -63,6 +74,9 @@ class ColumnRule:
         on_missing: How ``substitute`` treats an unmapped value
             (``error``/``blank``/``keep``/``default``).
         default: The fallback value for ``on_missing: default`` (``substitute``).
+        match: How a ``substitute`` key is matched against a source value —
+            ``exact`` (the default) or ``longest_prefix`` (the longest key that
+            is a prefix of the value wins, for a hierarchical code like RGS).
     """
 
     kind: str
@@ -72,6 +86,7 @@ class ColumnRule:
     table: dict[str, str] | None = None
     on_missing: str | None = None
     default: str | None = None
+    match: str = "exact"
 
 
 @dataclass(frozen=True)
@@ -108,13 +123,334 @@ def _fail(where: str, message: str) -> None:
     raise FlowError(f"{where}: {message}")
 
 
-def _parse_column(col: str, raw: Any, where: str) -> ColumnRule:  # noqa: C901
+#: Keys a `substitute` directive accepts.
+_SUB_KEYS = {
+    "from",
+    "map",
+    "table",
+    "on_missing",
+    "default",
+    "set",
+    "key",
+    "value",
+    "match",
+}
+#: How a `substitute` key is matched against a source value.
+_MATCH = ("exact", "longest_prefix")
+#: A bundled mapping-set name: a plain token, so it can never escape the package.
+_SET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+#: The package that ships the built-in mapping sets.
+_BUILTIN_SETS_PKG = "fluvo.data.mapping_sets"
+
+
+def _builtin_set_text(name: str, where: str, col: str) -> tuple[str, str]:
+    """Read a bundled mapping set by name.
+
+    Args:
+        name: The set name (without extension), e.g. ``rgs_account_type``.
+        where: Context for error messages.
+        col: The output column the set feeds (for error messages).
+
+    Returns:
+        tuple[str, str]: ``(label, csv_text)`` — a ``builtin:<name>`` label for
+        messages and the file's text.
+
+    Raises:
+        FlowError: If the name is invalid or no such set is bundled.
+    """
+    from .flow import FlowError
+
+    if not _SET_NAME.fullmatch(name or ""):
+        _fail(where, f"column '{col}': builtin set name '{name}' is not a valid name.")
+    try:
+        text = (
+            resources.files(_BUILTIN_SETS_PKG)
+            .joinpath(f"{name}.csv")
+            .read_text("utf-8-sig")
+        )
+    except (FileNotFoundError, ModuleNotFoundError, OSError) as exc:
+        raise FlowError(
+            f"{where}: column '{col}': no built-in mapping set named '{name}'."
+        ) from exc
+    return f"builtin:{name}", text
+
+
+def _file_set_text(
+    path: str, base_dir: str | None, where: str, col: str
+) -> tuple[str, str]:
+    """Read a mapping-set file, relative to the mapping file's directory.
+
+    Args:
+        path: The set path as written in the mapping (relative or absolute).
+        base_dir: Directory to resolve a relative ``path`` against (the mapping
+            file's own directory), or ``None`` to resolve against the cwd.
+        where: Context for error messages.
+        col: The output column the set feeds (for error messages).
+
+    Returns:
+        tuple[str, str]: ``(label, csv_text)`` — the resolved path and its text.
+
+    Raises:
+        FlowError: If the file cannot be read.
+    """
+    from .flow import FlowError
+
+    full = path
+    if base_dir is not None and not os.path.isabs(path):
+        full = os.path.join(base_dir, path)
+    try:
+        with open(full, encoding="utf-8-sig") as handle:
+            text = handle.read()
+    except OSError as exc:
+        raise FlowError(
+            f"{where}: column '{col}': could not read mapping set '{path}': {exc}"
+        ) from exc
+    return full, text
+
+
+def _detect_delimiter(text: str) -> str:
+    """Pick the delimiter of a CSV from its header line.
+
+    A set a consultant maintains in (Dutch) Excel is usually ``;``-separated; a
+    hand-written or exported one is often ``,``. The header line decides: ``;``
+    wins when it appears at least as often as ``,`` (so a Dutch file is read
+    correctly), otherwise ``,``.
+
+    Args:
+        text: The CSV text (already BOM-stripped).
+
+    Returns:
+        str: ``";"`` or ``","``.
+    """
+    first = next((ln for ln in text.splitlines() if ln.strip()), "")
+    if first.count(";") >= 1 and first.count(";") >= first.count(","):
+        return ";"
+    return ","
+
+
+def _parse_set_csv(
+    label: str,
+    text: str,
+    key: str,
+    value: str,
+    where: str,
+    col: str,
+    sep: str | None = None,
+) -> dict[str, str]:
+    """Parse one mapping-set CSV into a ``key -> value`` table.
+
+    The file has a header row; ``key`` and ``value`` name the two columns used
+    (further columns are allowed as annotation and ignored). The delimiter is
+    ``sep`` when given, otherwise detected from the header (``;`` or ``,``), and
+    a leading byte-order mark has already been stripped. Header names and keys
+    are trimmed of surrounding whitespace; values are kept verbatim, so they are
+    read as text and leading zeros survive. A key that appears twice is an error.
+
+    Args:
+        label: The set's label (``builtin:<name>`` or a path) for messages.
+        text: The CSV text.
+        key: The header name of the key column.
+        value: The header name of the value column.
+        where: Context for error messages.
+        col: The output column the set feeds (for error messages).
+        sep: An explicit one-character delimiter, or ``None`` to detect it.
+
+    Returns:
+        dict[str, str]: The parsed table.
+    """
+    delimiter = sep or _detect_delimiter(text)
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    header = [cell.strip() for cell in next(reader, [])]
+    if not any(header):
+        _fail(where, f"column '{col}': mapping set {label} has no header row.")
+    for needed in (key, value):
+        if needed not in header:
+            _fail(
+                where,
+                f"column '{col}': mapping set {label} has no '{needed}' column "
+                f"(columns: {sorted(header)}).",
+            )
+    key_idx, value_idx = header.index(key), header.index(value)
+    table: dict[str, str] = {}
+    for row in reader:
+        k = row[key_idx].strip() if key_idx < len(row) else ""
+        if not k:
+            continue
+        if k in table:
+            _fail(
+                where,
+                f"column '{col}': mapping set {label} has a duplicate key '{k}'.",
+            )
+        table[k] = row[value_idx] if value_idx < len(row) else ""
+    return table
+
+
+def _resolve_set_table(
+    arg: dict[str, Any], base_dir: str | None, where: str, col: str
+) -> dict[str, str]:
+    """Build a substitution table from one or more mapping sets.
+
+    ``set`` is a single source or a list of them, each ``{builtin: <name>}`` or
+    ``{file: <path>}`` (optionally with ``sep`` to force the delimiter). Sources
+    are applied in order; a later source overrides a key from an earlier one, so
+    a client file can extend or override a bundled set. ``key`` and ``value``
+    name the columns used in every source.
+
+    Args:
+        arg: The ``substitute`` argument mapping.
+        base_dir: Directory for relative ``file:`` sets (the mapping's own dir).
+        where: Context for error messages.
+        col: The output column the set feeds (for error messages).
+
+    Returns:
+        dict[str, str]: The merged table.
+    """
+    if "key" not in arg or "value" not in arg:
+        _fail(
+            where,
+            f"column '{col}': `set` needs `key:` and `value:` naming the columns.",
+        )
+    key, value = str(arg["key"]), str(arg["value"])
+    set_raw = arg["set"]
+    sources = set_raw if isinstance(set_raw, list) else [set_raw]
+    if not sources:
+        _fail(where, f"column '{col}': `set` needs at least one source.")
+    table: dict[str, str] = {}
+    for src in sources:
+        if (
+            not isinstance(src, dict)
+            or len([k for k in src if k in ("builtin", "file")]) != 1
+            or set(src) - {"builtin", "file", "sep"}
+        ):
+            _fail(
+                where,
+                f"column '{col}': each `set` source needs exactly one of "
+                "`builtin:` or `file:` (optionally with `sep:`).",
+            )
+        sep = src.get("sep")
+        if sep is not None and (not isinstance(sep, str) or len(sep) != 1):
+            _fail(
+                where,
+                f"column '{col}': `set` source `sep` must be a single character.",
+            )
+        if "builtin" in src:
+            label, text = _builtin_set_text(str(src["builtin"]), where, col)
+        else:
+            label, text = _file_set_text(str(src["file"]), base_dir, where, col)
+        table.update(_parse_set_csv(label, text, key, value, where, col, sep))
+    return table
+
+
+def load_builtin_set(name: str, key: str, value: str) -> dict[str, str]:
+    """Load a bundled mapping set into a ``key -> value`` table.
+
+    For reuse outside a ``mapping:`` block (e.g. the audit-file route classifying
+    accounts on RGS), so the shipped set is the single source of truth for the
+    table rather than a second copy in code.
+
+    Args:
+        name: The built-in set name (without extension), e.g. ``rgs_account_type``.
+        key: The header name of the key column.
+        value: The header name of the value column.
+
+    Returns:
+        dict[str, str]: The parsed table.
+    """
+    label, text = _builtin_set_text(name, "built-in mapping set", name)
+    return _parse_set_csv(label, text, key, value, "built-in mapping set", name)
+
+
+def _parse_substitute(  # noqa: C901
+    col: str, arg: Any, where: str, base_dir: str | None
+) -> ColumnRule:
+    """Validate a ``substitute`` directive into a :class:`ColumnRule`.
+
+    The table comes from one of ``map`` (alias ``table``), an inline value table,
+    or ``set``, an external mapping set (one or more CSV files, built-in or a
+    sidecar), keyed on a stable code so it is reusable across mappings.
+
+    Args:
+        col: The output column name.
+        arg: The raw ``substitute`` argument.
+        where: Context for error messages.
+        base_dir: Directory for relative ``file:`` sets.
+
+    Returns:
+        ColumnRule: The validated ``substitute`` rule.
+    """
+    if not isinstance(arg, dict):
+        _fail(where, f"column '{col}': `substitute` needs `from` and `map`/`set`.")
+    unknown_sub = set(arg) - _SUB_KEYS
+    if unknown_sub:
+        _fail(
+            where, f"column '{col}': substitute unknown key '{sorted(unknown_sub)[0]}'."
+        )
+    # The table is given once: inline as `map` (alias `table`), or as a `set`.
+    table_keys = [k for k in ("map", "table", "set") if k in arg]
+    if len(table_keys) > 1:
+        _fail(
+            where,
+            f"column '{col}': give the substitution table once, as `map` or `set`.",
+        )
+    if "from" not in arg or not table_keys:
+        _fail(where, f"column '{col}': `substitute` needs `from` and `map`/`set`.")
+    if ("key" in arg or "value" in arg) and "set" not in arg:
+        _fail(where, f"column '{col}': `key`/`value` apply only to a `set`.")
+    source_key = table_keys[0]
+    if source_key == "set":
+        table = _resolve_set_table(arg, base_dir, where, col)
+    else:
+        if not isinstance(arg[source_key], dict):
+            _fail(
+                where,
+                f"column '{col}': substitute `{source_key}` must be a value table.",
+            )
+        table = {str(k): str(v) for k, v in arg[source_key].items()}
+    on_missing = arg.get("on_missing", "error")
+    if on_missing not in _ON_MISSING:
+        _fail(
+            where,
+            f"column '{col}': substitute.on_missing must be {'|'.join(_ON_MISSING)}.",
+        )
+    # `on_missing: default` and a `default:` value go together.
+    if on_missing == "default" and "default" not in arg:
+        _fail(
+            where,
+            f"column '{col}': substitute `on_missing: default` needs a `default:`.",
+        )
+    if "default" in arg and on_missing != "default":
+        _fail(
+            where,
+            f"column '{col}': substitute `default:` needs `on_missing: default`.",
+        )
+    default = str(arg["default"]) if "default" in arg else None
+    match = arg.get("match", "exact")
+    if match not in _MATCH:
+        _fail(
+            where,
+            f"column '{col}': substitute.match must be {'|'.join(_MATCH)}.",
+        )
+    return ColumnRule(
+        kind="substitute",
+        source=str(arg["from"]),
+        table=table,
+        on_missing=on_missing,
+        default=default,
+        match=match,
+    )
+
+
+def _parse_column(  # noqa: C901
+    col: str, raw: Any, where: str, base_dir: str | None = None
+) -> ColumnRule:
     """Validate one column directive into a :class:`ColumnRule`.
 
     Args:
         col: The output column name.
         raw: The raw directive mapping (e.g. ``{"copy": "Name"}``).
         where: Context for error messages.
+        base_dir: Directory to resolve a ``substitute`` ``set:`` file against
+            (the mapping file's own directory), or ``None``.
 
     Returns:
         ColumnRule: The validated rule.
@@ -164,55 +500,18 @@ def _parse_column(col: str, raw: Any, where: str) -> ColumnRule:  # noqa: C901
             kind="xmlid", prefix=str(arg["prefix"]), source=str(arg["from"])
         )
     # substitute
-    if not isinstance(arg, dict):
-        _fail(where, f"column '{col}': `substitute` needs `from` and `map`/`table`.")
-    unknown_sub = set(arg) - {"from", "map", "table", "on_missing", "default"}
-    if unknown_sub:
-        _fail(
-            where, f"column '{col}': substitute unknown key '{sorted(unknown_sub)[0]}'."
-        )
-    # The substitution table is given under `map` (or its alias `table`), one of them.
-    if "map" in arg and "table" in arg:
-        _fail(where, f"column '{col}': give the substitution table once, as `map`.")
-    table_key = "map" if "map" in arg else "table"
-    if "from" not in arg or table_key not in arg:
-        _fail(where, f"column '{col}': `substitute` needs `from` and `map`/`table`.")
-    if not isinstance(arg[table_key], dict):
-        _fail(where, f"column '{col}': substitute `{table_key}` must be a value table.")
-    on_missing = arg.get("on_missing", "error")
-    if on_missing not in _ON_MISSING:
-        _fail(
-            where,
-            f"column '{col}': substitute.on_missing must be {'|'.join(_ON_MISSING)}.",
-        )
-    # `on_missing: default` and a `default:` value go together.
-    if on_missing == "default" and "default" not in arg:
-        _fail(
-            where,
-            f"column '{col}': substitute `on_missing: default` needs a `default:`.",
-        )
-    if "default" in arg and on_missing != "default":
-        _fail(
-            where,
-            f"column '{col}': substitute `default:` needs `on_missing: default`.",
-        )
-    table = {str(k): str(v) for k, v in arg[table_key].items()}
-    default = str(arg["default"]) if "default" in arg else None
-    return ColumnRule(
-        kind="substitute",
-        source=str(arg["from"]),
-        table=table,
-        on_missing=on_missing,
-        default=default,
-    )
+    return _parse_substitute(col, arg, where, base_dir)
 
 
-def parse_mapping(raw: Any, *, where: str) -> MappingSpec:
+def parse_mapping(raw: Any, *, where: str, base_dir: str | None = None) -> MappingSpec:
     """Validate a mapping block's own structure into a :class:`MappingSpec`.
 
     Args:
         raw: The mapping body (from a sidecar file or an ``inline:`` block).
         where: Context (flow, step) prefixed to every error message.
+        base_dir: Directory to resolve a ``substitute`` ``set:`` file against —
+            the directory of the mapping file, or the flow file for an inline
+            mapping. Built-in sets need no ``base_dir``.
 
     Returns:
         MappingSpec: The structurally-valid mapping. On any structural problem a
@@ -244,7 +543,8 @@ def parse_mapping(raw: Any, *, where: str) -> MappingSpec:
     ):
         _fail(where, "mapping: `ignore` must be a list of source column names.")
     columns = {
-        col: _parse_column(col, spec, where) for col, spec in columns_raw.items()
+        col: _parse_column(col, spec, where, base_dir)
+        for col, spec in columns_raw.items()
     }
     return MappingSpec(
         model=str(model),
@@ -315,6 +615,7 @@ def validate_against_source(spec: MappingSpec, source: pl.DataFrame) -> None:
         if rule.kind != "substitute" or rule.on_missing != "error":
             continue
         table = cast("dict[str, str]", rule.table)
+        lookup = _make_lookup(table, rule.match)
         seen = (
             source.get_column(cast(str, rule.source))
             .cast(pl.String)
@@ -322,7 +623,7 @@ def validate_against_source(spec: MappingSpec, source: pl.DataFrame) -> None:
             .unique()
             .to_list()
         )
-        unmapped = sorted({v for v in seen if v != "" and v not in table})
+        unmapped = sorted({v for v in seen if v != "" and lookup(v) is None})
         if unmapped:
             raise InputError(
                 f"substitute '{col}': unmapped value(s) {unmapped[:10]}"
@@ -463,10 +764,44 @@ def _check_relation_key(
         )
 
 
+def _make_lookup(table: dict[str, str], match: str) -> "Callable[[str], str | None]":
+    """Build a value→mapped-value lookup for a substitution table.
+
+    For ``exact`` this is a plain dict lookup. For ``longest_prefix`` the longest
+    key that is a prefix of the value wins, which lets a hierarchical code (RGS)
+    be classified by its group: ``BVorDebHad`` matches a ``BVorDeb`` key. When
+    two sources supplied the same key the later one already won at merge time, so
+    here only key *length* breaks ties (a longer, more specific key first).
+
+    Args:
+        table: The merged value→value lookup.
+        match: ``exact`` or ``longest_prefix``.
+
+    Returns:
+        Callable[[str], str | None]: Maps a source value to its substitution, or
+        ``None`` when nothing matches.
+    """
+    if match == "longest_prefix":
+        keys = sorted(table, key=len, reverse=True)
+
+        def prefix_lookup(value: str) -> str | None:
+            for k in keys:
+                if value.startswith(k):
+                    return table[k]
+            return None
+
+        return prefix_lookup
+    return table.get
+
+
 def _substitute(
-    table: dict[str, str], source: str, on_missing: str, default: str | None = None
+    table: dict[str, str],
+    source: str,
+    on_missing: str,
+    default: str | None = None,
+    match: str = "exact",
 ) -> MapperFunc:
-    """Build a substitution mapper honouring ``on_missing``.
+    """Build a substitution mapper honouring ``on_missing`` and ``match``.
 
     Args:
         table: The value→value lookup.
@@ -474,18 +809,21 @@ def _substitute(
         on_missing: ``error`` (raise), ``blank`` (empty), ``keep`` (original) or
             ``default`` (the ``default`` argument).
         default: The fallback value for ``on_missing: default``.
+        match: ``exact`` or ``longest_prefix`` (see :func:`_make_lookup`).
 
     Returns:
         MapperFunc: The substitution mapper.
     """
     key = mapper.val(source)
     fallback = default or ""
+    lookup = _make_lookup(table, match)
 
     def substitute_fun(line: dict[str, Any], state: dict[str, Any]) -> Any:
         raw = key(line, state)
         value = "" if raw is None else str(raw)
-        if value in table:
-            return table[value]
+        hit = lookup(value)
+        if hit is not None:
+            return hit
         if on_missing == "blank" or value == "":
             return ""
         if on_missing == "keep":
@@ -523,5 +861,6 @@ def compile_mapping(spec: MappingSpec) -> dict[str, MapperFunc]:
                 cast(str, rule.source),
                 rule.on_missing or "error",
                 rule.default,
+                rule.match,
             )
     return out

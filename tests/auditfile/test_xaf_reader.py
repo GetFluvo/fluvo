@@ -66,7 +66,7 @@ def test_lead_code_only_populated_for_4_0(tmp_path: Path) -> None:
     a32 = read_auditfile(str(p32)).accounts
     a40 = read_auditfile(str(p40)).accounts
     assert a32.get_column("lead_code").null_count() == a32.height
-    assert a40.filter(a40["account_id"] == "1300")["lead_code"].item(0) == "BVorHanDeb"
+    assert a40.filter(a40["account_id"] == "1300")["lead_code"].item(0) == "BVorDebHad"
 
 
 def test_bank_account_present_in_3_2_absent_in_4_0(tmp_path: Path) -> None:

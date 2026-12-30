@@ -278,6 +278,7 @@ def _parse_step(
     resolved_vars: dict[str, str],
     seen_ids: set[str],
     known_options: dict[str, set[str]] | None,
+    base_dir: str | None = None,
 ) -> Step:
     """Validate one raw step mapping into a :class:`Step`.
 
@@ -290,6 +291,8 @@ def _parse_step(
         seen_ids: Step ids already used in this flow (mutated to track uniqueness).
         known_options: Optional map of command -> valid ``with`` keys; when given,
             unknown keys are rejected.
+        base_dir: The flow file's directory, passed through to resolve a relative
+            ``substitute`` ``set:`` file in an inline mapping.
 
     Returns:
         Step: The validated step.
@@ -339,7 +342,7 @@ def _parse_step(
     }
 
     mapping_spec = _parse_step_mapping(
-        raw.get("mapping"), run, with_, resolved_vars, loc
+        raw.get("mapping"), run, with_, resolved_vars, loc, base_dir
     )
 
     step_id = raw.get("id", f"{run}-{index}")
@@ -398,6 +401,7 @@ def _parse_step_mapping(
     with_: dict[str, Any],
     resolved_vars: dict[str, str],
     loc: str,
+    base_dir: str | None = None,
 ) -> MappingSpec | None:
     """Validate a step's optional ``mapping:`` block into a :class:`MappingSpec`.
 
@@ -407,6 +411,9 @@ def _parse_step_mapping(
         with_: The step's resolved options (to reject a doubly-set model).
         resolved_vars: Fully-resolved variables, for interpolating ``file:``.
         loc: Context for error messages.
+        base_dir: The flow file's directory, used to resolve a relative
+            ``substitute`` ``set:`` file in an inline mapping; a sidecar
+            ``file:`` mapping resolves its sets against its own directory.
 
     Returns:
         MappingSpec | None: The parsed mapping, or ``None`` when absent. On any
@@ -420,6 +427,7 @@ def _parse_step_mapping(
         isinstance(mapping_raw, dict) and set(mapping_raw) in ({"file"}, {"inline"}),
         f"{loc}: `mapping` needs exactly one of `file` or `inline`.",
     )
+    set_base = base_dir
     if "file" in mapping_raw:
         path = _interp_with_value(
             mapping_raw["file"], resolved_vars, f"{loc}, mapping.file"
@@ -429,9 +437,10 @@ def _parse_step_mapping(
             f"{loc}: `mapping.file` must be a path.",
         )
         body = _load_mapping_file(cast(str, path), loc)
+        set_base = os.path.dirname(os.path.abspath(cast(str, path)))
     else:
         body = mapping_raw["inline"]
-    spec = parse_mapping(body, where=f"{loc}, mapping")
+    spec = parse_mapping(body, where=f"{loc}, mapping", base_dir=set_base)
     _require(
         not with_.get("model"),
         f"{loc}: step sets both `mapping.model` and `with.model`; set the model "
@@ -445,6 +454,7 @@ def _parse_flow(
     index: int,
     resolved_vars: dict[str, str],
     known_options: dict[str, set[str]] | None,
+    base_dir: str | None = None,
 ) -> Flow:
     """Validate one raw flow mapping into a :class:`Flow`.
 
@@ -453,6 +463,8 @@ def _parse_flow(
         index: 1-based position of the flow in the file.
         resolved_vars: Fully-resolved variables.
         known_options: Optional map of command -> valid ``with`` keys.
+        base_dir: The flow file's directory, passed through to resolve a relative
+            ``substitute`` ``set:`` file in an inline mapping.
 
     Returns:
         Flow: The validated flow.
@@ -492,7 +504,16 @@ def _parse_flow(
 
     seen_ids: set[str] = set()
     steps = [
-        _parse_step(step_raw, i, name, on_error, resolved_vars, seen_ids, known_options)
+        _parse_step(
+            step_raw,
+            i,
+            name,
+            on_error,
+            resolved_vars,
+            seen_ids,
+            known_options,
+            base_dir,
+        )
         for i, step_raw in enumerate(steps_raw, start=1)
     ]
     return Flow(name=name, on_error=on_error, steps=steps)
@@ -590,8 +611,9 @@ def parse_flow_file(
     )
     flows_raw = cast("list[Any]", flows_raw)
 
+    base_dir = os.path.dirname(os.path.abspath(path))
     flows = [
-        _parse_flow(flow_raw, i, resolved_vars, known_options)
+        _parse_flow(flow_raw, i, resolved_vars, known_options, base_dir)
         for i, flow_raw in enumerate(flows_raw, start=1)
     ]
 
