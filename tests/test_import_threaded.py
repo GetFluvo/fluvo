@@ -2555,6 +2555,113 @@ class TestSkipExisting:
         assert success is True
         assert stats.get("created_records", 0) == 0
 
+    @patch("fluvo.import_threaded._read_data_file")
+    @patch("fluvo.import_threaded.conf_lib.get_connection_from_config")
+    @patch("fluvo.import_threaded._orchestrate_pass_1")
+    def test_skip_existing_o2m_drops_whole_move_with_its_lines(
+        self,
+        mock_orch: MagicMock,
+        mock_get_conn: MagicMock,
+        mock_read_file: MagicMock,
+    ) -> None:
+        """In --o2m, skip-existing drops a whole move (parent + its lines).
+
+        A record is a parent row (non-empty id) plus its continuation line rows
+        (empty id). An already-imported move must be dropped in full; dropping only
+        the parent would leave its lines behind as orphans.
+        """
+        # Move A already exists; move B is new. Continuation rows have an empty id.
+        mock_read_file.return_value = (
+            ["id", "line_ids/debit"],
+            [
+                ["am.A", ""],
+                ["", "100"],
+                ["", "200"],
+                ["am.B", ""],
+                ["", "300"],
+            ],
+        )
+        mock_conn = MagicMock()
+        mock_ir_model_data = MagicMock()
+        mock_ir_model_data.search.return_value = [1]
+        mock_ir_model_data.read.return_value = [{"module": "am", "name": "A"}]
+
+        def get_model(name: str) -> MagicMock:
+            if name == "ir.model.data":
+                return mock_ir_model_data
+            return MagicMock()
+
+        mock_conn.get_model.side_effect = get_model
+        mock_get_conn.return_value = mock_conn
+        mock_orch.return_value = {
+            "id_map": {"am.B": 101},
+            "success": True,
+            "failed_lines": [],
+        }
+
+        success, _ = import_data(
+            config="test.conf",
+            model="account.move",
+            unique_id_field="id",
+            file_csv="test.csv",
+            skip_existing=True,
+            o2m=True,
+        )
+
+        assert success is True
+        # Only move B survived: its parent and its single line, in order. Move A's
+        # continuation rows are gone — not left behind as orphans.
+        passed_rows = mock_orch.call_args.args[5]
+        assert passed_rows == [["am.B", ""], ["", "300"]]
+        assert ["", "100"] not in passed_rows
+        assert ["", "200"] not in passed_rows
+
+    @patch("fluvo.import_threaded._read_data_file")
+    @patch("fluvo.import_threaded.conf_lib.get_connection_from_config")
+    @patch("fluvo.import_threaded._orchestrate_pass_1")
+    def test_skip_unchanged_o2m_reloads_every_record(
+        self,
+        mock_orch: MagicMock,
+        mock_get_conn: MagicMock,
+        mock_read_file: MagicMock,
+    ) -> None:
+        """In --o2m, skip-unchanged compares no line content and skips nothing.
+
+        It cannot compare a move's line content without extra server calls, so
+        rather than drop a parent whose lines may have changed (or orphan its
+        lines) it reloads every record.
+        """
+        rows = [
+            ["am.A", ""],
+            ["", "100"],
+            ["am.B", ""],
+            ["", "200"],
+        ]
+        mock_read_file.return_value = (
+            ["id", "line_ids/debit"],
+            [list(r) for r in rows],
+        )
+        mock_conn = MagicMock()
+        mock_get_conn.return_value = mock_conn
+        mock_orch.return_value = {
+            "id_map": {"am.A": 1, "am.B": 2},
+            "success": True,
+            "failed_lines": [],
+        }
+
+        success, _ = import_data(
+            config="test.conf",
+            model="account.move",
+            unique_id_field="id",
+            file_csv="test.csv",
+            skip_unchanged=True,
+            o2m=True,
+        )
+
+        assert success is True
+        # Nothing filtered: every row (parents and lines) is reloaded, in order.
+        assert mock_orch.call_args.args[5] == rows
+
 
 class TestPreparePass2DataMany2Many:
     """Tests for many2many field handling in _prepare_pass_2_data."""

@@ -4112,7 +4112,17 @@ def import_data(  # noqa: C901
 
     # Apply idempotent filtering if enabled (skip unchanged records)
     idempotent_stats = None
-    if skip_unchanged and not can_stream and header and all_data:
+    if skip_unchanged and o2m:
+        # --skip-unchanged compares a record against its existing values field by
+        # field, but an --o2m record spans a parent row plus its continuation line
+        # rows and the line content is not among the parent fields we can fetch
+        # without extra server calls. Rather than drop a parent whose lines may have
+        # changed (or orphan its lines), skip nothing in --o2m mode and say so once.
+        log.info(
+            "--skip-unchanged does not compare o2m line content; in --o2m mode all "
+            "records are reloaded (nothing is skipped as unchanged)."
+        )
+    elif skip_unchanged and not can_stream and header and all_data:
         log.info("Idempotent mode: checking for unchanged records...")
         try:
             # Get the ID field index
@@ -4214,14 +4224,26 @@ def import_data(  # noqa: C901
                                 existing_ext_ids.add(f"{rec['module']}.{rec['name']}")
 
                     if existing_ext_ids:
-                        # Filter out rows with existing external IDs
+                        # Filter out rows with existing external IDs. In --o2m mode a
+                        # record is a parent row (non-empty id) followed by its
+                        # continuation line rows (empty id); the skip decision is made
+                        # once per parent and carried to its lines, so a whole move is
+                        # dropped or kept together. Dropping only the parent would
+                        # leave its lines behind as orphans.
                         filtered_data = []
+                        keep_current_parent = True
                         for row in all_data:
                             if id_index < len(row) and row[id_index]:
                                 ext_id = to_xmlid(str(row[id_index]).strip())
-                                if ext_id not in existing_ext_ids:
+                                keep_current_parent = ext_id not in existing_ext_ids
+                                if keep_current_parent:
+                                    filtered_data.append(row)
+                            elif o2m:
+                                # Continuation line: follow its parent's decision.
+                                if keep_current_parent:
                                     filtered_data.append(row)
                             else:
+                                # Non-o2m row with no id: always keep.
                                 filtered_data.append(row)
 
                         skipped_count = original_count - len(filtered_data)
