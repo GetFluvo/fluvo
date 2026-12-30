@@ -505,6 +505,54 @@ class TestBatchingHelpers:
             ["order3", "Order Three", "item_F"],
         ]
 
+    def test_create_batches_o2m_groupby_keeps_lines_with_their_move(self) -> None:
+        """--groupby must not detach o2m line rows from their parent move.
+
+        A continuation row leaves the grouping column blank (an account.move
+        line has no journal_id). Grouping on the raw value would sort every such
+        row into one trailing "empty" group, splitting the lines away from their
+        moves and leaving the moves unbalanced. The line must follow its parent's
+        group instead, so every batch is a whole move (parent + its lines).
+        """
+        header = ["id", "journal_id/id", "name"]
+        data = [
+            ["m1", "jrnl.sales", "Move 1"],
+            ["", "", "line 1a"],
+            ["", "", "line 1b"],
+            ["m2", "jrnl.bank", "Move 2"],
+            ["", "", "line 2a"],
+            ["m3", "jrnl.sales", "Move 3"],
+            ["", "", "line 3a"],
+        ]
+
+        batches = list(
+            _create_batches(
+                data=data,
+                split_by_cols=["journal_id/id"],
+                header=header,
+                batch_size=10,
+                o2m=True,
+            )
+        )
+
+        # One batch per move; each keyed by its parent id (never an empty id,
+        # which would mean a line was detached into its own group).
+        by_parent = {rows[0][0]: rows for _, rows in batches}
+        assert set(by_parent) == {"m1", "m2", "m3"}
+        assert by_parent["m1"] == [
+            ["m1", "jrnl.sales", "Move 1"],
+            ["", "", "line 1a"],
+            ["", "", "line 1b"],
+        ]
+        assert by_parent["m2"] == [
+            ["m2", "jrnl.bank", "Move 2"],
+            ["", "", "line 2a"],
+        ]
+        assert by_parent["m3"] == [
+            ["m3", "jrnl.sales", "Move 3"],
+            ["", "", "line 3a"],
+        ]
+
     def test_create_batches_no_data(self) -> None:
         """Test that _create_batches handles empty data."""
         header = ["id", "name"]

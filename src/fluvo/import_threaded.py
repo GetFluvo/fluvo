@@ -1241,18 +1241,39 @@ def _recursive_create_batches(  # noqa: C901
         )
         return
 
-    current_data.sort(
-        key=lambda r: (
-            r[split_index] is None or r[split_index] == "",
-            r[split_index],
-        )
+    # The value each row groups by. In ``--o2m`` mode a continuation row (empty
+    # 'id') has no value of its own in the grouping column — an account.move
+    # line carries no journal_id — so it must inherit its parent move's value and
+    # stay with that move. Grouping on the raw column value instead would sort
+    # every continuation row into a single trailing "empty" group, detaching each
+    # line from its move and leaving all the moves unbalanced. Outside o2m each
+    # row groups by its own value, exactly as before.
+    pid_index: int | None
+    try:
+        pid_index = header.index("id")
+    except ValueError:
+        pid_index = None
+    group_values: list[Any] = []
+    last_parent_value: Any = ""
+    for row in current_data:
+        if o2m and pid_index is not None and not row[pid_index]:
+            group_values.append(last_parent_value)
+        else:
+            last_parent_value = row[split_index]
+            group_values.append(row[split_index])
+
+    # Stable sort: equal keys keep input order, so each move's rows stay
+    # contiguous and parent-first, and the groups are ordered by value with the
+    # empty value last (unchanged from before for the non-o2m case).
+    paired = sorted(
+        zip(group_values, current_data, strict=True),
+        key=lambda gv: (gv[0] is None or gv[0] == "", gv[0]),
     )
     current_batch, current_split_value, group_counter = [], None, 0
-    for row in current_data:
-        row_split_value = row[split_index]
+    for group_value, row in paired:
         if not current_batch:
-            current_split_value = row_split_value
-        elif row_split_value != current_split_value:
+            current_split_value = group_value
+        elif group_value != current_split_value:
             yield from _recursive_create_batches(
                 current_batch,
                 remaining_group_cols,
@@ -1265,7 +1286,7 @@ def _recursive_create_batches(  # noqa: C901
             current_batch, group_counter, current_split_value = (
                 [],
                 group_counter + 1,
-                row_split_value,
+                group_value,
             )
         current_batch.append(row)
 
