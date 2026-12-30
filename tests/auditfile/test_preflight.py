@@ -2,14 +2,28 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 import polars as pl
+import pytest
 
+from fluvo.auditfile import preflight as preflight_mod
 from fluvo.auditfile import read_auditfile
+from fluvo.auditfile import stage as stage_mod
 from fluvo.auditfile.canonical import SCHEMAS, CanonicalLedger
-from fluvo.auditfile.preflight import ERROR, WARNING, run_preflight
+from fluvo.auditfile.preflight import (
+    ALL_CODES,
+    ERROR,
+    ERROR_CODES,
+    WARNING,
+    WARNING_CODES,
+    Finding,
+    PreflightReport,
+    run_preflight,
+    validate_accepted_warning_codes,
+)
 from fluvo.auditfile.transform import MODE_CUTOVER, transform
 
 from .xaf_fixtures import generate_xaf
@@ -221,6 +235,123 @@ def test_is_blocking_semantics() -> None:
     report = _report(ledger)
     assert report.is_blocking(allow_warnings=False) is True
     assert report.is_blocking(allow_warnings=True) is False
+
+
+def test_accept_warning_lets_one_code_through() -> None:
+    """--accept-warning CODE unblocks that code only; others still block."""
+    ledger = _ledger(currency="USD")  # the one warning is non_eur_currency
+    report = _report(ledger)
+    assert report.warnings and not report.errors
+    # Accepting the present code unblocks without accepting everything.
+    assert (
+        report.is_blocking(
+            allow_warnings=False, accepted_warnings=frozenset({"non_eur_currency"})
+        )
+        is False
+    )
+    # Accepting an unrelated code leaves the real warning blocking.
+    assert (
+        report.is_blocking(
+            allow_warnings=False, accepted_warnings=frozenset({"something_else"})
+        )
+        is True
+    )
+
+
+def test_finding_code_catalogue_matches_source() -> None:
+    """ERROR_CODES/WARNING_CODES stay in step with the codes the source emits."""
+    pos = re.compile(r'_?[Ff]inding\(\s*"([a-z_]+)"\s*,\s*(ERROR|WARNING|INFO)', re.S)
+    kw = re.compile(r'code="([a-z_]+)",\s*severity=(ERROR|WARNING|INFO)', re.S)
+    found: dict[str, set[str]] = {}
+    for mod in (preflight_mod, stage_mod):
+        assert mod.__file__ is not None
+        src = Path(mod.__file__).read_text()
+        for code, sev in pos.findall(src) + kw.findall(src):
+            found.setdefault(code, set()).add(sev)
+    # The regex captures the severity *constant name* as written in source
+    # ("ERROR"/"WARNING"/"INFO"), not the constant's value. A code is an error
+    # code iff any check can emit it at ERROR severity.
+    expected_error = {c for c, sevs in found.items() if "ERROR" in sevs}
+    expected_warning = {c for c, sevs in found.items() if "ERROR" not in sevs}
+    assert ERROR_CODES == expected_error
+    assert WARNING_CODES == expected_warning
+    assert ALL_CODES == set(found)
+    assert not (ERROR_CODES & WARNING_CODES)
+
+
+def test_validate_accept_warning_rejects_unknown() -> None:
+    """A typo'd code is a usage error naming the valid codes, not a silent no-op."""
+    with pytest.raises(ValueError, match="unknown preflight warning code"):
+        validate_accepted_warning_codes(["derived_due_dat"])
+
+
+def test_validate_accept_warning_refuses_error_codes() -> None:
+    """An error code cannot be accepted (errors always block)."""
+    with pytest.raises(ValueError, match="cannot accept error code"):
+        validate_accepted_warning_codes(["unknown_account"])
+
+
+def test_validate_accept_warning_allows_known_warnings() -> None:
+    """A known warning code (or several) validates without raising."""
+    validate_accepted_warning_codes(["derived_due_date", "non_eur_currency"])
+
+
+def test_accepted_records_what_was_let_through() -> None:
+    """report.accepted() records each accepted warning's code, count and route."""
+    report = PreflightReport(
+        mode="full_history",
+        findings=[
+            Finding("non_eur_currency", WARNING, "w", 2),
+            Finding("derived_due_date", WARNING, "d", 1),
+        ],
+    )
+    en_masse = report.accepted(allow_warnings=True)
+    assert {e["via"] for e in en_masse} == {"allow_warnings"} and len(en_masse) == 2
+    one = report.accepted(
+        allow_warnings=False, accepted_warnings=frozenset({"non_eur_currency"})
+    )
+    assert one == [{"code": "non_eur_currency", "count": 2, "via": "accept_warning"}]
+    assert report.accepted(allow_warnings=False) == []
+
+
+def test_accept_warning_never_masks_an_error() -> None:
+    """Accepting a warning (or even allow_warnings) never lets an error through."""
+    report = PreflightReport(
+        mode="full_history",
+        findings=[
+            Finding("unknown_account", ERROR, "e", 1),
+            Finding("non_eur_currency", WARNING, "w", 1),
+        ],
+    )
+    assert (
+        report.is_blocking(
+            allow_warnings=True,
+            accepted_warnings=frozenset({"unknown_account", "non_eur_currency"}),
+        )
+        is True
+    )
+
+
+def test_derived_due_date_severity_follows_explicit_payment_days(
+    tmp_path: Path,
+) -> None:
+    """derived_due_date is a warning by default, info once payment-days is set."""
+    path = tmp_path / "f.xaf"
+    generate_xaf(path, version="3.2")
+    ledger = read_auditfile(str(path))
+    result = transform(ledger, mode=MODE_CUTOVER)
+    assert result.derived_due_dates > 0  # XAF carries no due date → derived
+
+    warned = run_preflight(ledger, result)
+    noted = run_preflight(ledger, result, default_payment_days_explicit=True)
+    warn = next(f for f in warned.findings if f.code == "derived_due_date")
+    note = next(f for f in noted.findings if f.code == "derived_due_date")
+    assert warn.severity == WARNING
+    assert note.severity == "info"
+    # The informational form carries an info count and never blocks by itself.
+    assert noted.to_dict()["info"] >= 1
+    only_info = PreflightReport(mode="full_history", findings=[note])
+    assert only_info.is_blocking(allow_warnings=False) is False
 
 
 def test_report_serialises(tmp_path: Path) -> None:

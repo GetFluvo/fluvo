@@ -1956,6 +1956,15 @@ def _auditfile_target_fields(
     help="Stage even when preflight has warnings (errors always block).",
 )
 @click.option(
+    "--accept-warning",
+    "accept_warning",
+    multiple=True,
+    metavar="CODE",
+    help="Accept one preflight warning code (e.g. 'derived_due_date') so it no "
+    "longer blocks, while other warnings still do. Repeatable. Unlike "
+    "--allow-warnings, this is targeted: only the named code(s) are let through.",
+)
+@click.option(
     "--format",
     "fmt",
     default=None,
@@ -1986,6 +1995,7 @@ def auditfile_stage_cmd(
     allow_control_total_mismatch: bool,
     match_accounts: bool,
     allow_warnings: bool,
+    accept_warning: tuple[str, ...],
     fmt: str | None,
     post: bool,
 ) -> None:
@@ -2011,6 +2021,23 @@ def auditfile_stage_cmd(
     from .lib.core import FluvoError
     from .lib.internal.ui import _show_error_panel
 
+    # Whether the operator set --default-payment-days on purpose (vs the default):
+    # an explicit value downgrades the derived_due_date finding to informational.
+    days_source = click.get_current_context().get_parameter_source(
+        "default_payment_days"
+    )
+    days_explicit = days_source is not None and days_source.name != "DEFAULT"
+
+    from .auditfile.preflight import validate_accepted_warning_codes
+
+    # Catch a typo'd or non-acceptable --accept-warning code up front, as a usage
+    # error — otherwise an unknown code is silently ignored and the user cannot
+    # tell why staging still blocked.
+    try:
+        validate_accepted_warning_codes(accept_warning)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--accept-warning") from exc
+
     console = Console()
     try:
         ledger = read_auditfile(file, fmt=fmt)
@@ -2025,12 +2052,14 @@ def auditfile_stage_cmd(
             account_overrides=overrides,
             account_matches=matches,
             allow_warnings=allow_warnings,
+            accepted_warnings=frozenset(accept_warning),
             allow_control_total_mismatch=allow_control_total_mismatch,
             company=company,
             dedup=not no_dedup,
             result_account=result_account,
             clearing_account=clearing_account,
             default_payment_days=default_payment_days,
+            default_payment_days_explicit=days_explicit,
             open_sale_journal=open_sale_journal,
             open_purchase_journal=open_purchase_journal,
             post=post,
@@ -2048,10 +2077,16 @@ def auditfile_stage_cmd(
     for line in result.report.summary_lines():
         console.print(line)
     if result.blocked:
+        blocking_warnings = sorted(
+            {f.code for f in result.report.warnings if f.code not in accept_warning}
+        )
+        hint = "Fix the findings (or pass --allow-warnings"
+        if blocking_warnings:
+            hint += f", or accept one with --accept-warning {blocking_warnings[0]}"
+        hint += ")"
         console.print(
             f"[yellow]Blocked:[/yellow] wrote data + preflight.json to "
-            f"{result.out_dir}, but no flows.yml. Fix the findings (or pass "
-            f"--allow-warnings) and re-run."
+            f"{result.out_dir}, but no flows.yml. {hint} and re-run."
         )
         raise SystemExit(1)
     console.print(

@@ -268,6 +268,115 @@ def test_cli_stage_blocked_exits_nonzero(tmp_path: Path) -> None:
     )
     assert result.exit_code == 1
     assert "Blocked" in result.output
+    # The block message points at the targeted option, not only --allow-warnings.
+    assert "--accept-warning" in result.output
+
+
+def test_stage_accept_warning_unblocks_named_codes_only(tmp_path: Path) -> None:
+    """accepted_warnings lets exactly the named codes through; others still block."""
+    probe = stage(_ledger(tmp_path), str(tmp_path / "probe"))
+    codes = frozenset(f.code for f in probe.report.warnings)
+    assert codes and not probe.report.errors  # fixture: warnings, no errors
+    ok = stage(_ledger(tmp_path), str(tmp_path / "ok"), accepted_warnings=codes)
+    assert ok.blocked is False and (tmp_path / "ok" / "flows.yml").is_file()
+    still = stage(
+        _ledger(tmp_path),
+        str(tmp_path / "still"),
+        accepted_warnings=frozenset({"not_a_real_code"}),
+    )
+    assert still.blocked is True
+
+
+def test_cli_stage_accept_warning(tmp_path: Path) -> None:
+    """The CLI stages when every blocking warning code is accepted individually."""
+    path = tmp_path / "f.xaf"
+    generate_xaf(path, version="4.0")
+    probe = stage(read_auditfile(str(path)), str(tmp_path / "p"))
+    codes = sorted(f.code for f in probe.report.warnings)
+    args = ["auditfile", "stage", str(path), "--out", str(tmp_path / "stage")]
+    for code in codes:
+        args += ["--accept-warning", code]
+    result = CliRunner().invoke(__main__.cli, args)
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "stage" / "flows.yml").is_file()
+
+
+def test_cli_rejects_unknown_accept_warning(tmp_path: Path) -> None:
+    """A typo'd --accept-warning code is a usage error listing valid codes."""
+    path = tmp_path / "f.xaf"
+    generate_xaf(path, version="4.0")
+    result = CliRunner().invoke(
+        __main__.cli,
+        [
+            "auditfile",
+            "stage",
+            str(path),
+            "--out",
+            str(tmp_path / "s"),
+            "--accept-warning",
+            "derived_due_dat",
+        ],
+    )
+    assert result.exit_code == 2  # click usage error
+    assert "unknown preflight warning code" in result.output
+
+
+def test_cli_refuses_accepting_an_error_code(tmp_path: Path) -> None:
+    """--accept-warning cannot accept an error code."""
+    path = tmp_path / "f.xaf"
+    generate_xaf(path, version="4.0")
+    result = CliRunner().invoke(
+        __main__.cli,
+        [
+            "auditfile",
+            "stage",
+            str(path),
+            "--out",
+            str(tmp_path / "s"),
+            "--accept-warning",
+            "unknown_account",
+        ],
+    )
+    assert result.exit_code == 2
+    assert "cannot accept error code" in result.output
+
+
+def test_preflight_json_records_accepted_warnings(tmp_path: Path) -> None:
+    """A staged run records which warnings it accepted, and how, for sign-off."""
+    probe = stage(_ledger(tmp_path), str(tmp_path / "p"))
+    codes = frozenset(f.code for f in probe.report.warnings)
+    assert codes
+    out = tmp_path / "s"
+    stage(_ledger(tmp_path), str(out), accepted_warnings=codes)
+    data = json.loads((out / "preflight.json").read_text())
+    assert {e["code"] for e in data["accepted"]} == set(codes)
+    assert all(e["via"] == "accept_warning" for e in data["accepted"])
+
+
+def test_cli_explicit_payment_days_downgrades_derived_due_date(tmp_path: Path) -> None:
+    """An explicit --default-payment-days records derived_due_date as info."""
+    path = tmp_path / "f.xaf"
+    generate_xaf(path, version="3.2")
+    out = tmp_path / "stage"
+    CliRunner().invoke(
+        __main__.cli,
+        [
+            "auditfile",
+            "stage",
+            str(path),
+            "--out",
+            str(out),
+            "--mode",
+            "cutover",
+            "--default-payment-days",
+            "45",
+            "--allow-warnings",
+        ],
+    )
+    data = json.loads((out / "preflight.json").read_text())
+    derived = [f for f in data["findings"] if f["code"] == "derived_due_date"]
+    # The cutover fixture derives due dates, and the explicit flag made it info.
+    assert derived and all(f["severity"] == "info" for f in derived)
 
 
 def test_full_history_omits_property_steps(tmp_path: Path) -> None:
