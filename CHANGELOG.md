@@ -149,6 +149,14 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Fixed
 
+- **`--groupby` no longer splits `--o2m` line rows away from their record.** A
+  continuation row leaves the grouping column blank (an `account.move` line has
+  no `journal_id`), so grouping on the raw value sorted every line into a single
+  trailing "empty" group — detaching each line from its move and making every
+  move fail as unbalanced. A line now inherits its parent's group value and stays
+  with that move, so `--groupby journal_id` partitions whole moves. This makes a
+  parallel per-journal import (`--worker N --groupby journal_id`) a working,
+  linearly-scaling combination for journal entries.
 - **Four RGS reference codes in the audit-file type table were wrong and never
   matched.** `BVorHanDeb`, `BEivKap`, `WOmzNomGrp` and `WBedKanInd` are not real
   RGS codes, so receivables, equity, turnover and cost accounts carrying RGS
