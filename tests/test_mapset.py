@@ -447,3 +447,138 @@ def test_mapcheck_reports_a_missing_sidecar_set(tmp_path: Path) -> None:
     )
     assert result.exit_code == 1
     assert "could not read mapping set 'gone.csv'" in result.output
+
+
+# --- set provenance (filename + content hash) in the run summary -----------
+
+
+def test_file_set_records_provenance_label_hash_and_rows(tmp_path: Path) -> None:
+    """A `file:` set's rule carries its resolved path, hash and row count."""
+    import hashlib
+
+    text = "rgs_code,account_type\nAAA,income\nBBB,expense\n"
+    (tmp_path / "codes.csv").write_text(text, encoding="utf-8")
+    spec = _spec(
+        _sub(set=[{"file": "codes.csv"}], key="rgs_code", value="account_type"),
+        base_dir=str(tmp_path),
+    )
+    sources = spec.columns["account_type"].set_sources
+    assert len(sources) == 1
+    src = sources[0]
+    assert src.kind == "file"
+    assert src.label == str(tmp_path / "codes.csv")
+    assert src.rows == 2
+    assert src.sha256 == hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def test_builtin_set_records_provenance(tmp_path: Path) -> None:
+    """A `builtin:` set records a `builtin:<name>` label and a stable hash."""
+    from fluvo.lib.mapping import load_builtin_set
+
+    spec = _spec(
+        _sub(
+            set=[{"builtin": "rgs_account_type"}],
+            key="rgs_code",
+            value="account_type",
+        )
+    )
+    (src,) = spec.columns["account_type"].set_sources
+    assert src.kind == "builtin"
+    assert src.label == "builtin:rgs_account_type"
+    assert src.rows == len(
+        load_builtin_set("rgs_account_type", "rgs_code", "account_type")
+    )
+    assert len(src.sha256) == 64  # hex sha-256
+
+
+def test_layered_sets_record_each_source_in_order(tmp_path: Path) -> None:
+    """Layered sets each get a provenance record, in application order."""
+    (tmp_path / "over.csv").write_text(
+        "rgs_code,account_type\nBVorDeb,asset_current\n", encoding="utf-8"
+    )
+    spec = _spec(
+        _sub(
+            set=[{"builtin": "rgs_account_type"}, {"file": "over.csv"}],
+            key="rgs_code",
+            value="account_type",
+        ),
+        base_dir=str(tmp_path),
+    )
+    sources = spec.columns["account_type"].set_sources
+    assert [s.kind for s in sources] == ["builtin", "file"]
+    assert sources[1].rows == 1
+
+
+def test_inline_map_has_no_set_sources() -> None:
+    """An inline `map:` table records no set provenance."""
+    spec = _spec(_sub(map={"A": "income"}))
+    assert spec.columns["account_type"].set_sources == ()
+
+
+def test_mapping_set_sources_dedups_across_columns(tmp_path: Path) -> None:
+    """The same set used by two columns is listed once, in first-seen order."""
+    from fluvo.lib.mapping import mapping_set_sources
+
+    (tmp_path / "codes.csv").write_text(
+        "rgs_code,account_type\nAAA,income\n", encoding="utf-8"
+    )
+    spec = _spec(
+        {
+            "account_type": {
+                "substitute": {
+                    "from": "rgs",
+                    "set": [{"file": "codes.csv"}],
+                    "key": "rgs_code",
+                    "value": "account_type",
+                }
+            },
+            "x_type": {
+                "substitute": {
+                    "from": "rgs",
+                    "set": [{"file": "codes.csv"}],
+                    "key": "rgs_code",
+                    "value": "account_type",
+                }
+            },
+        },
+        base_dir=str(tmp_path),
+    )
+    distinct = mapping_set_sources(spec)
+    assert len(distinct) == 1
+    assert distinct[0].label == str(tmp_path / "codes.csv")
+
+
+def test_run_summary_json_lists_mapping_sets(tmp_path: Path) -> None:
+    """A run's --summary-json records the distinct mapping sets, by hash."""
+    import json
+
+    from fluvo.lib.flow import Flow, Step
+    from fluvo.lib.flow_runner import StepOutcome, StepResult
+
+    spec = _spec(
+        _sub(
+            set=[{"builtin": "rgs_account_type"}],
+            key="rgs_code",
+            value="account_type",
+        )
+    )
+    flow = Flow(
+        name="f",
+        on_error="abort",
+        steps=[Step(run="import", with_={}, id="s", on_error="abort", mapping=spec)],
+    )
+    collected = __main__._collect_mapping_sets([flow])
+    assert [s.label for s in collected] == ["builtin:rgs_account_type"]
+
+    out = tmp_path / "run.json"
+    results = [StepResult("f", "s", "import", StepOutcome(ok=True))]
+    __main__._write_run_summary_json(
+        str(out), results, aborted=False, planned=1, mapping_sets=collected
+    )
+    data = json.loads(out.read_text())
+    assert len(data["mapping_sets"]) == 1
+    entry = data["mapping_sets"][0]
+    assert entry["label"] == "builtin:rgs_account_type"
+    assert entry["kind"] == "builtin"
+    assert len(entry["sha256"]) == 64
+    assert entry["rows"] > 0

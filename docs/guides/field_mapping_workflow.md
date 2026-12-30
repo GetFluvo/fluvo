@@ -235,3 +235,5 @@ columns:
 - `mapcheck` validates the set too — that it exists, parses, and (with `on_missing: error`) covers every value in the source — and `--offline` does so without a connection.
 
 The first bundled set is `rgs_account_type` (Dutch RGS reference code → Odoo `account_type`), the same key the audit-file route writes into `account_map.csv`. See `src/fluvo/data/mapping_sets/README.md` for its provenance.
+
+Every set a run loads from is recorded in the run's `--summary-json` under `mapping_sets` — each with its `label` (`builtin:<name>` or the resolved file path), `kind`, `sha256` (of the set's text, with any byte-order mark stripped, so the same content always hashes the same) and `rows`. This pins down exactly which code tables fed a migration, so a later run can be shown to have used the same (or a deliberately changed) table.
