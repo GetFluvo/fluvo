@@ -28,6 +28,14 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   before the runner starts and the file is written atomically, so a reader never
   sees a stale or half-written summary. The JSON carries a
   `"schema": "fluvo.flow-summary/1"` tag and the fluvo version that produced it.
+- **`--list` and `--dry-run --json` make the flow plan machine-readable.**
+  `fluvo --flow-file flows.yml --list` prints each flow with its step ids and
+  commands and runs nothing, so a script can see which domains have a flow
+  (an unknown `--run` name exits non-zero). `--dry-run --json` emits the fully
+  resolved plan — variables, and per step its command and `with` options — as
+  JSON instead of formatted text, and `--list --json` does the same for the
+  list. The payloads carry a `"schema"` tag (`fluvo.flow-list/1` /
+  `fluvo.flow-plan/1`) and the fluvo version.
 
 ### Fixed
 

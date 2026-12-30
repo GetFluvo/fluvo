@@ -1063,12 +1063,75 @@ def _write_run_summary_json(
             os.remove(tmp)
 
 
+def _flow_plan_payload(flow_file: "FlowFile", flows: "list[Flow]") -> dict[str, Any]:
+    """Build the machine-readable plan for ``--dry-run --json`` and ``--list``.
+
+    Args:
+        flow_file: The parsed flow file (for its resolved variables).
+        flows: The selected flows to describe.
+
+    Returns:
+        dict[str, Any]: The plan — resolved variables and, per flow, its steps
+        with their command and resolved ``with`` options.
+    """
+    return {
+        "fluvo_version": get_version("fluvo"),
+        "vars": dict(flow_file.vars),
+        "flows": [
+            {
+                "name": flow.name,
+                "on_error": flow.on_error,
+                "steps": [
+                    {
+                        "id": step.id,
+                        "command": step.run,
+                        "on_error": step.on_error,
+                        "with": step.with_,
+                    }
+                    for step in flow.steps
+                ],
+            }
+            for flow in flows
+        ],
+    }
+
+
+def _render_flow_list(
+    flow_file: "FlowFile", flows: "list[Flow]", as_json: bool
+) -> None:
+    """List the selected flows and their steps, as text or JSON (``--list``).
+
+    Args:
+        flow_file: The parsed flow file.
+        flows: The selected flows.
+        as_json: When True, emit JSON; otherwise a short human-readable list.
+    """
+    if as_json:
+        payload = {
+            "schema": "fluvo.flow-list/1",
+            **_flow_plan_payload(flow_file, flows),
+        }
+        click.echo(json.dumps(payload, indent=2, sort_keys=True))
+        return
+    from rich.console import Console
+
+    console = Console()
+    if not flows:
+        console.print("(no flows)")
+        return
+    for flow in flows:
+        steps = ", ".join(f"{s.id} ({s.run})" for s in flow.steps)
+        console.print(f"[bold]{flow.name}[/bold]: {steps}")
+
+
 def run_project_flow(
     flow_file: str,
     flow_names: list[str] | None,
     cli_vars: dict[str, str],
     dry_run: bool = False,
     summary_json: str | None = None,
+    list_flows: bool = False,
+    as_json: bool = False,
 ) -> None:
     """Parse, validate, and execute a ``flows.yml`` (#251).
 
@@ -1079,13 +1142,27 @@ def run_project_flow(
         dry_run: When True, print the resolved plan and execute nothing.
         summary_json: When given, write a machine-readable JSON run summary to
             this path, even when the run aborts (``--summary-json``).
+        list_flows: When True, list the flows and exit without running anything.
+        as_json: When True, render ``--list`` / ``--dry-run`` as JSON.
 
     Raises:
         SystemExit: with code 1 if the file is invalid or any step failed.
+        click.UsageError: if ``--json`` is given without ``--list``/``--dry-run``.
     """
     from .lib.flow import VALID_COMMANDS, FlowError, parse_flow_file, select_flows
     from .lib.flow_runner import any_failed, run_flows
     from .lib.internal.ui import _show_error_panel
+
+    # `--json` is an OUTPUT FORMAT for --list / --dry-run, never a run modifier.
+    # Without one of them it would otherwise fall through to a real run, so
+    # someone passing --json to preview the plan would instead write to the
+    # target database. Reject the combination up front (exit 2), before parsing
+    # or running anything.
+    if as_json and not (list_flows or dry_run):
+        raise click.UsageError(
+            "--json only formats the output of --list or --dry-run; on its own it "
+            "does not run the flow. Add --list or --dry-run, or drop --json to run."
+        )
 
     # Source the set from flow.VALID_COMMANDS so a new command (e.g. `post`,
     # #358) cannot be added there yet forgotten here, leaving its `with:`
@@ -1102,8 +1179,19 @@ def run_project_flow(
         _show_error_panel("Invalid flow file", str(exc))
         raise SystemExit(1) from exc
 
+    if list_flows:
+        _render_flow_list(parsed, flows, as_json)
+        return
+
     if dry_run:
-        _render_dry_run(parsed, flows)
+        if as_json:
+            payload = {
+                "schema": "fluvo.flow-plan/1",
+                **_flow_plan_payload(parsed, flows),
+            }
+            click.echo(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            _render_dry_run(parsed, flows)
         return
 
     log.info(
@@ -1156,7 +1244,8 @@ def run_project_flow(
     is_flag=True,
     default=False,
     help="Print the fully-resolved flow plan (the exact command per step) and "
-    "exit without executing anything.",
+    "exit without executing anything. Variables appear verbatim in the plan, so "
+    "keep secrets out of vars (reference connection files by path).",
 )
 @click.option(
     "--summary-json",
@@ -1165,6 +1254,22 @@ def run_project_flow(
     help="Write a machine-readable JSON summary of the run (per-step status, "
     "fail files and row counts, and the overall verdict) to this path. It is "
     "written even when the run aborts, so a reconciliation report always has it.",
+)
+@click.option(
+    "--list",
+    "list_flows",
+    is_flag=True,
+    default=False,
+    help="List the flows in the file (name, step ids and commands) and exit "
+    "without running anything. An unknown --run name exits non-zero.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="With --list or --dry-run, emit machine-readable JSON instead of "
+    "formatted text, so a script can decide what to run.",
 )
 @click.pass_context
 def cli(
@@ -1176,6 +1281,8 @@ def cli(
     cli_vars: tuple[str, ...],
     dry_run: bool,
     summary_json: str | None,
+    list_flows: bool,
+    as_json: bool,
 ) -> None:
     """Fluvo: A tool for importing, exporting, and processing data."""
     setup_logging(verbose, log_file)
@@ -1228,6 +1335,8 @@ def cli(
         parsed_vars,
         dry_run=dry_run,
         summary_json=summary_json,
+        list_flows=list_flows,
+        as_json=as_json,
     )
 
 

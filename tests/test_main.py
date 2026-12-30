@@ -30,7 +30,13 @@ def test_project_mode_with_explicit_flow_file(
         result = runner.invoke(__main__.cli, ["--flow-file", "test_flow.yml"])
         assert result.exit_code == 0
         mock_run_flow.assert_called_once_with(
-            "test_flow.yml", None, {}, dry_run=False, summary_json=None
+            "test_flow.yml",
+            None,
+            {},
+            dry_run=False,
+            summary_json=None,
+            list_flows=False,
+            as_json=False,
         )
 
 
@@ -45,7 +51,13 @@ def test_project_mode_with_default_flow_file(
         result = runner.invoke(__main__.cli)
         assert result.exit_code == 0
         mock_run_flow.assert_called_once_with(
-            "flows.yml", None, {}, dry_run=False, summary_json=None
+            "flows.yml",
+            None,
+            {},
+            dry_run=False,
+            summary_json=None,
+            list_flows=False,
+            as_json=False,
         )
 
 
@@ -2528,6 +2540,95 @@ def test_dry_run_prints_plan_without_executing(
         # The --var override is resolved into the shown command, not the file default.
         assert "prod.conf" in out
         assert "default.conf" not in out
+
+
+@patch("fluvo.__main__._run_flow_step")
+def test_list_flows_text_lists_names_and_commands(
+    mock_step: MagicMock, runner: CliRunner
+) -> None:
+    """--list names each flow and its steps and runs nothing."""
+    with runner.isolated_filesystem():
+        with open("flows.yml", "w") as f:
+            f.write(_DRY_RUN_FLOW)
+        result = runner.invoke(__main__.cli, ["--flow-file", "flows.yml", "--list"])
+        assert result.exit_code == 0
+        mock_step.assert_not_called()
+        out = unstyle(result.output)
+        assert "partners" in out
+        assert "import" in out
+
+
+@patch("fluvo.__main__._run_flow_step")
+def test_list_flows_json_is_machine_readable(
+    mock_step: MagicMock, runner: CliRunner
+) -> None:
+    """--list --json emits a tagged, structured flow list."""
+    import json as _json
+
+    with runner.isolated_filesystem():
+        with open("flows.yml", "w") as f:
+            f.write(_DRY_RUN_FLOW)
+        result = runner.invoke(
+            __main__.cli, ["--flow-file", "flows.yml", "--list", "--json"]
+        )
+        assert result.exit_code == 0
+        mock_step.assert_not_called()
+        data = _json.loads(result.output)
+    assert data["schema"] == "fluvo.flow-list/1"
+    assert [f["name"] for f in data["flows"]] == ["partners"]
+    assert data["flows"][0]["steps"][0]["command"] == "import"
+
+
+@patch("fluvo.__main__._run_flow_step")
+def test_dry_run_json_emits_the_resolved_plan(
+    mock_step: MagicMock, runner: CliRunner
+) -> None:
+    """--dry-run --json emits the resolved plan as JSON, running nothing."""
+    import json as _json
+
+    with runner.isolated_filesystem():
+        with open("flows.yml", "w") as f:
+            f.write(_DRY_RUN_FLOW)
+        result = runner.invoke(
+            __main__.cli,
+            ["--flow-file", "flows.yml", "--dry-run", "--json", "--var", "conn=p.conf"],
+        )
+        assert result.exit_code == 0
+        mock_step.assert_not_called()
+        data = _json.loads(result.output)
+    assert data["schema"] == "fluvo.flow-plan/1"
+    assert data["vars"]["conn"] == "p.conf"  # --var is resolved into the plan
+    step = data["flows"][0]["steps"][0]
+    assert step["command"] == "import"
+    assert step["with"]["model"] == "res.partner"
+
+
+@patch("fluvo.__main__._run_flow_step")
+def test_json_without_list_or_dry_run_is_a_usage_error(
+    mock_step: MagicMock, runner: CliRunner
+) -> None:
+    """--json alone must not run the flow: it is an output format, not a modifier.
+
+    A preview flag silently writing to the target database would be dangerous, so
+    the combination is rejected (exit 2) and no step is ever invoked.
+    """
+    with runner.isolated_filesystem():
+        with open("flows.yml", "w") as f:
+            f.write(_DRY_RUN_FLOW)
+        result = runner.invoke(__main__.cli, ["--flow-file", "flows.yml", "--json"])
+    assert result.exit_code == 2  # click usage error
+    mock_step.assert_not_called()  # nothing ran
+
+
+def test_list_with_unknown_run_flow_exits_nonzero(runner: CliRunner) -> None:
+    """--list --run of a flow not in the file exits non-zero."""
+    with runner.isolated_filesystem():
+        with open("flows.yml", "w") as f:
+            f.write(_DRY_RUN_FLOW)
+        result = runner.invoke(
+            __main__.cli, ["--flow-file", "flows.yml", "--list", "--run", "nope"]
+        )
+    assert result.exit_code == 1
 
 
 # --- Import command: protocol, context, company XML-id resolution ---
