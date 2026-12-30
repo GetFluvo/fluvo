@@ -1358,7 +1358,7 @@ def run_import(  # noqa: C901
                 f"This may indicate records with duplicate IDs (expected) or "
                 f"records dropped due to malformed data or transient errors.\n"
                 f"Total: {stats.get('total_records', 0)}, "
-                f"Created: {stats.get('created_records', 0)}, "
+                f"Processed: {stats.get('created_records', 0)}, "
                 f"Failed: {stats.get('failed_records', 0)}",
                 title="[bold yellow]Record Reconciliation Warning[/bold yellow]",
                 border_style="yellow",
@@ -1406,8 +1406,8 @@ def run_import(  # noqa: C901
         if final_deferred:  # It was a two-pass import
             summary = (
                 f"Records: {stats.get('total_records', 0)}, "
-                f"Created: {stats.get('created_records', 0)}, "
-                f"Updated: {stats.get('updated_relations', 0)}"
+                f"Processed: {stats.get('created_records', 0)}, "
+                f"Updated relations: {stats.get('updated_relations', 0)}"
                 f"\n{throughput_line}"
             )
             head = "Import Complete" + (

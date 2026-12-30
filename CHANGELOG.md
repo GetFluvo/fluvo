@@ -158,6 +158,14 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   scattering their lines. (A whole group is not yet pinned to a single worker, so
   `--worker N --groupby journal_id` does not yet give conflict-free per-journal
   parallelism — that is a separate change.)
+- **The import success line now says "processed", not "created".** `load()`
+  upserts by external id, so a row whose xmlid already exists is updated, not
+  created. Re-running an import on an already-populated database reported
+  `Pass 1 complete: N records created` (and `Created: N` in the summary panels)
+  even though nothing was created — every record was updated. The count is the
+  number of records processed, so it is now labelled that way. Fluvo cannot tell
+  created from updated apart without extra per-record server calls, so the two
+  are not split.
 - **Four RGS reference codes in the audit-file type table were wrong and never
   matched.** `BVorHanDeb`, `BEivKap`, `WOmzNomGrp` and `WBedKanInd` are not real
   RGS codes, so receivables, equity, turnover and cost accounts carrying RGS
