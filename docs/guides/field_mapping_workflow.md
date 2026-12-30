@@ -209,3 +209,29 @@ It checks three seams:
 - **Target fit** — every field the mapping writes exists on the model and is writable (not computed/read-only), and every required field is either mapped or filled by a server default.
 
 An **error** (a missing column, an unknown field, a computed field with no inverse, or an `xmlid` rule whose column is not named `<field>/id`) exits non-zero; a **warning** (a required field with no rule and no default, or a stored read-only field) is printed but does not fail the check unless you pass `--strict`, which treats warnings as errors — useful as a CI or flow gate. Pass `--offline` to check structure and source fit only, without a connection, in a CI run where no Odoo is reachable. The model is read from the mapping's own `model:` key, so you only point `mapcheck` at the mapping and the source.
+
+## Reusing a substitution table with a mapping set
+
+A `substitute` rule normally carries its table inline under `map`. When the same table recurs across clients — a code list keyed on a stable identifier, not on client-specific account numbers — put it in a **mapping set** instead and reference it under `set`:
+
+```yaml
+columns:
+  account_type:
+    substitute:
+      from: rgs_code
+      set:
+        - builtin: rgs_account_type        # a table that ships with fluvo
+        - file: rgs_overrides.csv          # layered on top, optional
+      key: rgs_code                        # the set's key column
+      value: account_type                  # the set's value column
+      match: longest_prefix                # optional; default is exact
+      on_missing: keep
+```
+
+`match: longest_prefix` (default `exact`) suits a hierarchical code: the longest key that is a prefix of the source value wins, so a deep RGS leaf such as `BVorDebHad` is classified by its group `BVorDeb`. When sets are layered, a more specific (longer) code in a later source beats a group in an earlier one.
+
+- A set file is a CSV with a header row, read entirely as text (leading zeros survive). `key` and `value` name the two columns used; any further columns are annotation and ignored. A key that appears twice in one file is an error. The delimiter is detected from the header (`;` — the Dutch-Excel default — or `,`); a leading byte-order mark is ignored, and a source may force the delimiter with `sep: ";"`. Header names and keys are trimmed of surrounding whitespace; values are kept verbatim.
+- `builtin: <name>` is a set bundled with fluvo (so the mapping does not depend on a path in your checkout); `file: <path>` is your own file, resolved relative to the mapping file (or the flow file for an inline mapping). List several sources to layer them: a later source overrides a key from an earlier one, so a sidecar file can extend or correct a built-in set.
+- `mapcheck` validates the set too — that it exists, parses, and (with `on_missing: error`) covers every value in the source — and `--offline` does so without a connection.
+
+The first bundled set is `rgs_account_type` (Dutch RGS reference code → Odoo `account_type`), the same key the audit-file route writes into `account_map.csv`. See `src/fluvo/data/mapping_sets/README.md` for its provenance.

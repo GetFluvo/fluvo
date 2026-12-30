@@ -3472,7 +3472,11 @@ def mapcheck_cmd(connection_file: Any = None, **kwargs: Any) -> None:
 
     try:
         raw = _load_mapping_file(kwargs["mapping_file"], "mapcheck")
-        spec = parse_mapping(raw, where="mapcheck")
+        spec = parse_mapping(
+            raw,
+            where="mapcheck",
+            base_dir=os.path.dirname(os.path.abspath(kwargs["mapping_file"])),
+        )
     except FlowError as exc:
         _show_error_panel("Invalid mapping", str(exc))
         raise SystemExit(1) from exc

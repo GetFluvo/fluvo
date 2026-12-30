@@ -1,0 +1,10 @@
+rgs_code,account_type,description
+BVorDeb,asset_receivable,Vorderingen op handelsdebiteuren
+BSchCre,liability_payable,Schulden aan leveranciers en handelskredieten
+BLimBan,asset_cash,Tegoeden bij banken
+BLimKas,asset_cash,Kasmiddelen
+WOmz,income,Netto-omzet
+WKpr,expense_direct_cost,Kostprijs van de omzet
+WPer,expense,Lasten uit hoofde van personeelsbeloningen
+WAfs,expense_depreciation,Afschrijvingen
+WBed,expense,Overige bedrijfskosten

@@ -83,9 +83,11 @@ def test_classify_account_chain() -> None:
         "asset_cash",
         SRC_OVERRIDE,
     )
-    assert classify_account("1300", "Debiteuren", "BVorHanDeb", "balance", {}) == (
+    # A deep RGS leaf is typed by its group (BVorDebHad -> BVorDeb), and the
+    # source records which group matched.
+    assert classify_account("1300", "Debiteuren", "BVorDebHad", "balance", {}) == (
         "asset_receivable",
-        SRC_RGS,
+        f"{SRC_RGS}:BVorDeb",
     )
     # A receivable control name alone makes it a control account (no RGS here).
     assert classify_account("1300", "Debiteuren", None, "balance", {}) == (
@@ -205,7 +207,7 @@ def test_accounts_reconcile_and_source(tmp_path: Path) -> None:
     rows = {r["code"]: r for r in result.account_map.to_dicts()}
     assert rows["1300"]["account_type"] == "asset_receivable"
     assert rows["1300"]["reconcile"] == "True"
-    assert rows["1300"]["source"] == SRC_RGS
+    assert rows["1300"]["source"] == f"{SRC_RGS}:BVorDeb"
     assert set(result.heuristic_accounts)  # the 9xxx fillers are proposals
 
 
@@ -213,10 +215,34 @@ def test_account_map_carries_rgs_code_and_acc_tp(tmp_path: Path) -> None:
     """account_map.csv exposes the source RGS code and B/P type for review."""
     result = transform(_ledger(tmp_path, "4.0"), prefix="xaf")
     rows = {r["code"]: r for r in result.account_map.to_dicts()}
-    assert rows["1300"]["rgs_code"] == "BVorHanDeb"
+    assert rows["1300"]["rgs_code"] == "BVorDebHad"
     assert rows["1300"]["acc_tp"] == "B"
-    assert rows["8000"]["rgs_code"] == "WOmzNomGrp"
+    assert rows["8000"]["rgs_code"] == "WOmzNoh"
     assert rows["8000"]["acc_tp"] == "P"
+
+
+def test_deep_rgs_codes_are_typed_via_the_bundled_set(tmp_path: Path) -> None:
+    """A 4.0 file's deep RGS leaf codes are typed by their group, not the heuristic.
+
+    The fixture's accounts carry real deep RGS codes (BVorDebHad, BLimBanRba,
+    BSchCreHac, WOmzNoh, WBedAdm); each is classified by the longest bundled
+    group that prefixes it, and `source` records which group matched. Equity
+    (BEivGok) is deliberately outside the set, so it falls back to the heuristic.
+    """
+    result = transform(_ledger(tmp_path, "4.0"), prefix="xaf")
+    rows = {r["code"]: r for r in result.account_map.to_dicts()}
+    assert rows["1300"]["source"] == "rgs:BVorDeb"
+    assert rows["1300"]["account_type"] == "asset_receivable"
+    assert rows["1100"]["source"] == "rgs:BLimBan"
+    assert rows["1100"]["account_type"] == "asset_cash"
+    assert rows["1600"]["source"] == "rgs:BSchCre"
+    assert rows["1600"]["account_type"] == "liability_payable"
+    assert rows["8000"]["source"] == "rgs:WOmz"
+    assert rows["8000"]["account_type"] == "income"
+    assert rows["4000"]["source"] == "rgs:WBed"
+    assert rows["4000"]["account_type"] == "expense"
+    # Equity is not in the set, so it is not typed via RGS.
+    assert not rows["0500"]["source"].startswith("rgs:")
 
 
 def test_account_map_rgs_code_empty_for_3_2(tmp_path: Path) -> None:
