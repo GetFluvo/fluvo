@@ -7,8 +7,9 @@ performance test without itself using much memory.
 
 The structure and namespaces match the official Belastingdienst XSDs closely
 enough to exercise the reader: correct root namespaces per version, amounts on
-``trLine`` children, ``leadCode`` in 3.2 vs ``RGScode`` in 4.0, and the 3.2-only
-opening-balance subledger. Every generated transaction has two balancing lines,
+``trLine`` children, the RGS code in a 3.x ``leadReference`` (with a non-RGS
+``leadCode`` decoy) vs 4.0's ``RGScode``, and the 3.2-only opening-balance
+subledger. Every generated transaction has two balancing lines,
 so a generated file always reconciles.
 
 :func:`generate_xaf` returns a :class:`XafFixtureSpec` describing exactly what it
@@ -129,7 +130,12 @@ def _write_accounts(handle: TextIO, version: str, n_accounts: int) -> int:
         if version == "4.0":
             _tag(handle, "RGScode", rgs)
         else:
-            _tag(handle, "leadCode", rgs)  # 3.2: NOT an RGS code; reader ignores it
+            # 3.x: the RGS code lives in a generic leadReference (as real Exact
+            # exports do); leadCode is a short non-RGS scheme marker the reader
+            # must ignore.
+            _tag(handle, "leadCode", "99")
+            _tag(handle, "leadDescription", desc)
+            _tag(handle, "leadReference", rgs)
         handle.write("</ledgerAccount>")
         written += 1
     for i in range(len(_CORE_ACCOUNTS), max(n_accounts, len(_CORE_ACCOUNTS))):

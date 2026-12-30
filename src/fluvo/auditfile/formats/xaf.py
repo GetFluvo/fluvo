@@ -20,9 +20,10 @@ namespace:
 
 Element names are matched by *local* name (namespace stripped), so one code path
 serves every version. The 3.2 and 4.0 handling is verified against the official
-Belastingdienst XSDs; the genuine 3.2/4.0 differences (``leadCode`` vs
-``RGScode``, amounts that moved off ``transaction`` onto ``trLine``, the 3.2-only
-opening-balance subledger) are handled explicitly below.
+Belastingdienst XSDs; the genuine 3.2/4.0 differences (the RGS code in a 3.x
+``leadReference`` vs 4.0's ``RGScode``, amounts that moved off ``transaction``
+onto ``trLine``, the 3.2-only opening-balance subledger) are handled explicitly
+below.
 
 **3.1 is sample-verified, not XSD-verified.** The official ``auditfiles.nl``
 XSDs are no longer reachable, so 3.1 support rests on the real public Twinfield
@@ -44,6 +45,7 @@ carries no fixed-asset register in either version.
 
 from __future__ import annotations
 
+import re
 from datetime import date
 from typing import Any
 
@@ -738,22 +740,52 @@ def _read_header(header: dict[str, Any], elem: etree._Element) -> None:
     header["software_version"] = _text(elem, "softwareVersion")
 
 
+#: An RGS reference code is a top-level ``B`` (balans) or ``W`` (winst & verlies)
+#: followed by concatenated CamelCase group segments — all letters, no digits
+#: (e.g. ``BVorDebHad``, ``WOmzNoh``). This shape distinguishes a real RGS code in
+#: a 3.x ``leadReference`` from a generic lead scheme's value (a short number such
+#: as Banana's ``1``..``4``, or a ``leadCode`` like ``1A``).
+_RGS_CODE_RE = re.compile(r"[BW][A-Za-z]{3,}$")
+
+
+def _looks_like_rgs_code(value: str | None) -> bool:
+    """Return whether a value has the shape of an RGS reference code.
+
+    Args:
+        value: A candidate code (e.g. a ``leadReference``), or None.
+
+    Returns:
+        bool: True if it looks like an RGS code and may be used for typing.
+    """
+    if not value:
+        return False
+    return _RGS_CODE_RE.fullmatch(value) is not None
+
+
 def _read_account(acc: _Acc, elem: etree._Element) -> None:
     """Append one ledger account row.
 
-    ``leadCode`` (3.2) is deliberately not treated as an RGS code — the XSD doc
-    says it must not be used for RGS — so only 4.0's ``RGScode`` populates
-    ``lead_code``; a 3.2 account falls to the numbering heuristic downstream.
+    4.0 carries the RGS reference code in ``RGScode``. A 3.x file that carries it
+    does so in a generic ``leadReference`` (``leadCode`` is a short scheme marker
+    the XSD doc says must not be used for RGS, so it is ignored). Because
+    ``leadReference`` is a generic lead-scheme field — some exporters (e.g.
+    Banana) fill it with plain numbers — it is only taken as the RGS code when it
+    has RGS shape; otherwise the account falls to the numbering heuristic.
 
     Args:
         acc: The accounts accumulator.
         elem: A ``ledgerAccount`` element.
     """
+    lead_code = _text(elem, "RGScode")
+    if not lead_code:
+        reference = _text(elem, "leadReference")
+        if _looks_like_rgs_code(reference):
+            lead_code = reference
     acc.add(
         account_id=_text(elem, "accID"),
         description=_text(elem, "accDesc"),
         kind=_ACCOUNT_KIND.get(_text(elem, "accTp") or "", UNKNOWN),
-        lead_code=_text(elem, "RGScode"),
+        lead_code=lead_code,
     )
 
 

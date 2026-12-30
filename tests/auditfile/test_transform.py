@@ -245,11 +245,16 @@ def test_deep_rgs_codes_are_typed_via_the_bundled_set(tmp_path: Path) -> None:
     assert not rows["0500"]["source"].startswith("rgs:")
 
 
-def test_account_map_rgs_code_empty_for_3_2(tmp_path: Path) -> None:
-    """A 3.2 file has no RGS code (leadCode is deliberately not treated as RGS)."""
+def test_account_map_rgs_code_from_leadreference_for_3_2(tmp_path: Path) -> None:
+    """A 3.2 file carries its RGS code in leadReference; the reader now takes it.
+
+    ``leadCode`` is still ignored (a short non-RGS marker); the RGS-shaped
+    ``leadReference`` is what fills ``rgs_code`` and drives typing.
+    """
     result = transform(_ledger(tmp_path, "3.2"), prefix="xaf")
     rows = {r["code"]: r for r in result.account_map.to_dicts()}
-    assert rows["1300"]["rgs_code"] == ""
+    assert rows["1300"]["rgs_code"] == "BVorDebHad"
+    assert rows["1300"]["source"] == "rgs:BVorDeb"
     assert rows["1300"]["acc_tp"] == "B"  # acc_tp still comes from accTp
 
 

@@ -148,10 +148,16 @@ Fluvo proposes an Odoo `account_type` for every account through a chain, most
 authoritative first:
 
 1. **Your override** — an edited `account_map.csv` (see below). Always wins.
-2. **RGS** — for XAF 4.0, the bundled `rgs_account_type` mapping set maps an
-   account's RGS reference code to a type by the longest group code that is a
-   prefix of it (so a deep leaf such as `BVorDebHad` is typed via its group
-   `BVorDeb`). The `source` column then reads `rgs:<group>`.
+2. **RGS** — the bundled `rgs_account_type` mapping set maps an account's RGS
+   reference code to a type by the longest group code that is a prefix of it (so a
+   deep leaf such as `BVorDebHad` is typed via its group `BVorDeb`). The `source`
+   column then reads `rgs:<group>`. The code is read from 4.0's `RGScode`, and
+   from a 3.x `leadReference` where real exports (e.g. Exact) carry it — but only
+   when the value has RGS shape (`B`/`W` + letter groups), so a generic lead
+   scheme that fills `leadReference` with plain numbers (e.g. Banana) is ignored
+   and the account falls to the heuristic. Even an RGS match is a **proposal**:
+   the source's own RGS linkage can be wrong (e.g. a VAT account filed under a
+   receivable group), so review the `account_type` column before loading.
 3. **The Dutch numbering heuristic** — e.g. `13xx` → receivable, `16xx` →
    payable, `10xx–12xx` → bank/cash, `8xxx` → revenue.
 

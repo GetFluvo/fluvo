@@ -113,6 +113,14 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   `rgs`. This changes the proposed types in `account_map.csv` for existing files
   (more accounts typed via RGS, fewer via the numbering heuristic); it is not a
   breaking API change, but review a regenerated `account_map.csv` before loading.
+  The audit-file reader now also reads the RGS code from a **3.x `leadReference`**
+  — where real exports (e.g. Exact) carry it — not just 4.0's `RGScode`, so RGS
+  typing now reaches 3.x files that previously always fell to the heuristic. It is
+  taken only when the value has RGS shape (`B`/`W` + letter groups), so a generic
+  lead scheme that fills `leadReference` with plain numbers (e.g. Banana) is
+  ignored. The proposed type stays a proposal the consultant reviews: a source's
+  own RGS linkage can be wrong (a VAT account filed under a receivable group), so
+  it is flagged in preflight, not applied silently.
 - **A mapping's `columns:` may now be empty (`{}`).** `parse_mapping` previously
   rejected an empty `columns` mapping; an id-only or just-generated draft is now
   structurally valid, and the import/validate step still reports any source

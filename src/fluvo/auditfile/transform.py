@@ -17,7 +17,8 @@ What the transform decides:
   source id is recorded in an **alias map** (source id → surviving xml id) so
   move lines resolve to the survivor.
 * **Account typing** via a chart-mapper chain: a user override (always wins) →
-  a small curated RGS table (4.0 ``RGScode``) → the Dutch numbering heuristic.
+  the bundled RGS set (code from 4.0 ``RGScode`` or a 3.x ``leadReference``) →
+  the file's own evidence → the Dutch numbering heuristic.
   Heuristic/fallback results are *proposals*: they are written to an editable
   ``account_map.csv`` and flagged in preflight, never applied silently.
   Receivable/payable accounts get ``reconcile = True``.
@@ -183,7 +184,8 @@ def _rgs_classify(lead_code: str) -> tuple[str, str] | None:
     """Classify an RGS code by the longest group code that prefixes it.
 
     Args:
-        lead_code: The account's RGS reference code (4.0).
+        lead_code: The account's RGS reference code (from 4.0 ``RGScode`` or a
+            3.x RGS-shaped ``leadReference``).
 
     Returns:
         tuple[str, str] | None: ``(account_type, matched_group_code)``, or
@@ -402,8 +404,9 @@ class AccountDecision:
             (:data:`SRC_RGS` plus the RGS group code that matched).
         kind: The canonical account kind from the source (balance / profit_loss
             / unknown), kept to cross-check the chosen Odoo type.
-        lead_code: The source RGS reference code (4.0 ``RGScode``), if any —
-            carried through so ``account_map.csv`` can show it for review and
+        lead_code: The source RGS reference code (4.0 ``RGScode`` or a 3.x
+            RGS-shaped ``leadReference``), if any — carried through so
+            ``account_map.csv`` can show it for review and
             for mapping on a stable code rather than the account number.
     """
 
@@ -444,9 +447,9 @@ def classify_account(
 ) -> tuple[str, str]:
     """Decide an account's Odoo type via the chart-mapper chain.
 
-    The chain, most authoritative first: a user override; the bundled RGS set
-    (4.0), matched by the longest group code that prefixes the account's RGS
-    code (so a deep leaf is typed by its group); the file's own evidence — a
+    The chain, most authoritative first: a user override; the bundled RGS set,
+    matched by the longest group code that prefixes the account's RGS code (so a
+    deep leaf is typed by its group); the file's own evidence — a
     receivable/payable control type only when
     the account carries partner (custSupID) lines or its name says
     debiteuren/crediteuren, and never when the name marks it a provision,
@@ -456,7 +459,8 @@ def classify_account(
     Args:
         account_id: The source account code.
         name: The account description (for the Dutch name keywords).
-        lead_code: The RGS reference code (4.0 only), if any.
+        lead_code: The RGS reference code (4.0 ``RGScode`` or a 3.x RGS-shaped
+            ``leadReference``), if any.
         kind: The canonical account kind (balance / profit_loss / unknown).
         overrides: A user ``account_id`` → ``account_type`` override map.
         has_partner_lines: Whether any line on the account carries a partner
