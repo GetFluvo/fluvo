@@ -183,7 +183,7 @@ def test_flows_connection_default_is_relative_when_under_stage(tmp_path: Path) -
 
 
 def test_flows_carry_import_tuning_when_requested(tmp_path: Path) -> None:
-    """--import-worker / --import-batch-size land on every generated import step."""
+    """--import-worker is per step; --import-batch-size lands on every import step."""
     out = tmp_path / "stage"
     stage(
         _ledger(tmp_path, "3.2"),
@@ -193,9 +193,48 @@ def test_flows_carry_import_tuning_when_requested(tmp_path: Path) -> None:
         import_batch_size=500,
     )
     flows = (out / "flows.yml").read_text()
-    # One per import step; there is more than one staged model.
+    # The volume steps get the requested parallelism...
     assert flows.count("worker: 2") >= 2
+    # ...while the small reference tables (accounts, journals) stay single-worker.
+    assert flows.count("worker: 1") == 2
+    # A parallel o2m move step is grouped by journal so it uses the safe path.
+    assert "groupby: journal_id/id" in flows
     assert flows.count("batch_size: 500") >= 2
+
+
+def test_parallel_move_step_is_grouped_so_it_would_not_warn(tmp_path: Path) -> None:
+    """The generated parallel move step groups by journal, so no lock warning.
+
+    With --import-worker > 1 the account.move (o2m) step carries both o2m and
+    groupby journal_id/id, which is exactly the condition under which the import
+    command's lock-contention warning stays silent.
+    """
+    from fluvo.importer import _groups_by_journal, _lock_contended_worker_warning
+
+    out = tmp_path / "stage"
+    stage(_ledger(tmp_path, "3.2"), str(out), allow_warnings=True, import_worker=4)
+    flows = (out / "flows.yml").read_text()
+    assert "groupby: journal_id/id" in flows  # written on the parallel o2m step
+    # Mirror the generated step's effective settings into the warning check.
+    assert (
+        _lock_contended_worker_warning(
+            "account.move",
+            4,
+            grouped_by_journal=_groups_by_journal(["journal_id/id"]),
+            o2m=True,
+        )
+        is None
+    )
+
+
+def test_single_worker_move_step_is_not_grouped(tmp_path: Path) -> None:
+    """At --import-worker 1 the move step needs no grouping, so none is written."""
+    out = tmp_path / "stage"
+    stage(_ledger(tmp_path, "3.2"), str(out), allow_warnings=True, import_worker=1)
+    flows = (out / "flows.yml").read_text()
+    assert "groupby:" not in flows
+    # Every step is single-worker (no volume step to parallelise).
+    assert "worker: 2" not in flows and "worker: 4" not in flows
 
 
 def test_flows_omit_import_tuning_by_default(tmp_path: Path) -> None:
