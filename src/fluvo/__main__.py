@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from .lib import mapgen
     from .lib.core import RunResult
     from .lib.flow import Flow, FlowFile
-    from .lib.mapping import MappingSpec
+    from .lib.mapping import MappingSpec, SetSource
 from .lib.validation import display_validation_results, validate_csv_data
 from .logging_config import log, setup_logging
 from .migrator import run_migration
@@ -1022,11 +1022,39 @@ def _render_dry_run(flow_file: "FlowFile", flows: "list[Flow]") -> None:
     )
 
 
+def _collect_mapping_sets(flows: "list[Flow]") -> "list[SetSource]":
+    """Collect the distinct mapping sets the selected flows' mappings load from.
+
+    Deduplicated by ``(label, sha256)`` across every step, in first-seen order.
+
+    Args:
+        flows: The selected flows (each step's ``mapping`` is read, if any).
+
+    Returns:
+        list[SetSource]: The distinct set sources used across the run.
+    """
+    from .lib.mapping import SetSource, mapping_set_sources
+
+    seen: set[tuple[str, str]] = set()
+    out: list[SetSource] = []
+    for flow in flows:
+        for step in flow.steps:
+            if step.mapping is None:
+                continue
+            for src in mapping_set_sources(step.mapping):
+                fingerprint = (src.label, src.sha256)
+                if fingerprint not in seen:
+                    seen.add(fingerprint)
+                    out.append(src)
+    return out
+
+
 def _write_run_summary_json(
     path: str,
     results: list[StepResult],
     aborted: bool,
     planned: int | None = None,
+    mapping_sets: "list[SetSource] | None" = None,
 ) -> None:
     """Write a machine-readable JSON summary of a flow run.
 
@@ -1042,6 +1070,9 @@ def _write_run_summary_json(
         aborted: Whether an ``on_error: abort`` stopped the run early.
         planned: Total steps selected for the run (executed plus skipped). When
             omitted, it defaults to the number that ran (nothing skipped).
+        mapping_sets: The distinct mapping sets the run's mappings loaded from,
+            recorded under ``mapping_sets`` by label, kind, content hash and row
+            count for audit and reproducibility.
     """
     import tempfile
 
@@ -1076,6 +1107,15 @@ def _write_run_summary_json(
         "exit_code": run_exit_code(results),
         "aborted": aborted,
         "totals": totals,
+        "mapping_sets": [
+            {
+                "label": s.label,
+                "kind": s.kind,
+                "sha256": s.sha256,
+                "rows": s.rows,
+            }
+            for s in (mapping_sets or [])
+        ],
         "steps": steps,
     }
     # Write to a sibling temp file and rename, so a reader (a reconciliation step)
@@ -1234,7 +1274,9 @@ def run_project_flow(
     results, aborted = run_flows(flows, _run_flow_step)
     _render_flow_summary(results, aborted)
     if summary_json:
-        _write_run_summary_json(summary_json, results, aborted, planned)
+        _write_run_summary_json(
+            summary_json, results, aborted, planned, _collect_mapping_sets(flows)
+        )
     code = run_exit_code(results)
     if code:
         raise SystemExit(code)

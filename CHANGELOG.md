@@ -9,6 +9,12 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Added
 
+- **A run's `--summary-json` records the mapping sets it loaded from.** Each
+  distinct set used across the run is listed under `mapping_sets` with its label
+  (`builtin:<name>` or the resolved file path), kind, `sha256` of the set's text
+  (byte-order mark stripped, so the same content always hashes the same) and row
+  count — so a migration pins down exactly which code tables fed it, and a later
+  run can be shown to have used the same or a deliberately changed table.
 - **A `substitute` rule can load its table from a reusable mapping set.** Instead
   of an inline `map:`, a column may name a `set:` — one or more CSV files, each a
   `builtin:` set shipped with fluvo or a sidecar `file:` resolved relative to the
