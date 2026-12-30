@@ -66,22 +66,33 @@ _TOP_KEYS = {"version", "model", "id", "columns", "ignore"}
 class SetSource:
     """Provenance of one mapping set a ``substitute`` rule loaded its table from.
 
-    Recorded so a run's ``--summary-json`` can show exactly which code tables fed
-    it — by name and content hash — for audit and reproducibility.
+    Recorded so a run's ``--summary-json`` can show exactly which code tables were
+    declared — by name, content hash, and the columns and match mode that turn the
+    file into a lookup — for audit and reproducibility. The same file read with a
+    different ``key``/``value`` column or ``match`` mode is a different effective
+    table, so those are part of the identity, not just the content hash.
 
     Attributes:
-        label: ``builtin:<name>`` for a bundled set, or the resolved file path for
-            a sidecar set.
+        label: ``builtin:<name>`` for a bundled set, or the sidecar path **as
+            written** in the mapping (relative paths are kept relative, so a run
+            summary does not leak an absolute client directory).
         kind: ``builtin`` or ``file``.
         sha256: Hex SHA-256 of the set's CSV text (decoded, byte-order mark
             stripped), so the same content hashes the same regardless of a BOM.
         rows: Number of key→value entries parsed from this source.
+        key: The header name of the key column read from the set.
+        value: The header name of the value column read from the set.
+        match: How the resulting table is matched against a source value —
+            ``exact`` or ``longest_prefix``.
     """
 
     label: str
     kind: str
     sha256: str
     rows: int
+    key: str
+    value: str
+    match: str
 
 
 @dataclass(frozen=True)
@@ -330,8 +341,8 @@ def _resolve_set_table(
 
     Returns:
         tuple[dict[str, str], tuple[SetSource, ...]]: The merged table and, in
-        source order, the provenance (label, kind, content hash, rows) of each
-        set it was built from.
+        source order, the provenance (label, kind, content hash, rows, and the
+        key/value columns and match mode) of each set it was built from.
     """
     if "key" not in arg or "value" not in arg:
         _fail(
@@ -339,6 +350,9 @@ def _resolve_set_table(
             f"column '{col}': `set` needs `key:` and `value:` naming the columns.",
         )
     key, value = str(arg["key"]), str(arg["value"])
+    # The match mode is validated in _parse_substitute; read it here only to
+    # record it as part of each set's provenance identity.
+    match = str(arg.get("match", "exact"))
     set_raw = arg["set"]
     sources = set_raw if isinstance(set_raw, list) else [set_raw]
     if not sources:
@@ -365,16 +379,24 @@ def _resolve_set_table(
         if "builtin" in src:
             kind = "builtin"
             label, text = _builtin_set_text(str(src["builtin"]), where, col)
+            prov_label = label
         else:
             kind = "file"
-            label, text = _file_set_text(str(src["file"]), base_dir, where, col)
+            written = str(src["file"])
+            # Error messages use the resolved path; provenance keeps the path as
+            # written, so a relative set does not leak an absolute client dir.
+            label, text = _file_set_text(written, base_dir, where, col)
+            prov_label = written
         parsed = _parse_set_csv(label, text, key, value, where, col, sep)
         provenance.append(
             SetSource(
-                label=label,
+                label=prov_label,
                 kind=kind,
                 sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
                 rows=len(parsed),
+                key=key,
+                value=value,
+                match=match,
             )
         )
         table.update(parsed)
@@ -400,11 +422,28 @@ def load_builtin_set(name: str, key: str, value: str) -> dict[str, str]:
     return _parse_set_csv(label, text, key, value, "built-in mapping set", name)
 
 
-def mapping_set_sources(spec: MappingSpec) -> list[SetSource]:
-    """Return the distinct mapping sets a spec's ``substitute`` rules loaded from.
+def _set_fingerprint(src: SetSource) -> tuple[str, str, str, str, str]:
+    """A set source's identity for deduplication.
 
-    Deduplicated by ``(label, sha256)`` and kept in first-seen order, so a run
-    summary can list each code table used — by name and content hash — once.
+    Includes the key/value columns and match mode, not only the content hash:
+    the same file read with different columns or a different match mode is a
+    different effective table.
+
+    Args:
+        src: A set source.
+
+    Returns:
+        tuple[str, str, str, str, str]: ``(label, sha256, key, value, match)``.
+    """
+    return (src.label, src.sha256, src.key, src.value, src.match)
+
+
+def mapping_set_sources(spec: MappingSpec) -> list[SetSource]:
+    """Return the distinct mapping sets a spec's ``substitute`` rules declare.
+
+    Deduplicated by :func:`_set_fingerprint` (label, hash, key/value columns and
+    match mode) and kept in first-seen order, so a run summary lists each distinct
+    code table — including the columns and match mode that make it a lookup — once.
 
     Args:
         spec: A parsed mapping.
@@ -412,11 +451,11 @@ def mapping_set_sources(spec: MappingSpec) -> list[SetSource]:
     Returns:
         list[SetSource]: The distinct set sources, in first-seen order.
     """
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, str, str, str]] = set()
     out: list[SetSource] = []
     for rule in spec.columns.values():
         for src in rule.set_sources:
-            fingerprint = (src.label, src.sha256)
+            fingerprint = _set_fingerprint(src)
             if fingerprint not in seen:
                 seen.add(fingerprint)
                 out.append(src)

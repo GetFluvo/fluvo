@@ -453,22 +453,30 @@ def test_mapcheck_reports_a_missing_sidecar_set(tmp_path: Path) -> None:
 
 
 def test_file_set_records_provenance_label_hash_and_rows(tmp_path: Path) -> None:
-    """A `file:` set's rule carries its resolved path, hash and row count."""
+    """A `file:` set records the path as written (not absolute), hash and rows."""
     import hashlib
 
     text = "rgs_code,account_type\nAAA,income\nBBB,expense\n"
     (tmp_path / "codes.csv").write_text(text, encoding="utf-8")
     spec = _spec(
-        _sub(set=[{"file": "codes.csv"}], key="rgs_code", value="account_type"),
+        _sub(
+            set=[{"file": "codes.csv"}],
+            key="rgs_code",
+            value="account_type",
+            match="exact",
+        ),
         base_dir=str(tmp_path),
     )
     sources = spec.columns["account_type"].set_sources
     assert len(sources) == 1
     src = sources[0]
     assert src.kind == "file"
-    assert src.label == str(tmp_path / "codes.csv")
+    # The label is the path as written, not the absolute resolved path — so a
+    # shared run summary does not leak an absolute client directory.
+    assert src.label == "codes.csv"
     assert src.rows == 2
     assert src.sha256 == hashlib.sha256(text.encode("utf-8")).hexdigest()
+    assert (src.key, src.value, src.match) == ("rgs_code", "account_type", "exact")
 
 
 def test_builtin_set_records_provenance(tmp_path: Path) -> None:
@@ -545,7 +553,43 @@ def test_mapping_set_sources_dedups_across_columns(tmp_path: Path) -> None:
     )
     distinct = mapping_set_sources(spec)
     assert len(distinct) == 1
-    assert distinct[0].label == str(tmp_path / "codes.csv")
+    assert distinct[0].label == "codes.csv"
+
+
+def test_same_file_with_different_columns_is_distinct(tmp_path: Path) -> None:
+    """The same file read with different key/value columns is not deduplicated.
+
+    Identical content read on different columns is a different effective table,
+    so the provenance lists both (the hash alone would wrongly collapse them).
+    """
+    from fluvo.lib.mapping import mapping_set_sources
+
+    (tmp_path / "codes.csv").write_text("a,b\nAAA,income\n", encoding="utf-8")
+    spec = _spec(
+        {
+            "account_type": {
+                "substitute": {
+                    "from": "rgs",
+                    "set": [{"file": "codes.csv"}],
+                    "key": "a",
+                    "value": "b",
+                }
+            },
+            "x_type": {
+                "substitute": {
+                    "from": "rgs",
+                    "set": [{"file": "codes.csv"}],
+                    "key": "b",
+                    "value": "a",
+                }
+            },
+        },
+        base_dir=str(tmp_path),
+    )
+    distinct = mapping_set_sources(spec)
+    assert len(distinct) == 2
+    assert {(s.key, s.value) for s in distinct} == {("a", "b"), ("b", "a")}
+    assert {s.sha256 for s in distinct} == {distinct[0].sha256}  # same content
 
 
 def test_run_summary_json_lists_mapping_sets(tmp_path: Path) -> None:
@@ -582,3 +626,6 @@ def test_run_summary_json_lists_mapping_sets(tmp_path: Path) -> None:
     assert entry["kind"] == "builtin"
     assert len(entry["sha256"]) == 64
     assert entry["rows"] > 0
+    assert entry["key"] == "rgs_code"
+    assert entry["value"] == "account_type"
+    assert entry["match"] == "exact"
