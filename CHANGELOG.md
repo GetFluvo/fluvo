@@ -35,8 +35,7 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   prefix, and Odoo resolves the external id rather than importing it as a name),
   and `ignore` (with a note) for a column with no match, a computed field with
   no inverse, or a one2many; a stored read-only field is copied with a note.
-  Column
-  and field names that YAML would misread (`No`, `123`, `null`, dates) are
+  Column and field names that YAML would misread (`No`, `123`, `null`, dates) are
   quoted so they survive as strings. It lists required fields that no column
   fills, split by whether the server supplies a default, and warns in the draft
   when it had to guess the id column. The output is valid mapping v1, so a flow
