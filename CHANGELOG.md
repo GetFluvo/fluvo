@@ -5,6 +5,39 @@ All notable changes to `fluvo` are recorded here. This project follows
 in `0.0.x` beta. The published notes for each tagged release also appear on the
 [GitHub releases page](https://github.com/getfluvo/fluvo/releases).
 
+## [0.5.1] — Unreleased
+
+### Fixed
+
+- **The adaptive throttle no longer splits an import batch in a way that breaks
+  it — a hard crash in the compiled wheel, silent data loss from source.** When
+  the throttle recommended a smaller batch, the threaded pass re-chunked it by
+  **row count** and labelled each sub-batch `"N.M"` (a string). This had two
+  consequences, both present since the first tagged release:
+  - **Compiled wheel (the PyPI build):** `import_threaded` is compiled with
+    mypyc, which enforces the `batch_number: int` annotation at runtime. The
+    string sub-batch label raised `TypeError: int object expected; got str` in
+    `_execute_load_batch`, failing every batch of the pass — exit 1 with an empty
+    fail file, and already-loaded records left behind. This hit **any** import
+    (not only `--o2m`) as soon as the throttle reduced a batch: for `--o2m` even
+    on a healthy server when `--size` was smaller than a record's line count, and
+    for a plain import when a slow/degraded server pushed the throttle factor
+    below one.
+  - **Pure-Python source:** no runtime type check, so instead of crashing the
+    row-based cut fell **inside** an `--o2m` record. One `load()` call got a
+    parent with only some of its lines and the next got the orphan lines. On a
+    balanced model (`account.move`) that failed loudly (unbalanced entry /
+    missing journal); on a model without such constraints it silently lost lines
+    or created extra nameless parent records.
+
+  The sub-split now reduces by whole units — **whole parent records** in `--o2m`
+  (via a shared "cut only on a parent boundary" helper), rows otherwise — and
+  never cuts a record across two `load()` calls, and `batch_number` is typed
+  `int | str` so the compiled build accepts the sub-batch label. A test drives
+  the real import against a fake Odoo and asserts no `load()` ever receives a
+  line without its parent, across the default, a small `--size`, `--groupby`, and
+  a forced slow-server throttle; a property test covers the helper.
+
 ## [Unreleased]
 
 ## [0.5.0] — 2026-12-30
