@@ -2222,13 +2222,24 @@ def _execute_o2m_batch(  # noqa: C901
         if uid_index < len(r) and str(r[uid_index]).strip()
     ]
 
-    def _bisect_retry() -> dict[str, Any]:
+    def _bisect_retry(reason: str) -> dict[str, Any]:
         """Retry the batch as two half-batches split on a move boundary.
 
+        Logs one INFO line naming how many parent records are being split and why,
+        and counts the split in the result's ``bisections`` so the run summary can
+        total them — the split is otherwise invisible in the output.
+
+        Args:
+            reason: The failure message that triggered the split.
+
         Returns:
-            dict[str, Any]: The merged ``id_map``, ``failed_lines`` and
-            ``success`` of the two halves.
+            dict[str, Any]: The merged ``id_map``, ``failed_lines``, ``success``
+            and ``bisections`` of the two halves.
         """
+        log.info(
+            f"o2m: splitting a bundle of {len(parent_positions)} parent records "
+            f"to isolate a failing one ({reason})."
+        )
         split_at = parent_positions[len(parent_positions) // 2]
         first = _execute_o2m_batch(
             model, batch_lines[:split_at], batch_header, uid_index, context, ignore_list
@@ -2240,6 +2251,7 @@ def _execute_o2m_batch(  # noqa: C901
             "id_map": {**first["id_map"], **second["id_map"]},
             "failed_lines": first["failed_lines"] + second["failed_lines"],
             "success": first["success"] and second["success"],
+            "bisections": 1 + first.get("bisections", 0) + second.get("bisections", 0),
         }
 
     try:
@@ -2254,7 +2266,7 @@ def _execute_o2m_batch(  # noqa: C901
         if category == retry_lib.ErrorCategory.TRANSIENT:
             raise
         if len(parent_positions) > 1:
-            return _bisect_retry()
+            return _bisect_retry(str(exc))
         # A single move (or a line-only group): nothing left to isolate, so its
         # rows go to the fail file for a --fail re-run.
         for row in kept_rows:
@@ -2279,7 +2291,7 @@ def _execute_o2m_batch(  # noqa: C901
         # A content error with more than one move: split so one bad move does not
         # take the others down with it.
         if len(parent_positions) > 1:
-            return _bisect_retry()
+            return _bisect_retry(error_msg)
     created_ids: list[Any] = [] if fatal else res.get("ids", [])
 
     id_map: dict[str, int] = {}
@@ -2378,15 +2390,27 @@ def _execute_load_batch(  # noqa: C901
         # once the retries are spent is the bundle a failure (whole, to the fail
         # file, counted as a connection error so the --worker guard can speak up).
         o2m_retry = retry_lib.RetryConfig(max_retries=3, base_delay=0.5, max_delay=10.0)
+        o2m_parents = sum(
+            1 for r in batch_lines if uid_index < len(r) and str(r[uid_index]).strip()
+        )
         o2m_attempt = 0
         while True:
             try:
-                return _execute_o2m_batch(
+                o2m_result = _execute_o2m_batch(
                     model, batch_lines, batch_header, uid_index, context, ignore_list
                 )
+                if o2m_attempt:
+                    o2m_result["transient_retries"] = o2m_attempt
+                return o2m_result
             except Exception as o2m_exc:  # a transient error, re-raised whole
                 o2m_attempt += 1
                 if o2m_attempt > o2m_retry.max_retries:
+                    log.info(
+                        f"o2m: a bundle of {o2m_parents} parent records still failed "
+                        f"with a transient error after {o2m_retry.max_retries} "
+                        f"retries ({o2m_exc}); sending the whole bundle to the fail "
+                        f"file."
+                    )
                     failed = [
                         [*list(r), f"Load failed: {o2m_exc}"] for r in batch_lines
                     ]
@@ -2395,11 +2419,13 @@ def _execute_load_batch(  # noqa: C901
                         "failed_lines": failed,
                         "success": False,
                         "connection_errors": 1,
+                        "transient_retries": o2m_attempt - 1,
                     }
                 delay = retry_lib.calculate_backoff_delay(o2m_attempt, o2m_retry)
-                log.warning(
-                    f"o2m bundle hit a transient error ({o2m_exc}); retry "
-                    f"{o2m_attempt}/{o2m_retry.max_retries} after {delay:.1f}s."
+                log.info(
+                    f"o2m: retrying a bundle of {o2m_parents} parent records whole "
+                    f"after a transient error, attempt {o2m_attempt}/"
+                    f"{o2m_retry.max_retries} ({o2m_exc}); waiting {delay:.1f}s."
                 )
                 time.sleep(delay)
 
@@ -3260,6 +3286,8 @@ def _new_aggregate() -> dict[str, Any]:
         "successful_writes": 0,
         "fallback_records": 0,
         "connection_errors": 0,
+        "bisections": 0,
+        "transient_retries": 0,
     }
 
 
@@ -3332,6 +3360,8 @@ def _apply_batch_result(
     aggregated["successful_writes"] += result.get("successful_writes", 0)
     aggregated["fallback_records"] += result.get("fallback_records", 0)
     aggregated["connection_errors"] += result.get("connection_errors", 0)
+    aggregated["bisections"] += result.get("bisections", 0)
+    aggregated["transient_retries"] += result.get("transient_retries", 0)
     failed_lines = result.get("failed_lines", [])
     if failed_lines:
         aggregated["failed_lines"].extend(failed_lines)
@@ -4823,6 +4853,8 @@ def import_data(  # noqa: C901
         "id_map": id_map,
         "fallback_records": pass_1_results.get("fallback_records", 0),
         "connection_errors": pass_1_results.get("connection_errors", 0),
+        "bisections": pass_1_results.get("bisections", 0),
+        "transient_retries": pass_1_results.get("transient_retries", 0),
     }
     if line_rows:
         stats["line_rows"] = line_rows

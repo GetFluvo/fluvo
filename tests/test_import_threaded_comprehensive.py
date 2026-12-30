@@ -548,6 +548,8 @@ def test_execute_o2m_batch_isolates_one_bad_move_in_a_bundle() -> None:
     assert {"m1", "m2", "m4"}.isdisjoint(failed_first_col)
     # It took more than one load() call — the bundle was split to isolate it.
     assert model.load.call_count > 1
+    # The split is counted so the run summary can total it.
+    assert result["bisections"] >= 1
 
 
 def test_execute_o2m_batch_does_not_bisect_a_transient_error() -> None:
@@ -609,6 +611,8 @@ def test_o2m_bundle_retries_a_transient_then_fails_whole_not_bisected() -> None:
     assert len(result["failed_lines"]) == 16
     # 1 initial + 3 retries = 4 loads; never the 15 of a bisection.
     assert model.load.call_count == 4
+    # The retries are counted so the run summary can total them.
+    assert result["transient_retries"] == 3
 
 
 def test_apply_batch_result_partial_bundle_does_not_count_as_failure() -> None:
@@ -619,19 +623,12 @@ def test_apply_batch_result_partial_bundle_does_not_count_as_failure() -> None:
     result must not count toward the "50 consecutive failures" abort, or a steady
     trickle of one-bad-record-per-bundle would falsely abort a succeeding run.
     """
-    from fluvo.import_threaded import _apply_batch_result
+    from fluvo.import_threaded import _apply_batch_result, _new_aggregate
 
     rpc_thread = MagicMock()
     rpc_thread.writer = None
     rpc_thread.fail_handle = None
-    aggregated = {
-        "id_map": {},
-        "failed_lines": [],
-        "failed_writes": [],
-        "successful_writes": 0,
-        "fallback_records": 0,
-        "connection_errors": 0,
-    }
+    aggregated = _new_aggregate()
     counters = {
         "consecutive_failures": 7,
         "successful_batches": 0,
@@ -652,3 +649,31 @@ def test_apply_batch_result_partial_bundle_does_not_count_as_failure() -> None:
     no_progress = {"success": False, "id_map": {}, "failed_lines": [["x", "err"]]}
     _apply_batch_result(no_progress, aggregated, counters, rpc_thread, {})
     assert counters["consecutive_failures"] == 1
+
+
+def test_apply_batch_result_totals_bisections_and_transient_retries() -> None:
+    """The aggregate totals each batch's bisections and transient retries.
+
+    These counts drive the run-summary lines that make bundle splitting and
+    transient retries visible, so they must survive the fold into the aggregate.
+    """
+    from fluvo.import_threaded import _apply_batch_result, _new_aggregate
+
+    rpc_thread = MagicMock()
+    rpc_thread.writer = None
+    rpc_thread.fail_handle = None
+    aggregated = _new_aggregate()
+    counters = {
+        "consecutive_failures": 0,
+        "successful_batches": 0,
+        "batches_with_progress": 0,
+    }
+
+    for result in (
+        {"success": True, "id_map": {"a": 1}, "bisections": 2, "transient_retries": 1},
+        {"success": True, "id_map": {"b": 2}, "bisections": 1, "transient_retries": 3},
+    ):
+        _apply_batch_result(result, aggregated, counters, rpc_thread, {})
+
+    assert aggregated["bisections"] == 3
+    assert aggregated["transient_retries"] == 4
