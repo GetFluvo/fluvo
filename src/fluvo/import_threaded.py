@@ -4360,8 +4360,11 @@ def import_data(  # noqa: C901
             # If we get here, Pass 1 was not aborted. Now determine final status.
             id_map = pass_1_results.get("id_map", {})
             # Use console.print - log.info is suppressed during progress display
+            # "processed", not "created": load() upserts by external id, so a row
+            # whose xmlid already exists is updated, not created. On a re-run every
+            # record is updated and none created, yet the count is the same.
             progress.console.print(
-                f"[blue]INFO:[/blue] Pass 1 complete: {len(id_map)} records created"
+                f"[blue]INFO:[/blue] Pass 1 complete: {len(id_map)} records processed"
             )
 
             # --- Checkpoint: Save after Pass 1 completes ---
