@@ -2,6 +2,7 @@
 
 import logging
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -233,6 +234,131 @@ def test_import_command_exits_zero_on_benign_noop(
         )
         assert result.exit_code == 0
         mock_run_import.assert_called_once()
+
+
+@patch("fluvo.__main__.expected_fail_file")
+@patch("fluvo.__main__.run_import")
+def test_import_fail_on_partial_exits_nonzero_when_rows_rejected(
+    mock_run_import: MagicMock, mock_expected: MagicMock, runner: CliRunner
+) -> None:
+    """--fail-on-partial exits non-zero when rows landed in the fail file."""
+    mock_run_import.return_value = {"a": 1}  # a successful (dict) run
+    with runner.isolated_filesystem():
+        with open("conn.conf", "w") as f:
+            f.write("[Connection]")
+        with open("my_fail.csv", "w") as f:
+            f.write("id,name\nr1,bad one\nr2,bad two\n")  # header + 2 rejected rows
+        mock_expected.return_value = "my_fail.csv"
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "import",
+                "--connection-file",
+                "conn.conf",
+                "--file",
+                "my.csv",
+                "--model",
+                "res.partner",
+                "--fail-on-partial",
+            ],
+        )
+        # EXIT_PARTIAL (3), distinct from a fatal abort's 1, so automation can tell
+        # "partial — fail file written" from "fatal — nothing imported".
+        assert result.exit_code == 3
+
+
+@patch("fluvo.__main__.expected_fail_file")
+@patch("fluvo.__main__.run_import")
+def test_import_fail_on_partial_exits_zero_when_no_rows_rejected(
+    mock_run_import: MagicMock, mock_expected: MagicMock, runner: CliRunner
+) -> None:
+    """--fail-on-partial stays exit 0 when the fail file is absent/header-only."""
+    mock_run_import.return_value = {"a": 1}
+    with runner.isolated_filesystem():
+        with open("conn.conf", "w") as f:
+            f.write("[Connection]")
+        mock_expected.return_value = "my_fail.csv"  # never created
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "import",
+                "--connection-file",
+                "conn.conf",
+                "--file",
+                "my.csv",
+                "--model",
+                "res.partner",
+                "--fail-on-partial",
+            ],
+        )
+        assert result.exit_code == 0
+
+
+@patch("fluvo.__main__.expected_fail_file")
+@patch("fluvo.__main__.run_import")
+def test_import_fail_on_partial_clears_stale_fail_file(
+    mock_run_import: MagicMock, mock_expected: MagicMock, runner: CliRunner
+) -> None:
+    """A clean run after an earlier failed run exits 0 (#493 pattern).
+
+    The import truncates its own fail file at the start (``_setup_fail_file`` opens
+    it in ``"w"`` mode and writes only a header), so a prior run's rejected rows do
+    not leak into --fail-on-partial. Here the clean run is simulated by a side
+    effect that rewrites the fail file header-only, as the real import would.
+    """
+
+    def clean_run(**_kwargs: Any) -> dict[str, int]:
+        with open("my_fail.csv", "w") as handle:  # a clean run leaves a header only
+            handle.write("id,name\n")
+        return {"a": 1}
+
+    mock_run_import.side_effect = clean_run
+    mock_expected.return_value = "my_fail.csv"
+    with runner.isolated_filesystem():
+        with open("conn.conf", "w") as f:
+            f.write("[Connection]")
+        with open("my_fail.csv", "w") as f:  # stale fail file from an earlier run
+            f.write("id,name\nr1,old failure\nr2,old failure\n")
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "import",
+                "--connection-file",
+                "conn.conf",
+                "--file",
+                "my.csv",
+                "--model",
+                "res.partner",
+                "--fail-on-partial",
+            ],
+        )
+        assert result.exit_code == 0
+
+
+@patch("fluvo.__main__.run_import")
+def test_import_partial_stays_zero_without_the_flag(
+    mock_run_import: MagicMock, runner: CliRunner
+) -> None:
+    """Without --fail-on-partial a partial import keeps exit 0 (the #247 contract)."""
+    mock_run_import.return_value = {"a": 1}
+    with runner.isolated_filesystem():
+        with open("conn.conf", "w") as f:
+            f.write("[Connection]")
+        with open("my_fail.csv", "w") as f:
+            f.write("id,name\nr1,bad one\n")  # rejected rows present, but flag is off
+        result = runner.invoke(
+            __main__.cli,
+            [
+                "import",
+                "--connection-file",
+                "conn.conf",
+                "--file",
+                "my.csv",
+                "--model",
+                "res.partner",
+            ],
+        )
+        assert result.exit_code == 0
 
 
 @patch("fluvo.__main__.run_export")

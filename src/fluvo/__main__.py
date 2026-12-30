@@ -29,7 +29,7 @@ from .lib.actions.vies_manager import (
     restore_vat_validation_settings,
     run_vies_validation,
 )
-from .lib.flow_runner import StepOutcome, StepResult
+from .lib.flow_runner import EXIT_PARTIAL, StepOutcome, StepResult
 
 if TYPE_CHECKING:
     from .auditfile.match import MatchResult
@@ -804,11 +804,9 @@ def _invoke_step_command(command: str, with_: dict[str, Any]) -> StepOutcome:
     # source is the `filename` option; the post source is the `file` option.
     try:
         path = _step_fail_file(command, with_)
-        if path and os.path.exists(path):
-            with open(path, encoding="utf-8") as handle:
-                rows = sum(1 for _ in handle) - 1
-            if rows > 0:
-                fail_file, fail_rows = path, rows
+        rows = _count_fail_file_rows(path) if path else 0
+        if rows > 0:
+            fail_file, fail_rows = path, rows
     except Exception as exc:  # pragma: no cover - reporting is best-effort
         log.debug(f"Could not inspect fail file for step '{command}': {exc}")
 
@@ -841,6 +839,27 @@ def _fail_file_config_hint(
     if connection_file:
         return connection_file
     return ""
+
+
+def _count_fail_file_rows(path: str | None) -> int:
+    """Count the data rows (excluding the header) in a fail file.
+
+    This is the single definition of a "partial" outcome's size, shared by the
+    flow runner and ``fluvo import --fail-on-partial`` so the word means one thing:
+    rows that Odoo rejected and that were written to the fail file.
+
+    Args:
+        path: The fail-file path, or None.
+
+    Returns:
+        int: The number of failed data rows, or 0 when the file is absent or holds
+        only a header.
+    """
+    if not path or not os.path.exists(path):
+        return 0
+    with open(path, encoding="utf-8") as handle:
+        rows = sum(1 for _ in handle) - 1
+    return max(rows, 0)
 
 
 def _step_fail_file(command: str, with_: dict[str, Any]) -> str | None:
@@ -2419,6 +2438,14 @@ def vat_validate_cmd(
     help="Run in fail mode, retrying records from the _fail.csv file.",
 )
 @click.option(
+    "--fail-on-partial",
+    is_flag=True,
+    default=False,
+    help="Exit non-zero when Odoo rejects rows to the fail file (a partial "
+    "import). Off by default: a partial import still exits 0 and the fail file "
+    "is the signal. Same 'partial' meaning as a flow run.",
+)
+@click.option(
     "--headless",
     is_flag=True,
     default=False,
@@ -3069,6 +3096,36 @@ def import_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
     # a dict (possibly empty) and keeps exit 0.
     if import_result is None:
         raise SystemExit(1)
+
+    # Opt-in strict exit: by default a partial import (Odoo rejected some rows to
+    # the fail file) keeps exit 0 and the fail file is the signal (#247). With
+    # --fail-on-partial, surface a partial with the flow runner's EXIT_PARTIAL (3) —
+    # distinct from a fatal abort's 1 — using the same fail-row count as a flow run
+    # so "partial" means one thing. A clean run truncates its own fail file to a
+    # header first (_setup_fail_file opens it "w"), so a stale file from an earlier
+    # failed run never counts here.
+    if kwargs.get("fail_on_partial"):
+        # Resolve the model the same way run_import does (explicit or inferred from
+        # the filename) so the fail-file path matches the one the import wrote. We
+        # only reach here when the import returned a dict, so the model resolved.
+        resolved_model = kwargs.get("model") or _infer_model_from_filename(
+            kwargs["filename"]
+        )
+        fail_path = expected_fail_file(
+            kwargs["config"],
+            resolved_model or "",
+            kwargs["filename"],
+            fail=bool(kwargs.get("fail")),
+            separator=kwargs.get("separator", ";"),
+            encoding=kwargs.get("encoding", "utf-8"),
+        )
+        fail_rows = _count_fail_file_rows(fail_path)
+        if fail_rows > 0:
+            log.warning(
+                f"--fail-on-partial: {fail_rows} row(s) were rejected to "
+                f"{fail_path}; exiting {EXIT_PARTIAL} (partial)."
+            )
+            raise SystemExit(EXIT_PARTIAL)
 
 
 @cli.command(name="adopt")

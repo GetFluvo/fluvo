@@ -798,6 +798,24 @@ class TestImportThreadedEdgeCases:
         assert writer is None
         assert handle is None
 
+    def test_setup_fail_file_truncates_a_stale_fail_file(self, tmp_path: Any) -> None:
+        """A run clears its own stale fail file: _setup_fail_file opens it "w".
+
+        A previous run may have left rejected rows in the fail file. Opening it in
+        write mode discards those and writes only a fresh header, so a clean run
+        leaves 0 failed rows — the guarantee that `import --fail-on-partial` relies
+        on to not count an earlier run's failures.
+        """
+        path = tmp_path / "data_fail.csv"
+        path.write_text(
+            "id;name;_ERROR_REASON\nr1;old;boom\nr2;old;boom\n", encoding="utf-8"
+        )
+        writer, handle = _setup_fail_file(str(path), ["id", "name"], ";", "utf-8")
+        assert handle is not None
+        handle.close()
+        non_empty = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln]
+        assert len(non_empty) == 1  # only the fresh header; stale rows are gone
+
     def test_create_batch_individually_malformed_row(self) -> None:
         """Test handling of malformed rows."""
         mock_model = MagicMock()
