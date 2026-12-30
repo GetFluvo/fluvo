@@ -84,6 +84,12 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Changed
 
+- **The import's record reconciliation check now warns on an overcount too, not
+  only an undercount.** It verified that created + failed was not *less* than the
+  total (a dropped record), but said nothing when created + failed came out
+  *greater* than the total — a record counted as both created and failed, which
+  hides a double-written or double-isolated record just as surely. The run now
+  logs a reconciliation warning and records `overcounted_records` in that case.
 - **`fluvo auditfile stage --import-worker N` now tunes the worker count per
   step.** Previously it wrote `worker: N` on every import step, including the tiny
   reference tables and the `account.move` step without grouping — so the moves

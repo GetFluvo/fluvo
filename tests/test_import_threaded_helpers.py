@@ -13,10 +13,32 @@ from fluvo.import_threaded import (
     _handle_create_error,
     _prepare_pass_2_data,
     _process_external_id_fields,
+    _reconciliation_discrepancy,
     _resolve_external_id_for_pass2,
     _setup_fail_file,
 )
 from fluvo.lib import buckets
+
+
+def test_reconciliation_discrepancy_balanced_and_empty() -> None:
+    """Created + failed == total (and a non-positive total) reconcile to None."""
+    assert _reconciliation_discrepancy(10, 7, 3) is None
+    assert _reconciliation_discrepancy(0, 0, 0) is None
+    assert _reconciliation_discrepancy(-1, 5, 5) is None
+
+
+def test_reconciliation_discrepancy_undercount() -> None:
+    """Fewer accounted than total is an undercount (a record went missing)."""
+    assert _reconciliation_discrepancy(10, 6, 3) == ("under", 1)
+
+
+def test_reconciliation_discrepancy_overcount() -> None:
+    """More accounted than total is an overcount (a record counted twice).
+
+    This is the shape of the no-groupby o2m regression: 8151 created + 294 failed
+    exceeded the 8249 total, i.e. some moves were counted as both.
+    """
+    assert _reconciliation_discrepancy(8249, 8151, 294) == ("over", 196)
 
 
 def test_setup_fail_file_adds_bucket_column_and_classifies(tmp_path: Path) -> None:
