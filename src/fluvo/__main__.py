@@ -629,6 +629,30 @@ def _command_option_specs(command: click.Command) -> dict[str, tuple[str, bool, 
     return specs
 
 
+def _flow_path_options() -> dict[str, set[str]]:
+    """Map each flow command to the ``with:`` keys that are filesystem paths.
+
+    Derived from each command's own option types (``click.Path`` / ``click.File``)
+    rather than a hand-kept list, so under ``paths: flow_dir`` every path option is
+    resolved against the flow file and a newly-added path option is covered
+    automatically. A registry ``connection`` key is a name, not a path type, so it
+    is correctly excluded.
+
+    Returns:
+        dict[str, set[str]]: Command name -> its path-typed option keys.
+    """
+    from .lib.flow import VALID_COMMANDS
+
+    return {
+        name: {
+            param.name
+            for param in cli.commands[name].params
+            if param.name and isinstance(param.type, (click.Path, click.File))
+        }
+        for name in VALID_COMMANDS
+    }
+
+
 def _step_flag_set(with_: dict[str, Any], name: str) -> bool:
     """Whether a step's ``with`` sets a boolean flag, matching the argv builder.
 
@@ -1268,9 +1292,16 @@ def run_project_flow(
     known_options = {
         name: set(_command_option_specs(cli.commands[name])) for name in VALID_COMMANDS
     }
+    # Which `with:` keys are filesystem paths, derived from each command's own
+    # option types — so `paths: flow_dir` resolves every path option (not a fixed
+    # subset) and a new path option is covered without touching the flow runner.
+    path_options = _flow_path_options()
     try:
         parsed = parse_flow_file(
-            flow_file, cli_vars=cli_vars, known_options=known_options
+            flow_file,
+            cli_vars=cli_vars,
+            known_options=known_options,
+            path_options=path_options,
         )
         flows = select_flows(parsed, flow_names)
     except FlowError as exc:
@@ -1339,7 +1370,10 @@ def run_project_flow(
     multiple=True,
     metavar="NAME=VALUE",
     help="Override a flow variable (repeatable). Highest precedence: "
-    "--var > env.* > the file's vars block.",
+    "--var > env.* > the file's vars block. If the value is a path and the "
+    "flow uses `paths: flow_dir`, a relative value resolves against the flow "
+    "file, not your working directory — pass an absolute path (or one relative "
+    "to the flow file) to be sure.",
 )
 @click.option(
     "--dry-run",
@@ -2402,6 +2436,7 @@ def vat_validate_cmd(
     "--file",
     "filename",
     required=True,
+    type=click.Path(dir_okay=False),
     help="File to import — a .csv, or a .parquet source (read + type-coerced).",
 )
 @click.option(
@@ -3797,7 +3832,13 @@ def _report_mapcheck(
     help="Path to the Odoo connection file. Mutually exclusive with --connection.",
 )
 @_registry_options
-@click.option("--file", "filename", required=True, help="File with records to update.")
+@click.option(
+    "--file",
+    "filename",
+    required=True,
+    type=click.Path(dir_okay=False),
+    help="File with records to update.",
+)
 @click.option("--model", required=True, help="Odoo model to write to.")
 @click.option(
     "--worker", default=1, type=int, help="Number of simultaneous connections."
@@ -3854,6 +3895,7 @@ def write_cmd(connection_file: str | None = None, **kwargs: Any) -> None:
     "--file",
     "file",
     required=True,
+    type=click.Path(dir_okay=False),
     help="The source CSV the account.move records were imported from; its ids "
     "select which moves to post.",
 )
@@ -4568,6 +4610,7 @@ def _compare_catalogue(kwargs: dict[str, Any]) -> None:
 @click.option(
     "--output",
     required=True,
+    type=click.Path(dir_okay=False),
     help="Output file path. A .parquet suffix writes Parquet; otherwise CSV.",
 )
 @click.option("--model", required=True, help="Odoo model to export from.")

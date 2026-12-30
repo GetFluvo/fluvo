@@ -4387,3 +4387,34 @@ class TestStepFailFileConnectionResolution:
         }
         path = __main__._step_fail_file("import", with_)
         assert path == str(tmp_path / "legacy" / "res_partner_fail.csv")
+
+
+def test_flow_path_options_cover_every_click_path_option() -> None:
+    """Flow path-key derivation stays tied to the commands' click.Path options.
+
+    Guards HQ's concern: if a command gains a path option (or an existing one
+    stops being path-typed), the resolved set must track it, so one flow never
+    has two meanings of "relative".
+    """
+    import click
+
+    from fluvo.lib.flow import VALID_COMMANDS
+
+    po = __main__._flow_path_options()
+    assert set(po) == set(VALID_COMMANDS)
+    for name in VALID_COMMANDS:
+        cmd = __main__.cli.commands[name]
+        expected = {
+            p.name
+            for p in cmd.params
+            if p.name and isinstance(p.type, (click.Path, click.File))
+        }
+        assert po[name] == expected, name
+    # Concrete regression guard: the primary input/output path keys stay covered,
+    # so flow_dir resolves them (they were string-typed before and silently
+    # cwd-relative).
+    assert "filename" in po["import"] and "connection_file" in po["import"]
+    assert "output" in po["export"]
+    assert "filename" in po["write"]
+    assert "file" in po["post"]
+    assert {"source_file", "output_dir"} <= po["compare"]

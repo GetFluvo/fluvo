@@ -9,6 +9,7 @@ executor (a separate layer) maps each validated step onto its command.
 Schema (v1)::
 
     version: 1
+    paths: cwd                  # optional; cwd (default) | flow_dir
     vars:                       # optional; interpolated as {{ vars.NAME }}
       env: uat
       conn: "conf/{{ vars.env }}_connection.conf"
@@ -29,6 +30,16 @@ reference other vars; they are resolved to a fixed point with cycle detection.
 Connections are always referenced by *file path* — a flow file never contains a
 password.
 
+The optional top-level ``paths`` key chooses how a relative path option
+(``filename``, ``file``, ``connection_file``) is resolved. The default,
+``paths: cwd``, resolves it against the process working directory (the historical
+behaviour). ``paths: flow_dir`` resolves it against the flow file's own
+directory, so a flow and the files it names can be moved together and run from
+anywhere — ``fluvo auditfile stage`` writes ``flow_dir`` into the flows it
+generates. An absolute path is always left as written, under either mode. (A
+registry connection uses the ``connection`` key — a name, not a path — which is
+never resolved this way.)
+
 ``with:`` keys are the **click parameter names** of the target command. Those are
 usually the long flag with dashes replaced by underscores — but not always, since a
 flag may declare an explicit parameter name. The one that bites: ``--file`` is the
@@ -38,7 +49,7 @@ reaches the command as an unexpected argument and fails there, not at parse time
 
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -52,9 +63,21 @@ _VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _INTERP_RE = re.compile(r"\{\{\s*(vars|env)\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 _MAX_VAR_DEPTH = 25  # defensive cap on nested var-in-var resolution
 
-_TOP_KEYS = {"version", "vars", "flows"}
+_TOP_KEYS = {"version", "paths", "vars", "flows"}
+
+#: How a relative path option is resolved. ``cwd`` (default, backward-compatible)
+#: resolves against the process working directory; ``flow_dir`` resolves against
+#: the flow file's own directory, so a flow and its data are portable.
+_VALID_PATHS_MODES = ("cwd", "flow_dir")
 _FLOW_KEYS = {"name", "on_error", "steps"}
 _STEP_KEYS = {"run", "id", "with", "on_error", "mapping"}
+
+#: ``with`` options whose value is a filesystem path. A relative one is resolved
+#: against the flow file's directory (``base_dir``), not the process working
+#: directory, so a flow and the files it names can be moved or run from anywhere.
+#: ``connection_file`` is always a path here; a registry connection uses the
+#: separate ``connection`` key (a name), which must not be path-resolved.
+_PATH_WITH_KEYS = ("filename", "file", "connection_file")
 
 
 class FlowError(Exception):
@@ -92,6 +115,7 @@ class FlowFile:
     version: int
     vars: dict[str, str]
     flows: list[Flow]
+    paths: str = "cwd"
 
 
 def _interpolate(text: str, get_var: Callable[[str], str], *, where: str) -> str:
@@ -279,6 +303,8 @@ def _parse_step(
     seen_ids: set[str],
     known_options: dict[str, set[str]] | None,
     base_dir: str | None = None,
+    resolve_step_paths: bool = False,
+    path_options: dict[str, set[str]] | None = None,
 ) -> Step:
     """Validate one raw step mapping into a :class:`Step`.
 
@@ -293,6 +319,16 @@ def _parse_step(
             unknown keys are rejected.
         base_dir: The flow file's directory, passed through to resolve a relative
             ``substitute`` ``set:`` file in an inline mapping.
+        resolve_step_paths: When True (``paths: flow_dir``), a relative path option
+            is resolved against ``base_dir``; when False (the ``cwd`` default) it
+            is left untouched for the command to resolve against the working
+            directory.
+        path_options: Optional map of command -> the set of ``with`` keys that are
+            filesystem paths (derived from the command's own ``click.Path``/
+            ``click.File`` option types). When given, every path option of the
+            command is resolved under ``flow_dir`` — so one flow has a single
+            meaning of "relative". When None, a conservative built-in set
+            (:data:`_PATH_WITH_KEYS`) is used.
 
     Returns:
         Step: The validated step.
@@ -340,6 +376,23 @@ def _parse_step(
         key: _interp_with_value(value, resolved_vars, f"{loc}, option '{key}'")
         for key, value in with_raw.items()
     }
+    if resolve_step_paths and base_dir is not None:
+        # Only under `paths: flow_dir`: every path option of the command resolves
+        # against the flow file's directory, so a generated (or hand-written) flow
+        # and its files are portable — a stage can be moved or run from any working
+        # directory. Which keys are paths comes from the command's own option types
+        # (passed in `path_options`), so a single flow has one meaning of
+        # "relative" and a new path option is covered automatically. An absolute
+        # path is left as given. (This also resolves a relative value a
+        # `{{ vars.X }}` supplied.) The default (`cwd`) leaves every value
+        # untouched, so existing flows are unaffected.
+        path_keys: Iterable[str] = (
+            _PATH_WITH_KEYS if path_options is None else path_options.get(run) or ()
+        )
+        for key in path_keys:
+            value = with_.get(key)
+            if isinstance(value, str) and value and not os.path.isabs(value):
+                with_[key] = os.path.normpath(os.path.join(base_dir, value))
 
     mapping_spec = _parse_step_mapping(
         raw.get("mapping"), run, with_, resolved_vars, loc, base_dir
@@ -455,6 +508,8 @@ def _parse_flow(
     resolved_vars: dict[str, str],
     known_options: dict[str, set[str]] | None,
     base_dir: str | None = None,
+    resolve_step_paths: bool = False,
+    path_options: dict[str, set[str]] | None = None,
 ) -> Flow:
     """Validate one raw flow mapping into a :class:`Flow`.
 
@@ -465,6 +520,10 @@ def _parse_flow(
         known_options: Optional map of command -> valid ``with`` keys.
         base_dir: The flow file's directory, passed through to resolve a relative
             ``substitute`` ``set:`` file in an inline mapping.
+        resolve_step_paths: When True (``paths: flow_dir``), relative path options
+            in a step are resolved against ``base_dir``.
+        path_options: Optional map of command -> its path-typed ``with`` keys,
+            threaded to each step for flow-dir resolution.
 
     Returns:
         Flow: The validated flow.
@@ -513,6 +572,8 @@ def _parse_flow(
             seen_ids,
             known_options,
             base_dir,
+            resolve_step_paths,
+            path_options,
         )
         for i, step_raw in enumerate(steps_raw, start=1)
     ]
@@ -524,6 +585,7 @@ def parse_flow_file(
     *,
     cli_vars: dict[str, str] | None = None,
     known_options: dict[str, set[str]] | None = None,
+    path_options: dict[str, set[str]] | None = None,
 ) -> FlowFile:
     """Parse and validate a ``flows.yml`` into a resolved :class:`FlowFile`.
 
@@ -534,6 +596,10 @@ def parse_flow_file(
             option keys (dashes replaced with underscores). When supplied, unknown
             options are rejected with a clear error; when omitted, option-key
             validation is skipped (the executor supplies the real map).
+        path_options: Optional map of command name -> its path-typed ``with`` keys
+            (derived from the command's ``click.Path``/``click.File`` options).
+            Used only under ``paths: flow_dir`` to resolve every path option of a
+            step; when omitted, a conservative built-in set is used.
 
     Returns:
         FlowFile: The validated flow file with variables fully resolved.
@@ -597,6 +663,15 @@ def parse_flow_file(
         f"(this fluvo supports version {SUPPORTED_VERSION}).",
     )
 
+    paths_mode = data.get("paths", "cwd")
+    _require(
+        paths_mode in _VALID_PATHS_MODES,
+        f"Flow file '{path}': `paths` must be one of {list(_VALID_PATHS_MODES)}, "
+        f"got {paths_mode!r}.",
+    )
+    paths_mode = cast(str, paths_mode)
+    resolve_step_paths = paths_mode == "flow_dir"
+
     vars_block = _parse_vars(data.get("vars"))
     resolved_vars = _resolve_vars(_effective_raw_vars(vars_block, cli_vars or {}))
 
@@ -613,7 +688,15 @@ def parse_flow_file(
 
     base_dir = os.path.dirname(os.path.abspath(path))
     flows = [
-        _parse_flow(flow_raw, i, resolved_vars, known_options, base_dir)
+        _parse_flow(
+            flow_raw,
+            i,
+            resolved_vars,
+            known_options,
+            base_dir,
+            resolve_step_paths,
+            path_options,
+        )
         for i, flow_raw in enumerate(flows_raw, start=1)
     ]
 
@@ -625,7 +708,9 @@ def parse_flow_file(
         )
         seen_names.add(flow.name)
 
-    return FlowFile(version=SUPPORTED_VERSION, vars=resolved_vars, flows=flows)
+    return FlowFile(
+        version=SUPPORTED_VERSION, vars=resolved_vars, flows=flows, paths=paths_mode
+    )
 
 
 def select_flows(flow_file: FlowFile, names: list[str] | None) -> list[Flow]:
