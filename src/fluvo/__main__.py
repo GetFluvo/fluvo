@@ -2024,9 +2024,11 @@ def _auditfile_target_fields(
     "import_worker",
     type=int,
     default=None,
-    help="Write worker: N on every import step of the generated flows.yml, so "
-    "the load runs with that parallelism (default: single worker). A parallel "
-    "account.move load can contend on locks; the import command warns when asked.",
+    help="Load the volume steps of the generated flows.yml with worker: N "
+    "parallelism (default: single worker). Small reference tables (accounts, "
+    "journals) stay single-worker, and a parallel account.move step also gets "
+    "groupby: journal_id/id so its workers keep each journal on one worker "
+    "instead of contending on the journal sequence.",
 )
 @click.option(
     "--import-batch-size",

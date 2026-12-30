@@ -86,6 +86,18 @@ _OPTIONAL_STEPS = frozenset(
     {"partner_receivable", "partner_payable", "partner_banks", "open_invoices"}
 )
 
+#: Models loaded as small reference tables: a chart of accounts or a handful of
+#: journals is a few dozen rows, so a parallel load is pure worker-spawn overhead
+#: (and the later steps depend on them). These stay single-worker even when
+#: ``--import-worker`` asks for more; the volume steps (partners, moves) get it.
+_SINGLE_WORKER_MODELS = frozenset({"account.account", "account.journal"})
+
+#: The journal column the staged ``account.move`` rows carry. A parallel move load
+#: is grouped by it so each journal's moves stay on one worker and do not contend
+#: on the journal sequence — the measured safe path (and the one that silences the
+#: lock-contention warning).
+_MOVE_JOURNAL_GROUPBY = "journal_id/id"
+
 #: Placeholder written into flows.yml when no connection file is supplied.
 _CONNECTION_PLACEHOLDER = "connection.conf"
 
@@ -257,7 +269,33 @@ def _connection_ref(connection_file: str | None, out_dir: str) -> tuple[str, lis
     return '"{{ vars.conf }}"', ["vars:", f"  conf: {_yaml_quote(default)}"]
 
 
-def _flows_yaml(
+def _step_worker_and_groupby(
+    model: str, is_o2m: bool, import_worker: int | None
+) -> tuple[int | None, str | None]:
+    """Decide the ``worker`` and ``groupby`` for one generated import step.
+
+    Small reference tables stay single-worker (parallelism there is pure
+    overhead); the volume steps get the requested count; and a parallel
+    ``account.move`` (o2m) step is grouped by journal so each journal's moves stay
+    on one worker instead of contending on the journal sequence.
+
+    Args:
+        model: The step's target Odoo model.
+        is_o2m: Whether the step loads an o2m (parent + line) CSV.
+        import_worker: The ``--import-worker`` value, or None when not set.
+
+    Returns:
+        tuple[int | None, str | None]: The step's ``worker`` (None to omit) and
+        its ``groupby`` column (None to omit).
+    """
+    if import_worker is None:
+        return None, None
+    step_worker = 1 if model in _SINGLE_WORKER_MODELS else import_worker
+    groupby = _MOVE_JOURNAL_GROUPBY if is_o2m and step_worker > 1 else None
+    return step_worker, groupby
+
+
+def _flows_yaml(  # noqa: C901
     steps: list[tuple[str, str, str, bool]],
     connection_file: str | None,
     company: str | None,
@@ -282,9 +320,12 @@ def _flows_yaml(
         post: When True, append a `post` step for each ``account.move`` file so
             the generated flow also posts the loaded entries (#358). The default
             stays draft: loading never posts unless this is asked for.
-        import_worker: When set, every import step carries ``worker: N`` so the
-            generated flow loads with that parallelism; None leaves the import
-            command's default (single worker).
+        import_worker: When set, the volume steps carry ``worker: N`` so the
+            generated flow loads them with that parallelism; the small reference
+            tables (accounts, journals) stay single-worker, and a parallel
+            ``account.move`` (o2m) step also gets ``groupby: journal_id/id`` so its
+            workers do not contend on the journal sequence. None leaves the import
+            command's default (single worker) on every step.
         import_batch_size: When set, every import step carries ``batch_size: N``;
             None leaves the import command's default.
 
@@ -331,12 +372,15 @@ def _flows_yaml(
         lines.append(f"          model: {model}")
         if company:
             lines.append(f"          company_id: {_yaml_quote(company)}")
-        if import_worker is not None:
-            lines.append(f"          worker: {import_worker}")
+        step_worker, groupby = _step_worker_and_groupby(model, is_o2m, import_worker)
+        if step_worker is not None:
+            lines.append(f"          worker: {step_worker}")
         if import_batch_size is not None:
             lines.append(f"          batch_size: {import_batch_size}")
         if is_o2m:
             lines.append("          o2m: true")
+        if groupby is not None:
+            lines.append(f"          groupby: {groupby}")
     if post:
         # Post the loaded entries, after every import. Each account.move file
         # gets its own post step; they run in load order (opening entry, then

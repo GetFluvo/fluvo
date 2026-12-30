@@ -84,6 +84,16 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Changed
 
+- **`fluvo auditfile stage --import-worker N` now tunes the worker count per
+  step.** Previously it wrote `worker: N` on every import step, including the tiny
+  reference tables and the `account.move` step without grouping — so the moves
+  contended on the journal sequence and the import warned. Now the small
+  reference tables (`account.account`, `account.journal`) stay single-worker
+  (parallelism there is pure overhead), the volume steps (partners, moves) get
+  `worker: N`, and a parallel `account.move` (o2m) step also gets
+  `groupby: journal_id/id` so each journal's moves stay on one worker — the
+  measured safe path, which is also the condition under which the lock-contention
+  warning stays silent. A single-worker stage writes no grouping.
 - **`--o2m` imports now load several parent records per `load()` call instead of
   one, and `--size` counts parent records in `--o2m` mode.** An `--o2m` import
   previously sent one parent record (with its lines) per `load()` regardless of
