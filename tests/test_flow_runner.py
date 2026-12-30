@@ -3,7 +3,42 @@
 from typing import Any
 
 from fluvo.lib.flow import Flow, Step
-from fluvo.lib.flow_runner import StepOutcome, any_failed, run_flows
+from fluvo.lib.flow_runner import (
+    EXIT_PARTIAL,
+    StepOutcome,
+    StepResult,
+    any_failed,
+    run_exit_code,
+    run_flows,
+)
+
+
+def _result(status: str) -> StepResult:
+    """A StepResult with the given outcome status (ok/partial/failed)."""
+    outcome = {
+        "ok": StepOutcome(ok=True),
+        "partial": StepOutcome(ok=True, fail_file="x_fail.csv", fail_rows=2),
+        "failed": StepOutcome(ok=False, error="boom"),
+    }[status]
+    return StepResult(flow="f", step_id="s", command="import", outcome=outcome)
+
+
+def test_run_exit_code_zero_when_all_ok() -> None:
+    """A run where every step converged exits 0."""
+    assert run_exit_code([_result("ok"), _result("ok")]) == 0
+    assert run_exit_code([]) == 0
+
+
+def test_run_exit_code_three_for_partial_only() -> None:
+    """A finished run that only rejected rows exits EXIT_PARTIAL (3)."""
+    assert run_exit_code([_result("ok"), _result("partial")]) == EXIT_PARTIAL
+    assert EXIT_PARTIAL == 3
+
+
+def test_run_exit_code_one_when_a_step_failed() -> None:
+    """A hard failure exits 1 and outranks a partial in the same run."""
+    assert run_exit_code([_result("failed")]) == 1
+    assert run_exit_code([_result("partial"), _result("failed")]) == 1
 
 
 def _step(run: str, step_id: str, on_error: str = "abort") -> Step:
