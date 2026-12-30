@@ -1008,7 +1008,7 @@ def _render_dry_run(flow_file: "FlowFile", flows: "list[Flow]") -> None:
 def _write_run_summary_json(
     path: str, results: list[StepResult], aborted: bool
 ) -> None:
-    """Write a machine-readable JSON summary of a flow run (#23).
+    """Write a machine-readable JSON summary of a flow run.
 
     The summary is written even when the run aborts, so a reconciliation report
     always has a per-step record (rows that failed, and where) rather than having
@@ -1066,7 +1066,7 @@ def run_project_flow(
         cli_vars: Variable overrides from ``--var``.
         dry_run: When True, print the resolved plan and execute nothing.
         summary_json: When given, write a machine-readable JSON run summary to
-            this path, even when the run aborts (``--summary-json``, #23).
+            this path, even when the run aborts (``--summary-json``).
 
     Raises:
         SystemExit: with code 1 if the file is invalid or any step failed.

@@ -2411,7 +2411,7 @@ def test_render_flow_summary_lists_fail_files(
 
 
 def test_write_run_summary_json_records_every_step(tmp_path: "Path") -> None:
-    """The JSON run summary captures per-step status, fail files and totals (#23)."""
+    """The JSON run summary captures per-step status, fail files and totals."""
     import json as _json
 
     from fluvo.lib.flow_runner import StepOutcome, StepResult
