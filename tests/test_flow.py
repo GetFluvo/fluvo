@@ -120,10 +120,16 @@ def test_unknown_top_level_key(tmp_path: Path) -> None:
         parse_flow_file(_write(tmp_path, text))
 
 
-def test_flows_must_be_non_empty_list(tmp_path: Path) -> None:
-    """`flows` is required and must be non-empty."""
-    with pytest.raises(FlowError, match="`flows` must be a non-empty list"):
-        parse_flow_file(_write(tmp_path, "version: 1\nflows: []\n"))
+def test_empty_flows_list_is_allowed(tmp_path: Path) -> None:
+    """`flows: []` is valid — a project with no fixed flows yet still parses."""
+    parsed = parse_flow_file(_write(tmp_path, "version: 1\nflows: []\n"))
+    assert parsed.flows == []
+
+
+def test_flows_must_be_a_list(tmp_path: Path) -> None:
+    """A bare `flows:` (null) or a non-list `flows` is still rejected."""
+    with pytest.raises(FlowError, match="`flows` must be a list"):
+        parse_flow_file(_write(tmp_path, "version: 1\nflows:\n"))
 
 
 def test_invalid_yaml(tmp_path: Path) -> None:

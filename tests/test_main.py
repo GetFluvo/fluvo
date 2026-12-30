@@ -61,6 +61,19 @@ def test_project_mode_with_default_flow_file(
         )
 
 
+@patch("fluvo.__main__._run_flow_step")
+def test_empty_flow_file_runs_nothing_and_exits_zero(
+    mock_step: MagicMock, runner: CliRunner
+) -> None:
+    """A `flows: []` file is valid: it runs no step and exits 0 (audit-file-only)."""
+    with runner.isolated_filesystem():
+        with open("flows.yml", "w") as f:
+            f.write("version: 1\nflows: []\n")
+        result = runner.invoke(__main__.cli, ["--flow-file", "flows.yml"])
+        assert result.exit_code == 0, result.output
+        mock_step.assert_not_called()
+
+
 def test_shows_help_when_no_command_or_flow_file(runner: CliRunner) -> None:
     """It should show the help message when no command or flow file is found."""
     with runner.isolated_filesystem():
