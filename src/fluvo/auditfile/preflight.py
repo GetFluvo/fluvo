@@ -74,6 +74,7 @@ are always shown but never block.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Final
 
@@ -91,6 +92,76 @@ INFO: Final = "info"
 
 #: Sort order for findings in a report (most severe first).
 _SEVERITY_ORDER: Final = {ERROR: 0, WARNING: 1, INFO: 2}
+
+#: Every finding code that is emitted at error severity (always blocks; cannot be
+#: accepted). A code is listed here if any check can emit it as an ERROR.
+ERROR_CODES: Final = frozenset(
+    {
+        "clearing_not_zero",
+        "control_total_mismatch",
+        "duplicate_line_id",
+        "duplicate_move_key",
+        "match_collision",
+        "matched_control_mismatch",
+        "parse_anomaly",
+        "unbalanced_move",
+        "unbalanced_staged_move",
+        "unknown_account",
+        "unknown_journal",
+    }
+)
+
+#: Every finding code that is only ever a warning (or a downgraded `info`): the
+#: codes `--accept-warning` may accept. `test_finding_code_catalogue_matches_source`
+#: re-derives both sets from the source and fails if a code is added or changed
+#: without updating them.
+WARNING_CODES: Final = frozenset(
+    {
+        "account_kind_conflict",
+        "ambiguous_partner_control",
+        "derived_due_date",
+        "duplicate_tx_number",
+        "foreign_currency_line",
+        "matched_type_mismatch",
+        "non_eur_currency",
+        "open_item_tie_out",
+        "partner_registry_not_staged",
+        "partnerless_open_item",
+        "proposed_account_type",
+        "reversed_open_item",
+        "unknown_partner",
+    }
+)
+
+#: Every known finding code.
+ALL_CODES: Final = ERROR_CODES | WARNING_CODES
+
+
+def validate_accepted_warning_codes(codes: Iterable[str]) -> None:
+    """Reject unknown or non-acceptable ``--accept-warning`` codes.
+
+    Args:
+        codes: The warning codes the caller asked to accept.
+
+    Raises:
+        ValueError: If a code is not a known finding code (likely a typo), or is
+            an error code (errors always block and cannot be accepted). The
+            message lists the valid warning codes.
+    """
+    wanted = set(codes)
+    unknown = sorted(wanted - ALL_CODES)
+    if unknown:
+        raise ValueError(
+            f"unknown preflight warning code(s): {', '.join(unknown)}. "
+            f"Valid warning codes: {', '.join(sorted(WARNING_CODES))}."
+        )
+    errs = sorted(wanted & ERROR_CODES)
+    if errs:
+        raise ValueError(
+            f"cannot accept error code(s): {', '.join(errs)}. Errors always "
+            "block and cannot be waved through; fix them instead."
+        )
+
 
 #: How many offending keys to keep per finding (the rest are counted only).
 _SAMPLE = 10
@@ -196,6 +267,37 @@ class PreflightReport:
         if allow_warnings:
             return False
         return bool([f for f in self.warnings if f.code not in accepted_warnings])
+
+    def accepted(
+        self,
+        *,
+        allow_warnings: bool,
+        accepted_warnings: frozenset[str] = frozenset(),
+    ) -> list[dict[str, Any]]:
+        """Record which present warnings were deliberately let through.
+
+        So a later sign-off can show exactly what was waved through and how,
+        rather than leaving no trace that a warning was cleared.
+
+        Args:
+            allow_warnings: Whether every warning was accepted en masse.
+            accepted_warnings: Warning codes accepted individually.
+
+        Returns:
+            list[dict[str, Any]]: One entry per accepted (present) warning, with
+            its ``code``, ``count`` and ``via`` (``allow_warnings`` or
+            ``accept_warning``). Empty when nothing was accepted.
+        """
+        out: list[dict[str, Any]] = []
+        for finding in self.warnings:
+            if allow_warnings:
+                via = "allow_warnings"
+            elif finding.code in accepted_warnings:
+                via = "accept_warning"
+            else:
+                continue
+            out.append({"code": finding.code, "count": finding.count, "via": via})
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         """Render the report as a JSON-ready dict.

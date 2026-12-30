@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 import polars as pl
+import pytest
 
+from fluvo.auditfile import preflight as preflight_mod
 from fluvo.auditfile import read_auditfile
+from fluvo.auditfile import stage as stage_mod
 from fluvo.auditfile.canonical import SCHEMAS, CanonicalLedger
 from fluvo.auditfile.preflight import (
+    ALL_CODES,
     ERROR,
+    ERROR_CODES,
     WARNING,
+    WARNING_CODES,
     Finding,
     PreflightReport,
     run_preflight,
+    validate_accepted_warning_codes,
 )
 from fluvo.auditfile.transform import MODE_CUTOVER, transform
 
@@ -248,6 +256,62 @@ def test_accept_warning_lets_one_code_through() -> None:
         )
         is True
     )
+
+
+def test_finding_code_catalogue_matches_source() -> None:
+    """ERROR_CODES/WARNING_CODES stay in step with the codes the source emits."""
+    pos = re.compile(r'_?[Ff]inding\(\s*"([a-z_]+)"\s*,\s*(ERROR|WARNING|INFO)', re.S)
+    kw = re.compile(r'code="([a-z_]+)",\s*severity=(ERROR|WARNING|INFO)', re.S)
+    found: dict[str, set[str]] = {}
+    for mod in (preflight_mod, stage_mod):
+        assert mod.__file__ is not None
+        src = Path(mod.__file__).read_text()
+        for code, sev in pos.findall(src) + kw.findall(src):
+            found.setdefault(code, set()).add(sev)
+    # The regex captures the severity *constant name* as written in source
+    # ("ERROR"/"WARNING"/"INFO"), not the constant's value. A code is an error
+    # code iff any check can emit it at ERROR severity.
+    expected_error = {c for c, sevs in found.items() if "ERROR" in sevs}
+    expected_warning = {c for c, sevs in found.items() if "ERROR" not in sevs}
+    assert ERROR_CODES == expected_error
+    assert WARNING_CODES == expected_warning
+    assert ALL_CODES == set(found)
+    assert not (ERROR_CODES & WARNING_CODES)
+
+
+def test_validate_accept_warning_rejects_unknown() -> None:
+    """A typo'd code is a usage error naming the valid codes, not a silent no-op."""
+    with pytest.raises(ValueError, match="unknown preflight warning code"):
+        validate_accepted_warning_codes(["derived_due_dat"])
+
+
+def test_validate_accept_warning_refuses_error_codes() -> None:
+    """An error code cannot be accepted (errors always block)."""
+    with pytest.raises(ValueError, match="cannot accept error code"):
+        validate_accepted_warning_codes(["unknown_account"])
+
+
+def test_validate_accept_warning_allows_known_warnings() -> None:
+    """A known warning code (or several) validates without raising."""
+    validate_accepted_warning_codes(["derived_due_date", "non_eur_currency"])
+
+
+def test_accepted_records_what_was_let_through() -> None:
+    """report.accepted() records each accepted warning's code, count and route."""
+    report = PreflightReport(
+        mode="full_history",
+        findings=[
+            Finding("non_eur_currency", WARNING, "w", 2),
+            Finding("derived_due_date", WARNING, "d", 1),
+        ],
+    )
+    en_masse = report.accepted(allow_warnings=True)
+    assert {e["via"] for e in en_masse} == {"allow_warnings"} and len(en_masse) == 2
+    one = report.accepted(
+        allow_warnings=False, accepted_warnings=frozenset({"non_eur_currency"})
+    )
+    assert one == [{"code": "non_eur_currency", "count": 2, "via": "accept_warning"}]
+    assert report.accepted(allow_warnings=False) == []
 
 
 def test_accept_warning_never_masks_an_error() -> None:

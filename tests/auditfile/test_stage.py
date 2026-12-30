@@ -301,6 +301,58 @@ def test_cli_stage_accept_warning(tmp_path: Path) -> None:
     assert (tmp_path / "stage" / "flows.yml").is_file()
 
 
+def test_cli_rejects_unknown_accept_warning(tmp_path: Path) -> None:
+    """A typo'd --accept-warning code is a usage error listing valid codes."""
+    path = tmp_path / "f.xaf"
+    generate_xaf(path, version="4.0")
+    result = CliRunner().invoke(
+        __main__.cli,
+        [
+            "auditfile",
+            "stage",
+            str(path),
+            "--out",
+            str(tmp_path / "s"),
+            "--accept-warning",
+            "derived_due_dat",
+        ],
+    )
+    assert result.exit_code == 2  # click usage error
+    assert "unknown preflight warning code" in result.output
+
+
+def test_cli_refuses_accepting_an_error_code(tmp_path: Path) -> None:
+    """--accept-warning cannot accept an error code."""
+    path = tmp_path / "f.xaf"
+    generate_xaf(path, version="4.0")
+    result = CliRunner().invoke(
+        __main__.cli,
+        [
+            "auditfile",
+            "stage",
+            str(path),
+            "--out",
+            str(tmp_path / "s"),
+            "--accept-warning",
+            "unknown_account",
+        ],
+    )
+    assert result.exit_code == 2
+    assert "cannot accept error code" in result.output
+
+
+def test_preflight_json_records_accepted_warnings(tmp_path: Path) -> None:
+    """A staged run records which warnings it accepted, and how, for sign-off."""
+    probe = stage(_ledger(tmp_path), str(tmp_path / "p"))
+    codes = frozenset(f.code for f in probe.report.warnings)
+    assert codes
+    out = tmp_path / "s"
+    stage(_ledger(tmp_path), str(out), accepted_warnings=codes)
+    data = json.loads((out / "preflight.json").read_text())
+    assert {e["code"] for e in data["accepted"]} == set(codes)
+    assert all(e["via"] == "accept_warning" for e in data["accepted"])
+
+
 def test_cli_explicit_payment_days_downgrades_derived_due_date(tmp_path: Path) -> None:
     """An explicit --default-payment-days records derived_due_date as info."""
     path = tmp_path / "f.xaf"

@@ -538,8 +538,14 @@ def stage(
     _emit("open_items.csv", result.open_items)
 
     preflight_path = directory / "preflight.json"
+    report_dict = report.to_dict()
+    # Record which warnings were deliberately accepted (and how), so a later
+    # sign-off can show what was waved through — not just that staging passed.
+    report_dict["accepted"] = report.accepted(
+        allow_warnings=allow_warnings, accepted_warnings=accepted_warnings
+    )
     preflight_path.write_text(
-        json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n",
+        json.dumps(report_dict, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
     files["preflight.json"] = str(preflight_path.resolve())

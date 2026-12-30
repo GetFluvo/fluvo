@@ -139,7 +139,11 @@ and the **generated moves** and prints a summary.
 `--allow-warnings` to let them all through, or `--accept-warning CODE`
 (repeatable) to let one code through while the rest keep blocking — the block
 message names a blocking code to copy. Each warning carries a stable `code` (see
-`preflight.json`), e.g. `--accept-warning derived_due_date`:
+`preflight.json`), e.g. `--accept-warning derived_due_date`. A typo'd or unknown
+code is rejected with the list of valid codes, and an error code cannot be
+accepted. Whatever you accept is recorded under `accepted` in `preflight.json`
+(code, count, and whether via `--accept-warning` or `--allow-warnings`), so it is
+always visible afterwards what was deliberately let through:
 
 - a referenced customer/supplier that is not defined;
 - a non-EUR file currency, or an individual line in a foreign currency, needing

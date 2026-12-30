@@ -24,7 +24,12 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   accepting them all.** `--accept-warning CODE` (repeatable) lets the named
   warning code through so it no longer blocks, while every other warning still
   does — a targeted alternative to the all-or-nothing `--allow-warnings`. The
-  block message now names a blocking warning code and points at the option.
+  block message now names a blocking warning code and points at the option. A
+  typo'd or unknown code is a usage error that lists the valid warning codes, and
+  an error code is refused (errors always block). `preflight.json` records which
+  warnings were accepted — their code, count and whether via `--accept-warning`
+  or `--allow-warnings` — so a sign-off can show what was deliberately let
+  through.
   Relatedly, the `derived_due_date` finding is downgraded from a warning to an
   informational note (never blocks) once `--default-payment-days` is set
   explicitly: deriving the due date is then the operator's deliberate choice.

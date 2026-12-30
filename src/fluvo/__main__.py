@@ -2028,6 +2028,16 @@ def auditfile_stage_cmd(
     )
     days_explicit = days_source is not None and days_source.name != "DEFAULT"
 
+    from .auditfile.preflight import validate_accepted_warning_codes
+
+    # Catch a typo'd or non-acceptable --accept-warning code up front, as a usage
+    # error — otherwise an unknown code is silently ignored and the user cannot
+    # tell why staging still blocked.
+    try:
+        validate_accepted_warning_codes(accept_warning)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--accept-warning") from exc
+
     console = Console()
     try:
         ledger = read_auditfile(file, fmt=fmt)
