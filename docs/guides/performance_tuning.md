@@ -338,7 +338,13 @@ A common source of import failures, especially with large or complex data, is th
 
 ### `--size` with `--o2m`
 
-An `--o2m` import loads a parent record together with all of its lines as one unit — for example a journal entry with its move lines. By default it loads **one parent per `load()` call**. Passing `--size` bundles that many **parent records** per call (never splitting a record across calls), so a run issues far fewer, larger `load()` calls. Bundling is opt-in because, without `--groupby`, a bundle that spans several journals was measured to fail and slow a real `account.move` import; pair `--size` with `--groupby journal_id` (see below) so each bundle stays within one journal.
+An `--o2m` import loads a parent record together with all of its lines as one unit — for example a journal entry with its move lines. By default it loads **one parent per `load()` call**. Passing `--size` bundles that many **parent records** per call (never splitting a record across calls), so a run issues far fewer, larger `load()` calls. Bundling is opt-in because, without `--groupby`, a bundle that spans several journals was measured to slow a real `account.move` import; pair `--size` with `--groupby journal_id` (see below) so each bundle stays within one journal.
+
+```{admonition} Upgrading from 0.5.0: `--o2m --size N` now bundles
+:class: warning
+
+In 0.5.0 (and earlier) an `--o2m` import always loaded **one parent per `load()` call**, whatever `--size` was set to — with `--o2m`, `--size` only affected the adaptive-throttle sub-split, not the grouping. Since then an explicit `--size N` (N greater than one) **bundles N parent records per call**. So an existing script that passed `--o2m --size 200` out of habit now issues 200-parent bundles where it used to issue one parent per call. Fluvo logs one `INFO` line when a `--size` actually bundles, naming the size and pointing at `--groupby`. If you want the old one-parent-per-call behaviour, **drop `--size`** (or pass `--size 1`); if you want bundling, keep `--size` and add `--groupby journal_id` for lock-contended models.
+```
 
 A measured rule of thumb for `--o2m`:
 
@@ -346,7 +352,7 @@ A measured rule of thumb for `--o2m`:
 - **A bigger batch is a longer single transaction.** The time for one `load()` call grows roughly in proportion to the number of parent records in it. A very large `--size` can push a single transaction past the Odoo server's `limit-time-real` (see above) or an intervening proxy's read timeout, which fails the whole batch. Keep `--size` modest so each transaction finishes well inside those limits.
 - **Parallelism scales per group, up to the server's worker count.** Combined with `--groupby journal_id` (see *Solving Concurrent Updates with `--groupby`* above), `--worker N` keeps each journal on one worker; the speed-up rises with `N` only up to the number of worker processes the Odoo server actually runs — beyond that the extra workers simply queue.
 
-> **Tip:** To speed up a large `--o2m` import, pass `--size` **together with** `--groupby journal_id` and set `--worker` to match your server's worker count. Keep `--size` modest (a couple of hundred) so one transaction finishes inside `limit-time-real`. Without `--groupby`, leave `--size` unset (one parent per call) until the no-groupby bundle regression is resolved.
+> **Tip:** To speed up a large `--o2m` import, pass `--size` **together with** `--groupby journal_id` and set `--worker` to match your server's worker count. Keep `--size` modest (a couple of hundred) so one transaction finishes inside `limit-time-real`. Without `--groupby`, bundling still imports correctly (a record is never split across calls) but was measured no faster — and slower on lock-contended models — so leave `--size` unset (one parent per call) unless you have measured a gain.
 
 ### Re-running an import
 

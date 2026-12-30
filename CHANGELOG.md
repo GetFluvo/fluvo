@@ -9,6 +9,16 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Added
 
+- **An explicit `--o2m --size N` now logs that it bundles, so an upgrade from
+  0.5.0 is not a silent change.** In 0.5.0 an `--o2m` import always loaded one
+  parent record per `load()` call whatever `--size` said; now an explicit
+  `--size` greater than one bundles that many parents per call. A script that
+  passed `--o2m --size 200` out of habit therefore switched from one parent per
+  call to 200-parent bundles with no visible sign. Fluvo now logs one `INFO` line
+  when a `--size` actually bundles, naming the size and — unless `--groupby` is
+  already set — pointing at `--groupby journal_id/id` for lock-contended models.
+  Drop `--size` (or pass `--size 1`) for the old one-parent-per-call behaviour.
+  The performance guide gains an upgrade note. Behaviour is otherwise unchanged.
 - **An `--o2m` import now reports when it splits a bundle or retries one.** When a
   bundle fails on a bad record, fluvo splits it on record boundaries to isolate
   the offender (the rest still import); when a bundle hits a transient error, it

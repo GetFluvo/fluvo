@@ -3063,6 +3063,26 @@ def import_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
                 "--o2m without an explicit --size: loading one parent record per "
                 "load(). Pass --size to bundle several parents per call."
             )
+        elif kwargs.get("batch_size", 0) > 1:
+            # An explicit --size greater than one bundles several parent records
+            # per load() — new behaviour. In 0.5.0 --o2m loaded one move per call
+            # whatever --size said, so an existing `--o2m --size N` script now
+            # bundles where it used to not. Say so once, and point at --groupby,
+            # which keeps each journal's moves on one worker so wide bundles do not
+            # contend on database locks (the no-groupby bundle is the path that
+            # regressed and stays slower on lock-contended models like
+            # account.move).
+            msg = (
+                f"--o2m with --size {kwargs['batch_size']}: bundling several parent "
+                "records per load(). This bundles where --o2m alone (or 0.5.0) "
+                "loaded one record per call; measure the throughput."
+            )
+            if not kwargs.get("groupby"):
+                msg += (
+                    " For lock-contended models (e.g. account.move), add --groupby "
+                    "journal_id/id so the bundle does not contend on locks."
+                )
+            log.info(msg)
 
     # Handle --sudo flag: temporarily disable record rules for the model
     sudo = kwargs.pop("sudo", False)

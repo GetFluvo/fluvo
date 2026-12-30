@@ -234,6 +234,93 @@ def test_import_o2m_defaults_to_one_parent_per_load_unless_size_set(
         assert mock_run_import.call_args.kwargs["batch_size"] == expected_size
 
 
+@pytest.mark.parametrize(
+    ("args", "should_warn"),
+    [
+        # Explicit --size > 1 with --o2m bundles → one INFO line naming the size.
+        (["--o2m", "--size", "200"], True),
+        # --o2m alone: one parent per load, the "one parent" note, not a bundle note.
+        (["--o2m"], False),
+        # --o2m --size 1: explicit, but one parent per load → no bundle note.
+        (["--o2m", "--size", "1"], False),
+        # No --o2m: --size is a row count, not parent bundling → no o2m note.
+        (["--size", "200"], False),
+    ],
+)
+@patch("fluvo.__main__.run_import")
+def test_import_o2m_explicit_size_logs_bundling_note(
+    mock_run_import: MagicMock,
+    runner: CliRunner,
+    caplog: pytest.LogCaptureFixture,
+    args: list[str],
+    should_warn: bool,
+) -> None:
+    """An explicit --o2m --size N>1 bundles, so it logs one INFO note saying so.
+
+    In 0.5.0 --o2m loaded one parent per call whatever --size said; now an
+    explicit --size bundles, a silent behaviour change on upgrade. The note makes
+    it visible and points at --groupby. One parent per load (no --size, or
+    --size 1) does not bundle, so it must not log the bundling note.
+    """
+    with runner.isolated_filesystem():
+        with open("conn.conf", "w") as f:
+            f.write("[Connection]")
+        with caplog.at_level(logging.INFO, logger="fluvo"):
+            result = runner.invoke(
+                __main__.cli,
+                [
+                    "import",
+                    "--connection-file",
+                    "conn.conf",
+                    "--file",
+                    "my.csv",
+                    "--model",
+                    "account.move",
+                    *args,
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        bundled = "bundling several parent records" in caplog.text
+        assert bundled is should_warn
+        if should_warn:
+            assert "200" in caplog.text
+            # No --groupby here, so the lock-contention hint is included.
+            assert "--groupby" in caplog.text
+
+
+@patch("fluvo.__main__.run_import")
+def test_import_o2m_bundling_note_omits_groupby_hint_when_grouped(
+    mock_run_import: MagicMock,
+    runner: CliRunner,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """With --groupby already set, the bundle note drops the --groupby hint."""
+    with runner.isolated_filesystem():
+        with open("conn.conf", "w") as f:
+            f.write("[Connection]")
+        with caplog.at_level(logging.INFO, logger="fluvo"):
+            result = runner.invoke(
+                __main__.cli,
+                [
+                    "import",
+                    "--connection-file",
+                    "conn.conf",
+                    "--file",
+                    "my.csv",
+                    "--model",
+                    "account.move",
+                    "--o2m",
+                    "--size",
+                    "200",
+                    "--groupby",
+                    "journal_id/id",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        assert "bundling several parent records" in caplog.text
+        assert "--groupby" not in caplog.text
+
+
 @patch("fluvo.__main__.run_import")
 def test_import_command_exits_nonzero_on_fatal_abort(
     mock_run_import: MagicMock, runner: CliRunner
