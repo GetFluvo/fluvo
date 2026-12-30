@@ -690,6 +690,53 @@ class TestAutoDeferMode:
         assert "user_id" in import_plan["deferred_fields"]
         assert "country_id" in import_plan["deferred_fields"]
 
+    def test_o2m_mode_does_not_plan_strategy_for_inline_o2m_field(
+        self, mock_polars_read_csv: MagicMock, mock_conf_lib: MagicMock
+    ) -> None:
+        """--o2m with --auto-defer must not plan a write_o2m_tuple for the o2m field.
+
+        In --o2m mode the one2many lines are supplied inline as continuation rows
+        and loaded in Pass 1, so the o2m field must get neither a write_o2m_tuple
+        strategy nor a deferral — doing both would re-process the lines in a
+        redundant Pass 2 that errors on the continuation-row shape.
+        """
+        mock_df_header = MagicMock()
+        mock_df_header.columns = ["id", "name", "journal_id", "line_ids/id"]
+        mock_df_data = MagicMock()
+        mock_polars_read_csv.side_effect = [mock_df_header, mock_df_data]
+
+        mock_model = mock_conf_lib.return_value.get_model.return_value
+        mock_model.fields_get.return_value = {
+            "id": {"type": "integer"},
+            "name": {"type": "char"},
+            "journal_id": {
+                "type": "many2one",
+                "relation": "account.journal",
+                "required": False,
+            },
+            "line_ids": {
+                "type": "one2many",
+                "relation": "account.move.line",
+                "required": False,
+            },
+        }
+        import_plan: dict[str, Any] = {}
+        result = preflight.deferral_and_strategy_check(
+            preflight_mode=PreflightMode.NORMAL,
+            model="account.move",
+            filename="file.csv",
+            config="",
+            import_plan=import_plan,
+            auto_defer=True,
+            o2m=True,
+        )
+        assert result is True
+        # The inline o2m field is neither deferred nor given a Pass-2 strategy.
+        assert "line_ids" not in import_plan.get("deferred_fields", [])
+        assert "line_ids" not in import_plan.get("strategies", {})
+        # A plain many2one on the parent is still deferrable as usual.
+        assert "journal_id" in import_plan["deferred_fields"]
+
     def test_auto_defer_skips_required_m2o_fields(
         self, mock_polars_read_csv: MagicMock, mock_conf_lib: MagicMock
     ) -> None:
