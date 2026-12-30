@@ -9,6 +9,15 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Added
 
+- **`fluvo mapgen` drafts a mapping from a source file and a target model.**
+  It reads the source file's column headers and the model's field schema and
+  proposes a `mapping:` rule per column deterministically from the names: a
+  `copy` for a scalar field, an `xmlid` suggestion for a relation (you set the
+  related external-id prefix), and `ignore` for a column with no match. It also
+  lists required fields that no column fills. The output is valid mapping v1, so
+  a flow `mapping:` step can read it directly. Without `-o` the mapping goes to
+  stdout and the summary to stderr, so it can be redirected cleanly. This is a
+  draft to review, not a finished mapping, and makes no value guesses (no AI).
 - **Flow files accept `adopt` and `compare` steps.** A `flows.yml` step's `run:`
   may now be `adopt` or `compare` as well as `import`/`export`/`write`/`migrate`/
   `post`, so a whole domain — bind existing records with `adopt`, load with

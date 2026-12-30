@@ -33,6 +33,7 @@ from .lib.flow_runner import StepOutcome, StepResult
 
 if TYPE_CHECKING:
     from .auditfile.match import MatchResult
+    from .lib import mapgen
     from .lib.core import RunResult
     from .lib.flow import Flow, FlowFile
     from .lib.mapping import MappingSpec
@@ -3249,6 +3250,143 @@ def _resolve_adopt_companies(
         raise click.UsageError(f"Could not resolve company XML id '{company_id}'.")
     data = imd.read(found[0], ["res_id"])
     return {"allowed_company_ids": [int(data["res_id"])]}
+
+
+@cli.command(name="mapgen")
+@_connection_options()
+@click.option(
+    "--protocol",
+    type=click.Choice(
+        ["xmlrpc", "xmlrpcs", "jsonrpc", "jsonrpcs", "json2", "json2s"],
+        case_sensitive=False,
+    ),
+    default=None,
+    help="RPC protocol to use. Defaults to the config file's, or xmlrpc.",
+)
+@click.option("--model", required=True, help="The target Odoo model to map onto.")
+@click.option(
+    "--file",
+    "filename",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False),
+    help="The source file whose column headers seed the mapping.",
+)
+@click.option("-s", "--sep", "separator", default=";", help="CSV separator character.")
+@click.option("--encoding", default="utf-8", help="Encoding of the source file.")
+@click.option(
+    "-o",
+    "--output",
+    default=None,
+    type=click.Path(dir_okay=False),
+    help="Write the mapping to this file. Without it, the mapping goes to stdout "
+    "and the summary to stderr, so the mapping can be redirected cleanly.",
+)
+@click.option(
+    "--id-prefix",
+    default="__import__",
+    help="External-id prefix for the row's own id and for relation suggestions.",
+)
+@click.option(
+    "--id-from",
+    default=None,
+    help="Source column for the row's external id. Inferred from an id-like "
+    "column name when omitted.",
+)
+def mapgen_cmd(connection_file: Any = None, **kwargs: Any) -> None:
+    """Draft a `mapping:` skeleton from a source file and a target model.
+
+    Reads the source file's column headers and the model's field schema, and
+    proposes a rule per column from the names alone: a ``copy`` for a scalar
+    field, an ``xmlid`` suggestion for a relation, and ``ignore`` for a column
+    with no match. The result is a draft to review — it also lists required
+    fields that no column fills — not a finished mapping. The output parses with
+    the flow `mapping:` block, so `fluvo mapcheck` and a flow step can read it.
+    """
+    import csv as _csv
+
+    from .lib import mapgen as mapgen_lib
+    from .lib.conf_lib import get_connection_from_config, get_connection_from_dict
+    from .lib.internal.ui import _show_error_panel
+
+    config = _compose_protocol(connection_file, kwargs["protocol"])
+    model = kwargs["model"]
+
+    with open(kwargs["filename"], encoding=kwargs["encoding"], newline="") as handle:
+        reader = _csv.reader(handle, delimiter=kwargs["separator"])
+        columns = next(reader, [])
+    if not columns:
+        _show_error_panel(
+            "No columns", f"The source file '{kwargs['filename']}' has no header row."
+        )
+        raise SystemExit(1)
+
+    conn = (
+        get_connection_from_dict(config)
+        if isinstance(config, dict)
+        else get_connection_from_config(config)
+    )
+    try:
+        fields = cast("dict[str, dict[str, Any]]", conn.get_model(model).fields_get())
+    except Exception as exc:  # model missing, connection error, etc.
+        _show_error_panel(
+            "Could not read the model",
+            f"Could not read fields for model '{model}': {exc}",
+        )
+        raise SystemExit(1) from exc
+
+    try:
+        text, report = mapgen_lib.generate_mapping(
+            columns,
+            fields,
+            model=model,
+            id_prefix=kwargs["id_prefix"],
+            id_from=kwargs["id_from"],
+        )
+    except ValueError as exc:
+        _show_error_panel("Cannot generate a mapping", str(exc))
+        raise SystemExit(1) from exc
+
+    output = kwargs["output"]
+    if output:
+        with open(output, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    else:
+        click.echo(text, nl=False)
+
+    _report_mapgen(report, model, output, to_stderr=not output)
+
+
+def _report_mapgen(
+    report: "mapgen.MapgenReport", model: str, output: str | None, *, to_stderr: bool
+) -> None:
+    """Print a short human-readable summary of what mapgen decided.
+
+    Args:
+        report: The decisions from :func:`fluvo.lib.mapgen.generate_mapping`.
+        model: The target model (for the summary line).
+        output: The output path, or None when the mapping went to stdout.
+        to_stderr: When True, print to stderr (so stdout stays pure YAML).
+    """
+    from rich.console import Console
+
+    console = Console(stderr=to_stderr)
+    where = f" to {output}" if output else ""
+    console.print(
+        f"[bold]mapgen[/bold] drafted a mapping for [bold]{model}[/bold]{where}: "
+        f"{len(report.copied)} copied, {len(report.relational)} relation(s) to "
+        f"complete, {len(report.ignored)} ignored, id from "
+        f"'{report.id_from}'."
+    )
+    if report.relational:
+        console.print(
+            "[yellow]Set the external-id prefix on each relation before you load "
+            "it.[/yellow]"
+        )
+    if report.missing_required:
+        console.print(
+            f"[yellow]{len(report.missing_required)} required field(s) have no "
+            f"source column:[/yellow] {', '.join(report.missing_required)}"
+        )
 
 
 # --- Write Command (New) ---
