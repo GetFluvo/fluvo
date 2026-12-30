@@ -467,8 +467,8 @@ class TestBatchingHelpers:
     def test_create_batches_handles_o2m_format(self) -> None:
         """Test _create_batches with the o2m flag enabled.
 
-        Verifies that records with empty key fields are correctly grouped with
-        their preceding parent record into a single batch.
+        With ``batch_size=1`` each batch is a single move: a parent row and its
+        id-less continuation rows grouped together, one move per batch.
         """
         # --- Arrange ---
         header = ["id", "name", "line_item"]
@@ -487,7 +487,7 @@ class TestBatchingHelpers:
                 data=data,
                 split_by_cols=None,  # Not grouping by column value
                 header=header,
-                batch_size=10,  # Batch size is large enough to not interfere
+                batch_size=1,  # One move (parent) per batch
                 o2m=True,
             )
         )
@@ -506,6 +506,38 @@ class TestBatchingHelpers:
         assert batches[2][1] == [
             ["order3", "Order Three", "item_F"],
         ]
+
+    def test_create_batches_o2m_bundles_parents_up_to_size(self) -> None:
+        """In o2m mode ``batch_size`` counts parent moves per batch.
+
+        A move is never split: a parent keeps all its continuation rows. With
+        ``batch_size=2`` the three moves bundle as [move1, move2] then [move3],
+        and ``batch_size>=3`` puts all three in one batch.
+        """
+        header = ["id", "name", "line_item"]
+        data = [
+            ["order1", "Order One", "item_A"],
+            ["", "", "item_B"],
+            ["order2", "Order Two", "item_C"],
+            ["", "", "item_D"],
+            ["", "", "item_E"],
+            ["order3", "Order Three", "item_F"],
+        ]
+
+        two = list(_create_batches(data, None, header, 2, True))
+        assert len(two) == 2
+        assert two[0][1] == [
+            ["order1", "Order One", "item_A"],
+            ["", "", "item_B"],
+            ["order2", "Order Two", "item_C"],
+            ["", "", "item_D"],
+            ["", "", "item_E"],
+        ]
+        assert two[1][1] == [["order3", "Order Three", "item_F"]]
+
+        one_big = list(_create_batches(data, None, header, 10, True))
+        assert len(one_big) == 1
+        assert len(one_big[0][1]) == 6
 
     def test_create_batches_o2m_groupby_keeps_lines_with_their_move(self) -> None:
         """--groupby must not detach o2m line rows from their parent move.
@@ -532,7 +564,7 @@ class TestBatchingHelpers:
                 data=data,
                 split_by_cols=["journal_id/id"],
                 header=header,
-                batch_size=10,
+                batch_size=1,  # one move per batch, so each is keyed by its parent
                 o2m=True,
             )
         )
@@ -3127,8 +3159,10 @@ class TestGroupAffinityScheduler:
         """Each journal's moves form one chain, in source order; no cross-group mix.
 
         A one-to-many move is a parent row (id set) followed by its line rows
-        (empty id, empty group — they inherit the parent's journal, #513), so each
-        move is its own batch and all of a journal's batches land in one chain.
+        (empty id, empty group — they inherit the parent's journal, #513). All of a
+        journal's moves land in one chain; how those moves are bundled into batches
+        is the bundler's business, so this asserts on the parent moves a chain
+        carries (across its batches), not on batch boundaries.
         """
         header = ["id", "journal_id", "name"]
         data = [
@@ -3141,15 +3175,22 @@ class TestGroupAffinityScheduler:
         ]
         chains = _create_group_chains(data, ["journal_id"], header, 100, o2m=True)
 
-        # Two groups -> two chains; JA has two moves, JB has one.
+        # Two groups -> two chains. The parent moves each chain carries, in order
+        # across its batches (a line row has an empty id, so it is skipped here).
         assert len(chains) == 2
-        chain_ids = [[batch[0][0] for _, batch in chain] for chain in chains]
-        assert ["a1", "a2"] in chain_ids  # JA, in source order
-        assert ["b1"] in chain_ids  # JB
-        # Every line row stays attached to its own move's batch.
+        chain_moves = [
+            [row[0] for _, batch in chain for row in batch if row[0]]
+            for chain in chains
+        ]
+        assert ["a1", "a2"] in chain_moves  # JA, in source order
+        assert ["b1"] in chain_moves  # JB
+        # Every batch starts with a parent (id set), and no batch mixes journals:
+        # the non-empty journals within a batch are all the same one.
         for chain in chains:
             for _, batch in chain:
                 assert batch[0][0]  # the first row of a batch is its parent (id set)
+                journals = {row[1] for row in batch if row[1]}
+                assert len(journals) == 1  # a bundle never crosses a group boundary
 
     def test_no_two_batches_of_one_group_run_at_once(self) -> None:
         """Measure overlap, not just the final result.
@@ -3163,7 +3204,10 @@ class TestGroupAffinityScheduler:
         from fluvo.import_threaded import RPCThreadImport
 
         header = ["id", "journal_id", "name"]
-        # Journal JA: three moves; journal JB: two moves. Each move is one batch.
+        # Journal JA: three moves; journal JB: two moves. batch_size=1 keeps every
+        # move in its own batch, so each group has several batches and the
+        # serial-within-group / parallel-across-group overlap is actually exercised
+        # (a larger batch size would bundle a group into one batch and hide it).
         data = [
             ["a1", "JA", "m"],
             ["a2", "JA", "m"],
@@ -3171,7 +3215,7 @@ class TestGroupAffinityScheduler:
             ["b1", "JB", "m"],
             ["b2", "JB", "m"],
         ]
-        chains = _create_group_chains(data, ["journal_id"], header, 100, o2m=True)
+        chains = _create_group_chains(data, ["journal_id"], header, 1, o2m=True)
         assert sorted(len(c) for c in chains) == [2, 3]
 
         lock = threading.Lock()
@@ -3266,6 +3310,50 @@ class TestGroupAffinityScheduler:
         assert len(rows) == 2  # header + the one failed row
         assert "bad row" in rows[1]
 
+    def test_pass_of_partial_bundles_does_not_abort(self, tmp_path: Any) -> None:
+        """A run of bundles each with one bad record but the rest good is not aborted.
+
+        Every bundle imports most of its records and sends one to the fail file, so
+        no bundle is "successful" (success False). The pass must still see that
+        progress was made and finish normally — not trip the "no batch imported
+        any records" guard — with exactly the bad records in the fail file.
+        """
+        from fluvo.import_threaded import RPCThreadImport, _run_grouped_pass
+
+        header = ["id", "name"]
+        fail_path = tmp_path / "data_fail.csv"
+        writer, handle = _setup_fail_file(str(fail_path), header, ";", "utf-8")
+        assert handle is not None
+        rpc_thread = RPCThreadImport(2, Progress(), MagicMock(), writer, handle)
+        rpc_thread.task_id = rpc_thread.progress.add_task("t", total=2)
+
+        def target(
+            _state: dict[str, Any], batch: list[list[Any]], _hdr: Any, num: int
+        ) -> dict[str, Any]:
+            # Each bundle: the rest imported, one record rejected to the fail file.
+            return {
+                "success": False,
+                "id_map": {f"ok{num}": num},
+                "failed_lines": [[f"bad{num}", f"bad row {num}"]],
+            }
+
+        target.__name__ = "target"
+
+        # Two separate bundles (one-batch chains), each partial.
+        chains = [[(1, [["a1", "n1"]])], [(2, [["b1", "n2"]])]]
+        aggregated, aborted = _run_grouped_pass(
+            rpc_thread, target, chains, {"batch_header": header}
+        )
+        handle.close()
+
+        assert aborted is False  # progress was made, so the pass is not aborted
+        assert rpc_thread.abort_flag is False
+        assert aggregated["id_map"] == {"ok1": 1, "ok2": 2}
+        # Exactly the two bad records are in the fail file (header + 2 rows).
+        rows = [line for line in fail_path.read_text("utf-8").splitlines() if line]
+        assert len(rows) == 3
+        assert {"bad1", "bad2"} == {r.split(";")[0].strip('"') for r in rows[1:]}
+
     def test_group_chains_merge_noncontiguous_group_two_keys(self) -> None:
         """Two groupby columns give a unique chain per leaf group.
 
@@ -3280,7 +3368,12 @@ class TestGroupAffinityScheduler:
             ["m4", "NL", "NB", "x"],
         ]
         chains = _create_group_chains(data, ["country", "state"], header, 100, o2m=True)
-        groups = [[batch[0][0] for _, batch in chain] for chain in chains]
+        # The parent moves each chain carries, in order across its batches — batch
+        # boundaries are the bundler's business, so this does not pin them.
+        groups = [
+            [row[0] for _, batch in chain for row in batch if row[0]]
+            for chain in chains
+        ]
 
         # (NL, ZH) is a single chain holding BOTH m1 and m3 despite the gap.
         assert ["m1", "m3"] in groups

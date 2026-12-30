@@ -43,6 +43,13 @@ from .migrator import run_migration
 from .workflow_runner import run_invoice_v9_workflow
 from .writer import run_write
 
+#: Parent records per ``load()`` for an ``--o2m`` import when ``--size`` is left at
+#: its default. The per-row ``--size`` default is far too many whole parent records
+#: for one atomic load(); this smaller value keeps the transaction, its duration and
+#: the memory per call modest. Provisional pending a 50/200/1000 measurement; an
+#: explicit ``--size`` always overrides it.
+O2M_DEFAULT_BATCH_SIZE = 200
+
 
 def _parse_resolve_relation_specs(specs: tuple[str, ...]) -> list[dict[str, Any]]:
     """Parse --resolve-relation strings into resolve_relations specs.
@@ -2488,7 +2495,9 @@ def vat_validate_cmd(
     "batch_size",
     default=500,
     type=int,
-    help="Number of lines to import per connection.",
+    help="Records per load() call. With --o2m this counts parent records (e.g. "
+    "journal entries), keeping each parent's lines with it; without --o2m it "
+    "counts rows. Left unset with --o2m, a smaller measured default is used.",
 )
 @click.option(
     "--delay",
@@ -3010,6 +3019,23 @@ def import_cmd(connection_file: str | None = None, **kwargs: Any) -> None:  # no
     # leaving it in kwargs makes every `fluvo import` raise "unexpected keyword
     # argument 'fail_on_partial'". It is consumed once, after the import, below.
     fail_on_partial = kwargs.pop("fail_on_partial", False)
+
+    # --size is a per-row default; an --o2m import loads whole parent records, so
+    # that default would make one load() carry hundreds of parents — a large jump
+    # in transaction size, call duration and memory from the historical one-record
+    # o2m load(). When --o2m is set and --size was left at its default, use a
+    # smaller measured default tuned for o2m instead. An explicit --size always
+    # wins (detected via click's parameter source, so a value equal to the default
+    # typed on purpose is still honoured).
+    if kwargs.get("o2m"):
+        ctx = click.get_current_context(silent=True)
+        source = ctx.get_parameter_source("batch_size") if ctx is not None else None
+        if source == click.core.ParameterSource.DEFAULT:
+            kwargs["batch_size"] = O2M_DEFAULT_BATCH_SIZE
+            log.info(
+                "--o2m without an explicit --size: using the o2m default batch "
+                f"size of {O2M_DEFAULT_BATCH_SIZE} parent records per load()."
+            )
 
     # Handle --sudo flag: temporarily disable record rules for the model
     sudo = kwargs.pop("sudo", False)
@@ -3848,7 +3874,9 @@ def _report_mapcheck(
     "batch_size",
     default=1000,
     type=int,
-    help="Number of records to process per batch.",
+    help="Number of records to process per batch. With --o2m this counts parent "
+    "moves per load() call (a move is never split); a batch that fails wholesale "
+    "is split and retried so only the bad move is rejected.",
 )
 @click.option(
     "--fail",

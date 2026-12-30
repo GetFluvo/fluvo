@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 
 def test_prepare_pass_2_data() -> None:
     """Test _prepare_pass_2_data function."""
@@ -496,3 +498,157 @@ def test_execute_load_batch_no_fallback_on_clean_load() -> None:
 
     assert result["fallback_records"] == 0
     assert len(result["id_map"]) == 2
+
+
+def test_execute_o2m_batch_isolates_one_bad_move_in_a_bundle() -> None:
+    """A bundle of moves with one bad move fails only that move, imports the rest.
+
+    Odoo's ``load`` is atomic, so one bad move would roll back the whole call. The
+    batch is split on move boundaries and retried until the bad move is alone, so
+    exactly that move (parent + its line) lands in the fail file while every other
+    move still imports.
+    """
+    from fluvo.import_threaded import _execute_o2m_batch
+
+    header = ["id", "journal", "name"]
+    # Four moves, each a parent + one continuation line; the third is bad.
+    batch_lines = [
+        ["m1", "j", "ok1"],
+        ["", "", "l1"],
+        ["m2", "j", "ok2"],
+        ["", "", "l2"],
+        ["m3", "j", "BAD"],
+        ["", "", "l3"],
+        ["m4", "j", "ok4"],
+        ["", "", "l4"],
+    ]
+
+    def fake_load(
+        load_header: Any, lines: Any, context: Any = None
+    ) -> "dict[str, Any]":
+        # Atomic: if the bad move is anywhere in this call, the whole call fails.
+        if any("BAD" in (str(cell) or "") for row in lines for cell in row):
+            raise Exception("constraint violated")
+        id_col = load_header.index("id")
+        ids = [1000 + i for i, r in enumerate(lines) if str(r[id_col]).strip()]
+        return {"ids": ids, "messages": []}
+
+    model = MagicMock()
+    model.load.side_effect = fake_load
+
+    result = _execute_o2m_batch(model, batch_lines, header, 0, {}, [])
+
+    # The three good moves mapped; the bad one did not.
+    assert len(result["id_map"]) == 3
+    assert result["success"] is False
+    # Only the bad move's rows (parent + its one line) are in the fail file.
+    assert len(result["failed_lines"]) == 2
+    failed_first_col = {r[0] for r in result["failed_lines"]}
+    assert "m3" in failed_first_col
+    assert {"m1", "m2", "m4"}.isdisjoint(failed_first_col)
+    # It took more than one load() call — the bundle was split to isolate it.
+    assert model.load.call_count > 1
+
+
+def test_execute_o2m_batch_does_not_bisect_a_transient_error() -> None:
+    """A transport / DB-contention failure is re-raised whole, never bisected.
+
+    Splitting a connection failure would fan one bundle into a storm of single
+    loads that each wait on the same timeout. So _execute_o2m_batch re-raises it
+    after exactly one load() call, leaving the retry/abort to the caller — not the
+    15 calls that bisecting a bundle of eight down to singles would make.
+    """
+    from fluvo.import_threaded import _execute_o2m_batch
+
+    header = ["id", "journal", "name"]
+    batch_lines: list[list[Any]] = []
+    for i in range(1, 9):  # eight moves, parent + line each
+        batch_lines.append([f"m{i}", "j", "x"])
+        batch_lines.append(["", "", "l"])
+
+    model = MagicMock()
+    model.load.side_effect = Exception("Connection reset by peer")
+
+    with pytest.raises(Exception, match="Connection reset"):
+        _execute_o2m_batch(model, batch_lines, header, 0, {}, [])
+    assert model.load.call_count == 1  # exactly one, no bisection
+
+
+def test_o2m_bundle_retries_a_transient_then_fails_whole_not_bisected() -> None:
+    """A persistent transient is retried whole with backoff, never split.
+
+    The o2m branch of _execute_load_batch retries the whole bundle (as the non-o2m
+    path does) and, once the retries are spent, sends the whole bundle to the fail
+    file flagged as a connection error — it does not bisect, so the load count is
+    1 + the retries, not the 15 a bisection of eight moves would make.
+    """
+    from fluvo.import_threaded import _execute_load_batch
+
+    header = ["id", "journal", "name"]
+    batch_lines: list[list[Any]] = []
+    for i in range(1, 9):
+        batch_lines.append([f"m{i}", "j", "x"])
+        batch_lines.append(["", "", "l"])
+
+    model = MagicMock()
+    model.load.side_effect = Exception("could not serialize access")
+    thread_state = {
+        "model": model,
+        "progress": MagicMock(),
+        "unique_id_field_index": 0,
+        "o2m": True,
+    }
+
+    with patch("fluvo.import_threaded.time.sleep"):
+        result = _execute_load_batch(thread_state, batch_lines, header, 1)
+
+    assert result["success"] is False
+    assert result["connection_errors"] == 1
+    # The whole bundle (all 16 rows) is in the fail file, none created.
+    assert result["id_map"] == {}
+    assert len(result["failed_lines"]) == 16
+    # 1 initial + 3 retries = 4 loads; never the 15 of a bisection.
+    assert model.load.call_count == 4
+
+
+def test_apply_batch_result_partial_bundle_does_not_count_as_failure() -> None:
+    """A partial bundle (some imported, some failed) resets the failure run.
+
+    When bisection isolates one bad record in a large bundle, the bundle's result
+    is ``success=False`` but it still created the other records. That partial
+    result must not count toward the "50 consecutive failures" abort, or a steady
+    trickle of one-bad-record-per-bundle would falsely abort a succeeding run.
+    """
+    from fluvo.import_threaded import _apply_batch_result
+
+    rpc_thread = MagicMock()
+    rpc_thread.writer = None
+    rpc_thread.fail_handle = None
+    aggregated = {
+        "id_map": {},
+        "failed_lines": [],
+        "failed_writes": [],
+        "successful_writes": 0,
+        "fallback_records": 0,
+        "connection_errors": 0,
+    }
+    counters = {
+        "consecutive_failures": 7,
+        "successful_batches": 0,
+        "batches_with_progress": 0,
+    }
+    partial = {
+        "success": False,
+        "id_map": {"m1": 1, "m2": 2},  # progress was made
+        "failed_lines": [["m3", "j", "BAD", "Load failed: x"]],
+    }
+
+    _apply_batch_result(partial, aggregated, counters, rpc_thread, {})
+
+    # Progress was made, so the consecutive-failure run is reset, not incremented.
+    assert counters["consecutive_failures"] == 0
+    assert rpc_thread.abort_flag is not True
+    # A fully-failed batch (no progress) still counts toward the abort.
+    no_progress = {"success": False, "id_map": {}, "failed_lines": [["x", "err"]]}
+    _apply_batch_result(no_progress, aggregated, counters, rpc_thread, {})
+    assert counters["consecutive_failures"] == 1
