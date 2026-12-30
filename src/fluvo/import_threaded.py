@@ -194,6 +194,36 @@ def _count_parent_rows(rows: list[list[Any]], id_index: int) -> int:
     return count
 
 
+def _reconciliation_discrepancy(
+    total_records: int, created: int, failed_records: int
+) -> tuple[str, int] | None:
+    """Classify the gap between accounted (created + failed) and total records.
+
+    A clean run has ``created + failed == total`` (all in the same unit — parent
+    records in o2m mode). Either direction is a problem: too few accounted means a
+    record went missing; too many means one record was counted as both created and
+    failed, which hides a double-write or double-isolation.
+
+    Args:
+        total_records: The run's total records (parent records in o2m mode).
+        created: Records that received an id (``len(id_map)``).
+        failed_records: Records written to the fail file (parent rows in o2m mode).
+
+    Returns:
+        tuple[str, int] | None: ``("under", n)`` when ``n`` records are
+        unaccounted, ``("over", n)`` when ``n`` are counted twice, or None when the
+        counts reconcile (or ``total_records`` is not positive).
+    """
+    if total_records <= 0:
+        return None
+    accounted = created + failed_records
+    if accounted < total_records:
+        return ("under", total_records - accounted)
+    if accounted > total_records:
+        return ("over", accounted - total_records)
+    return None
+
+
 def _record_counts(
     *,
     o2m: bool,
@@ -4910,20 +4940,48 @@ def import_data(  # noqa: C901
     # Verify that created + failed == total, all in the same unit (parent records
     # in o2m mode, where the continuation line rows are reported separately), so a
     # silently dropped record cannot be hidden by line rows inflating the failure
-    # count.
+    # count. Both directions matter: an *undercount* (accounted < total) means a
+    # record went missing; an *overcount* (accounted > total) means a record was
+    # counted twice — created *and* failed — which hides a double-written or
+    # double-isolated record just as surely, so warn on it too.
     accounted_records = len(id_map) + failed_records
-    if total_records > 0 and accounted_records < total_records:
-        unaccounted = total_records - accounted_records
-        line_note = f" ({line_rows} line row(s))" if line_rows else ""
+    line_note = f" ({line_rows} line row(s))" if line_rows else ""
+    discrepancy = _reconciliation_discrepancy(
+        total_records, len(id_map), failed_records
+    )
+    if discrepancy is not None:
+        kind, amount = discrepancy
+        head = (
+            f"Record reconciliation discrepancy detected: "
+            f"{total_records} total records{line_note}, {len(id_map)} created, "
+            f"{failed_records} failed = {accounted_records} accounted."
+        )
+        if kind == "under":
+            log.warning(
+                f"{head} {amount} records unaccounted for. "
+                f"This may indicate records with duplicate IDs (expected) or "
+                f"records dropped due to malformed data or transient errors."
+            )
+            stats["unaccounted_records"] = amount
+        else:
+            log.warning(
+                f"{head} {amount} more than the total — a record was counted as "
+                f"both created and failed. This may indicate duplicate IDs in the "
+                f"source, or a record that received an id yet still landed in the "
+                f"fail file."
+            )
+            stats["overcounted_records"] = amount
+    elif total_records > 0 and accounted_records > total_records:
+        overcount = accounted_records - total_records
         log.warning(
             f"Record reconciliation discrepancy detected: "
             f"{total_records} total records{line_note}, {len(id_map)} created, "
-            f"{failed_records} failed = {accounted_records} accounted. "
-            f"{unaccounted} records unaccounted for. "
-            f"This may indicate records with duplicate IDs (expected) or "
-            f"records dropped due to malformed data or transient errors."
+            f"{failed_records} failed = {accounted_records} accounted — "
+            f"{overcount} more than the total. A record was counted as both "
+            f"created and failed. This may indicate duplicate IDs in the source, "
+            f"or a record that received an id yet still landed in the fail file."
         )
-        stats["unaccounted_records"] = unaccounted
+        stats["overcounted_records"] = overcount
 
     # Add idempotent stats if available
     if idempotent_stats:
