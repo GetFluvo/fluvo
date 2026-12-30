@@ -2379,7 +2379,7 @@ def _execute_load_batch(  # noqa: C901
     thread_state: dict[str, Any],
     batch_lines: list[list[Any]],
     batch_header: list[str],
-    batch_number: int,
+    batch_number: int | str,
 ) -> dict[str, Any]:
     """Executes a batch import with dynamic scaling and `create` fallback.
 
@@ -2393,7 +2393,8 @@ def _execute_load_batch(  # noqa: C901
         thread_state (dict[str, Any]): Shared state from the orchestrator.
         batch_lines (list[list[Any]]): The list of data rows for this batch.
         batch_header (list[str]): The list of header columns for this batch.
-        batch_number (int): The identifier for this batch, used for logging.
+        batch_number (int | str): The identifier for this batch (a split
+            sub-batch is labelled "N.M"), used for logging.
 
     Returns:
         dict[str, Any]: A dictionary containing the aggregated results for
@@ -3122,7 +3123,7 @@ def _execute_load_batch(  # noqa: C901
 def _execute_write_batch(
     thread_state: dict[str, Any],
     batch_writes: "list[tuple[list[int], dict[str, Any]]] | list[_Pass2LoadRow]",
-    batch_number: int,
+    batch_number: int | str,
 ) -> dict[str, Any]:
     """Executes a super-batch of write operations for Pass 2.
 
@@ -3140,7 +3141,8 @@ def _execute_write_batch(
             A list of write operations, where each operation is a tuple of
             (ids, vals); or the rows of one ``load`` call, which
             :func:`_execute_pass_2_load_batch` handles.
-        batch_number (int): The identifier for this batch, used for logging.
+        batch_number (int | str): The identifier for this batch (a split
+            sub-batch is labelled "N.M"), used for logging.
 
     Returns:
         dict[str, Any]: A dictionary containing the results of the batch,
@@ -3434,7 +3436,7 @@ def _apply_batch_result(
 
 
 def _throttle_sub_batches(
-    data: list[list[Any]],
+    data: list[Any],
     recommended_size: int,
     o2m: bool,
     uid_index: int | None,

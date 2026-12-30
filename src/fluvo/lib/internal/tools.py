@@ -40,8 +40,8 @@ def batch(iterable: Iterable[Any], size: int) -> Iterator[list[Any]]:
 
 
 def batch_on_parent_boundary(
-    rows: list[list[Any]], size: int, uid_index: int
-) -> Iterator[list[list[Any]]]:
+    rows: list[Any], size: int, uid_index: int
+) -> Iterator[list[Any]]:
     """Chunk one2many rows into groups of at most ``size`` parent records.
 
     The shared "cut only on a parent boundary" splitter for ``--o2m`` mode: a
@@ -62,10 +62,10 @@ def batch_on_parent_boundary(
         uid_index: The column index of a row's own external id.
 
     Yields:
-        list[list[Any]]: Lists of rows, each holding whole parent records only.
+        list[Any]: Lists of rows, each holding whole parent records only.
     """
     size = max(1, size)
-    chunk: list[list[Any]] = []
+    chunk: list[Any] = []
     parents = 0
     for row in rows:
         is_parent = uid_index < len(row) and str(row[uid_index]).strip()
