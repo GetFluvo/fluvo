@@ -209,6 +209,24 @@ def test_accounts_reconcile_and_source(tmp_path: Path) -> None:
     assert set(result.heuristic_accounts)  # the 9xxx fillers are proposals
 
 
+def test_account_map_carries_rgs_code_and_acc_tp(tmp_path: Path) -> None:
+    """account_map.csv exposes the source RGS code and B/P type for review."""
+    result = transform(_ledger(tmp_path, "4.0"), prefix="xaf")
+    rows = {r["code"]: r for r in result.account_map.to_dicts()}
+    assert rows["1300"]["rgs_code"] == "BVorHanDeb"
+    assert rows["1300"]["acc_tp"] == "B"
+    assert rows["8000"]["rgs_code"] == "WOmzNomGrp"
+    assert rows["8000"]["acc_tp"] == "P"
+
+
+def test_account_map_rgs_code_empty_for_3_2(tmp_path: Path) -> None:
+    """A 3.2 file has no RGS code (leadCode is deliberately not treated as RGS)."""
+    result = transform(_ledger(tmp_path, "3.2"), prefix="xaf")
+    rows = {r["code"]: r for r in result.account_map.to_dicts()}
+    assert rows["1300"]["rgs_code"] == ""
+    assert rows["1300"]["acc_tp"] == "B"  # acc_tp still comes from accTp
+
+
 def test_override_applied(tmp_path: Path) -> None:
     """An override changes the account type and its source."""
     result = transform(

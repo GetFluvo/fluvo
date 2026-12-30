@@ -354,13 +354,13 @@ def test_cli_stage_with_account_map(tmp_path: Path) -> None:
         ["auditfile", "stage", str(path), "--out", str(out), "--allow-warnings"],
     )
     account_map = out / "account_map.csv"
-    # Flip a heuristic account (9006) to an explicit type, as a user would.
+    # Flip a heuristic account (9006) to an explicit type, as a user would. Only
+    # account_type is read back; `source` is a computed output column.
     lines = account_map.read_text().splitlines()
     for i, line in enumerate(lines):
         if line.startswith("9006;"):
             cols = line.split(";")
-            cols[3] = "asset_fixed"
-            cols[5] = "override"
+            cols[3] = "asset_fixed"  # account_type
             lines[i] = ";".join(cols)
     account_map.write_text("\n".join(lines) + "\n", encoding="utf-8")
     out2 = tmp_path / "stage2"
@@ -379,7 +379,10 @@ def test_cli_stage_with_account_map(tmp_path: Path) -> None:
     )
     assert result.exit_code == 0, result.output
     new_map = (out2 / "account_map.csv").read_text()
-    assert "9006;9006;Tussenrekening 6;asset_fixed;False;override" in new_map
+    row = next(ln for ln in new_map.splitlines() if ln.startswith("9006;"))
+    cols = row.split(";")
+    assert cols[3] == "asset_fixed"  # the overridden type
+    assert cols[7] == "override"  # source now reflects the override
 
 
 def test_stage_post_flag_adds_post_steps(tmp_path: Path) -> None:
