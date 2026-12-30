@@ -57,16 +57,50 @@ def test_header_period_and_software(version: str, tmp_path: Path) -> None:
     assert str(header.get_column("date_start").item(0)) == "2024-01-01"
 
 
-def test_lead_code_only_populated_for_4_0(tmp_path: Path) -> None:
-    """4.0 RGScode fills lead_code; 3.2 leadCode is intentionally ignored."""
+def test_lead_code_from_rgscode_4_0_and_leadreference_3x(tmp_path: Path) -> None:
+    """4.0 fills lead_code from RGScode; 3.x from an RGS-shaped leadReference.
+
+    The 3.x fixture carries the RGS code in ``leadReference`` (as real exports do)
+    with a non-RGS ``leadCode`` decoy; the reader must take the reference, not the
+    decoy.
+    """
     p32 = tmp_path / "v32.xaf"
     p40 = tmp_path / "v40.xaf"
     generate_xaf(p32, version="3.2")
     generate_xaf(p40, version="4.0")
     a32 = read_auditfile(str(p32)).accounts
     a40 = read_auditfile(str(p40)).accounts
-    assert a32.get_column("lead_code").null_count() == a32.height
+    assert a32.filter(a32["account_id"] == "1300")["lead_code"].item(0) == "BVorDebHad"
     assert a40.filter(a40["account_id"] == "1300")["lead_code"].item(0) == "BVorDebHad"
+    # The leadCode decoy ("99") is never taken as the RGS code.
+    assert "99" not in set(a32.get_column("lead_code").drop_nulls().to_list())
+
+
+def test_non_rgs_shaped_leadreference_is_ignored(tmp_path: Path) -> None:
+    """A 3.x leadReference that is not RGS-shaped (e.g. Banana's digits) is dropped.
+
+    Only a value with RGS shape (``B``/``W`` + letters) becomes the lead_code; a
+    plain number stays null, so the account falls to the numbering heuristic.
+    """
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<auditfile xmlns="http://www.auditfiles.nl/XAF/3.2"><company>'
+        "<generalLedger>"
+        "<ledgerAccount><accID>0100</accID><accDesc>Goodwill</accDesc>"
+        "<accTp>B</accTp><leadCode>1A</leadCode>"
+        "<leadReference>1</leadReference></ledgerAccount>"
+        "<ledgerAccount><accID>1300</accID><accDesc>Debiteuren</accDesc>"
+        "<accTp>B</accTp><leadCode>99</leadCode>"
+        "<leadReference>BVorDebHad</leadReference></ledgerAccount>"
+        "</generalLedger></company></auditfile>"
+    )
+    path = tmp_path / "mixed.xaf"
+    path.write_text(xml, encoding="utf-8")
+    accounts = read_auditfile(str(path)).accounts
+    numeric = accounts.filter(accounts["account_id"] == "0100")["lead_code"].item(0)
+    rgs = accounts.filter(accounts["account_id"] == "1300")["lead_code"].item(0)
+    assert numeric is None  # "1" is not RGS-shaped
+    assert rgs == "BVorDebHad"
 
 
 def test_bank_account_present_in_3_2_absent_in_4_0(tmp_path: Path) -> None:
