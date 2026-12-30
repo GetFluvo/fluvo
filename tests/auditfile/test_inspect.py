@@ -74,6 +74,34 @@ def test_summary_to_dict_includes_balanced(tmp_path: Path) -> None:
     assert data["company_id"] == summary.company_id
 
 
+def test_summary_to_dict_money_fields_have_no_float_artifact() -> None:
+    """Money totals round to 2 decimals (no float artifact) and stay numbers."""
+    summary = LedgerSummary(
+        source_format="xaf",
+        source_version="4.0",
+        software=None,
+        company_name="X",
+        company_id="1",
+        fiscal_year="2024",
+        date_start="2024-01-01",
+        date_end="2024-12-31",
+        currency="EUR",
+        counts={"moves": 1, "lines": 1},
+        # A sum that lands on a binary-float artifact when left raw.
+        total_debit=983263.4199999999,
+        total_credit=983263.42,
+        unbalanced_moves=0,
+    )
+    data = summary_to_dict(summary)
+    # Still JSON numbers (non-breaking), but the artifact is gone.
+    assert data["total_debit"] == 983263.42
+    assert data["total_credit"] == 983263.42
+    text = json.dumps(data)
+    assert "4199999999" not in text
+    assert json.loads(text)["total_debit"] == 983263.42
+    assert data["schema"] == "fluvo.ledger-summary/1"
+
+
 def test_cli_inspect_exit_zero(tmp_path: Path) -> None:
     """The CLI command inspects a file and exits zero."""
     path = tmp_path / "f.xaf"

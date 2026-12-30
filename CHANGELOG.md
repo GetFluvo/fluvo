@@ -131,6 +131,13 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   and point at the `--summary-json` `fail_file`/`fail_rows` fields, since a fail
   file is always written (header-only when nothing failed) and its mere presence
   means nothing. No behaviour changed beyond the generated header text.
+- **`auditfile inspect --json` no longer reports a float artifact for money
+  totals.** `total_debit` and `total_credit` are rounded to two decimals, so a
+  file that declared `983263.42` is reported as `983263.42`, not
+  `983263.4199999999` — a reader no longer has to round before comparing against
+  the file's control totals. They stay JSON numbers, so a consumer that read
+  them as numbers is unaffected. The object also gains a `schema` tag
+  (`fluvo.ledger-summary/1`) so a later format change stays detectable.
 - **BREAKING: the flow runner exits `3` when a step rejected rows and no command
   failed, where it exited `1` before.** Exit `0` still means every step
   converged. Exit `3` means no step's command failed but at least one step
