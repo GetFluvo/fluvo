@@ -119,7 +119,7 @@ Setting `--worker` too high can exhaust your database connection pool, causing "
 
 ### Guarding against too many workers
 
-Fluvo helps catch an oversized `--worker` two ways:
+Fluvo helps catch an oversized `--worker` three ways:
 
 - **Declare the server's capacity once.** Add a `server_workers` line to the `[Connection]` section of the connection file (it is a Fluvo hint and is ignored when opening the connection):
 
@@ -134,6 +134,8 @@ Fluvo helps catch an oversized `--worker` two ways:
   When `--worker` is higher than `server_workers`, Fluvo warns before the run starts, so you can lower it rather than discovering the problem in the fail file. (A `--fail` retry uses a single connection, so it never raises this warning.)
 
 - **Watch the run.** If an import with more than one worker hits connection or server-overload pressure (connect/read timeouts, refused or dropped connections, an exhausted connection pool, "too many clients/connections", 5xx/gateway replies), Fluvo ends with a one-line warning naming `--worker` as the likely cause. Each struggling batch counts once, not once per retry, so a single stubborn batch cannot raise the warning on its own; database-lock and statement timeouts are contention, not worker pressure, and are not counted. Those rows are retried and, where they still fail, written to the fail file — the warning just stops the cause from being a mystery. The count is taken on the first import pass; pressure during the second (relational) pass or an `--o2m` load is not included.
+
+- **Journal entries warn up front.** Importing `account.move` or `account.move.line` with `--worker` greater than 1 warns before the run starts. Concurrent writes to journal entries contend on database locks (the contention the run-watch warning above deliberately does *not* count), so a large share of rows tends to fail and land in the fail file. Those rows are not lost — recover them with `--fail` — but the run is slow and noisy, so prefer `--worker 1` for these models. (A `--fail` retry uses a single connection, so it never raises this warning.)
 
 A registry reload on the server mid-request (`dictionary changed size during iteration`, typically a concurrent module install) is treated as a transient error and retried, not failed.
 

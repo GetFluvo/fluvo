@@ -294,3 +294,101 @@ def test_load_with_ignored_columns(mock_get_conn: MagicMock, tmp_path: Path) -> 
     load_args = mock_model.load.call_args[0]
     assert load_args[0] == ["id", "name"]  # Header
     assert load_args[1] == [["1", "Alice"]]  # Data
+
+
+@patch("fluvo.import_threaded.conf_lib.get_connection_from_config")
+def test_lock_contended_batch_under_workers_lands_in_fail_file(
+    mock_get_conn: MagicMock, tmp_path: Path
+) -> None:
+    """A parallel account.move batch hitting a lock error is captured, not lost.
+
+    With more than one worker, a journal-entry batch whose ``load`` raises a
+    database serialization/lock error (what concurrent writes to
+    ``account.move`` produce) has every row written to the fail file. The run
+    does not abort, and no row is silently dropped — so this is slow, noisy
+    convergence recoverable with ``--fail``, not data loss. Recovery of such a
+    fail file is covered by :func:`test_two_tier_failure_handling`.
+    """
+    source_file = tmp_path / "moves.csv"
+    fail_file = tmp_path / "account_move_fail.csv"
+    header = ["id", "name", "ref"]
+    source_data = [
+        ["mv_01", "Move 1", "INV/001"],
+        ["mv_02", "Move 2", "INV/002"],
+    ]
+    with open(source_file, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f, delimiter=";")
+        writer.writerow(header)
+        writer.writerows(source_data)
+
+    mock_model = MagicMock()
+    mock_model.with_context.return_value = mock_model
+
+    def load_side_effect(
+        header: list[str],
+        data: list[list[Any]],
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        # A multi-record batch hits the lock; the single-record retries also
+        # fail (the lock persists), so every row lands in the fail file.
+        if len(data) > 1:
+            raise Exception("could not serialize access due to concurrent update")
+        return {"ids": [], "messages": [{"message": "concurrent update"}]}
+
+    mock_model.load.side_effect = load_side_effect
+    mock_get_conn.return_value.get_model.return_value = mock_model
+
+    result, _ = import_threaded.import_data(
+        config="dummy.conf",
+        model="account.move",
+        unique_id_field="id",
+        file_csv=str(source_file),
+        fail_file=str(fail_file),
+        max_connection=4,
+    )
+
+    # The run did not abort; the rows were captured, not dropped.
+    assert result is True
+    assert fail_file.exists()
+    with open(fail_file, encoding="utf-8") as f:
+        rows = list(csv.reader(f, delimiter=";"))
+    # Header + both move rows (each annotated with its failure reason).
+    assert len(rows) == 3
+    assert {r[0] for r in rows[1:]} == {"mv_01", "mv_02"}
+    assert any("concurrent update" in cell for cell in rows[1])
+
+
+def test_lock_contended_worker_warning() -> None:
+    """The warning fires unless --o2m AND journal grouping both protect the run."""
+    from fluvo.importer import _groups_by_journal, _lock_contended_worker_warning
+
+    # One worker, or a model that does not contend on locks, warns nothing.
+    assert _lock_contended_worker_warning("account.move", 1) is None
+    assert _lock_contended_worker_warning("res.partner", 8) is None
+
+    # --o2m branch: parallel and not grouped — warn and point at --groupby, since
+    # with --o2m the group→worker scheduler then removes the contention.
+    msg = _lock_contended_worker_warning("account.move", 4, o2m=True)
+    assert msg is not None
+    assert "account.move" in msg and "--groupby journal_id" in msg
+    # --o2m AND grouped by journal: the scheduler protects it, so no warning.
+    assert (
+        _lock_contended_worker_warning(
+            "account.move", 4, grouped_by_journal=True, o2m=True
+        )
+        is None
+    )
+
+    # Non-o2m branch: --groupby only orders the batches, so grouping does NOT
+    # silence the warning here, and the advice is --worker 1 (or --o2m with
+    # grouping) — not a bare "add --groupby", which would not help.
+    non_o2m = _lock_contended_worker_warning("account.move", 4, grouped_by_journal=True)
+    assert non_o2m is not None
+    assert "--worker 1" in non_o2m and "--o2m" in non_o2m
+    # Parallel, neither grouped nor o2m: also warns.
+    assert _lock_contended_worker_warning("account.move.line", 2) is not None
+
+    assert _groups_by_journal(["journal_id"]) is True
+    assert _groups_by_journal(["journal_id/id"]) is True
+    assert _groups_by_journal(["company_id"]) is False
+    assert _groups_by_journal(None) is False
