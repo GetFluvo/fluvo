@@ -5,7 +5,9 @@ All notable changes to `fluvo` are recorded here. This project follows
 in `0.0.x` beta. The published notes for each tagged release also appear on the
 [GitHub releases page](https://github.com/getfluvo/fluvo/releases).
 
-## [0.5.1] — Unreleased
+## [Unreleased]
+
+## [0.5.1] — 2026-12-31
 
 ### Fixed
 
@@ -37,8 +39,6 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   the real import against a fake Odoo and asserts no `load()` ever receives a
   line without its parent, across the default, a small `--size`, `--groupby`, and
   a forced slow-server throttle; a property test covers the helper.
-
-## [Unreleased]
 
 ## [0.5.0] — 2026-12-30
 
