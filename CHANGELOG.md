@@ -142,25 +142,6 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
 
 ### Fixed
 
-- **An `--o2m` import no longer splits a move across two server loads.** The
-  adaptive-throttle sub-split in the threaded pass chunked a batch by row count,
-  but in `--o2m` mode a batch is a parent (move) row followed by its line rows
-  and the batch size counts *parents*. A row-based cut fell in the middle of a
-  move: one load got an unbalanced move, the next got the orphan line (which
-  Odoo attaches to the following move, failing on its missing journal). The
-  sub-split now reduces by whole parents, never below one parent with all its
-  lines, through a shared "cut only on a parent boundary" helper. This bit
-  whenever the throttle recommendation fell below a batch's row count: the
-  default path once `--o2m` bundling made batches many rows wide, a small
-  explicit `--size` (for example `--size 2` on a move with three lines), and a
-  slow server whose adaptive throttle reduced the batch — the last two reaching
-  back to `0.5.0` and earlier, where the same row-based split predated bundling.
-  The `--groupby` group-affinity (chain) path never had this sub-split, so it was
-  unaffected. A test drives the real import against a fake Odoo that records
-  every load payload and asserts no load ever receives a line without its parent,
-  across the default, small `--size`, `--groupby`, and a forced slow-server
-  throttle; a property test covers the helper for arbitrary sizes and line
-  counts.
 - **The end-of-import summary no longer mixes records and rows in `--o2m`.** The
   "Partial import" panel reported `succeeded` as records (one id per parent move)
   but counted `failed` as fail-file rows, so a failed move's continuation lines
@@ -200,6 +181,39 @@ in `0.0.x` beta. The published notes for each tagged release also appear on the
   deadlocks; the ceiling is the number of worker processes the Odoo server runs.
   The scheduler is not o2m specific; extending the same isolation to all
   `--groupby` loads is left for a follow-up.
+
+## [0.5.1] — 2026-12-31
+
+### Fixed
+
+- **The adaptive throttle no longer splits an import batch in a way that breaks
+  it — a hard crash in the compiled wheel, silent data loss from source.** When
+  the throttle recommended a smaller batch, the threaded pass re-chunked it by
+  **row count** and labelled each sub-batch `"N.M"` (a string). This had two
+  consequences, both present since the first tagged release:
+  - **Compiled wheel (the PyPI build):** `import_threaded` is compiled with
+    mypyc, which enforces the `batch_number: int` annotation at runtime. The
+    string sub-batch label raised `TypeError: int object expected; got str` in
+    `_execute_load_batch`, failing every batch of the pass — exit 1 with an empty
+    fail file, and already-loaded records left behind. This hit **any** import
+    (not only `--o2m`) as soon as the throttle reduced a batch: for `--o2m` even
+    on a healthy server when `--size` was smaller than a record's line count, and
+    for a plain import when a slow/degraded server pushed the throttle factor
+    below one.
+  - **Pure-Python source:** no runtime type check, so instead of crashing the
+    row-based cut fell **inside** an `--o2m` record. One `load()` call got a
+    parent with only some of its lines and the next got the orphan lines. On a
+    balanced model (`account.move`) that failed loudly (unbalanced entry /
+    missing journal); on a model without such constraints it silently lost lines
+    or created extra nameless parent records.
+
+  The sub-split now reduces by whole units — **whole parent records** in `--o2m`
+  (via a shared "cut only on a parent boundary" helper), rows otherwise — and
+  never cuts a record across two `load()` calls, and `batch_number` is typed
+  `int | str` so the compiled build accepts the sub-batch label. A test drives
+  the real import against a fake Odoo and asserts no `load()` ever receives a
+  line without its parent, across the default, a small `--size`, `--groupby`, and
+  a forced slow-server throttle; a property test covers the helper.
 
 ## [0.5.0] — 2026-12-30
 
